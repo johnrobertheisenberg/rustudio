@@ -397,6 +397,78 @@ pub fn default_dock_for(choices: rustudio_core::rustudio_settings::BuiltinToolCh
     dock
 }
 
+/// An allocated tree may contain empty slots, but a split needs two live
+/// children and each live non-root node must belong to a split.
+fn valid_dock_tree<T>(dock: &DockState<T>) -> bool {
+    use egui_dock::{NodeIndex, Surface};
+
+    if !matches!(dock.iter_surfaces().next(), Some(Surface::Main(_))) {
+        return false;
+    }
+    dock.iter_surfaces().filter_map(Surface::node_tree).all(|tree| {
+        tree.iter().enumerate().all(|(i, node)| {
+            if node.is_empty() {
+                return true;
+            }
+            let index = NodeIndex(i);
+            if index.parent().is_some_and(|p| !tree[p].is_parent()) {
+                return false;
+            }
+            !node.is_parent()
+                || (index.right().0 < tree.len()
+                    && !tree[index.left()].is_empty()
+                    && !tree[index.right()].is_empty())
+        })
+    })
+}
+
+fn discard_invalid_docks(layout: &mut crate::layout_store::Layout) {
+    use crate::layout_store::{SavedPopped, SavedTab};
+    use crate::panels::Home;
+
+    if layout.dock.as_ref().is_some_and(|dock| !valid_dock_tree(dock)) {
+        log::warn!("Ignoring an invalid saved dock tree; using the default panel layout");
+        layout.dock = None;
+    }
+    layout.popped.retain(|window| valid_dock_tree(&window.dock));
+    layout.homes.retain(|_, home| match home {
+        Home::Topology(json) => serde_json::from_str::<DockState<SavedTab>>(json)
+            .is_ok_and(|dock| valid_dock_tree(&dock)),
+        Home::Window(json) => serde_json::from_str::<SavedPopped>(json)
+            .is_ok_and(|window| valid_dock_tree(&window.dock)),
+        _ => true,
+    });
+}
+
+#[cfg(test)]
+mod saved_dock_tests {
+    use super::*;
+    use crate::layout_store::{Layout, SavedTab};
+    use crate::panels::Home;
+    use egui_dock::{Node, NodeIndex};
+
+    #[test]
+    fn loading_discards_disconnected_panels_and_their_saved_topology() {
+        let mut dock = DockState::new(vec![SavedTab::Viewport]);
+        let tree = dock.main_surface_mut();
+        let root = NodeIndex::root();
+        let [_, side] = tree.split_right(root, 0.7, vec![SavedTab::Explorer]);
+        tree.split_below(side, 0.5, vec![SavedTab::Properties]);
+        assert!(valid_dock_tree(&dock));
+        dock.main_surface_mut()[side] = Node::Empty;
+        assert!(dock.find_tab(&SavedTab::Properties).is_some());
+
+        let mut layout = Layout::default();
+        layout.homes.insert("__topology".into(), Home::Topology(serde_json::to_string(&dock).unwrap()));
+        layout.dock = Some(dock);
+        layout.zoom = Some(1.25);
+        discard_invalid_docks(&mut layout);
+        assert!(layout.dock.is_none());
+        assert!(!layout.homes.contains_key("__topology"));
+        assert_eq!(layout.zoom, Some(1.25));
+    }
+}
+
 fn native_tab_enabled(tab: Tab, ed: &Editor) -> bool {
     use crate::plugin_host::builtin_suite;
     match tab {
@@ -646,8 +718,9 @@ impl RustudioApp {
         let mut layout = None;
         let mut panels = crate::panels::Panels::default();
         if !ed.harness.run.no_ui && crate::layout_store::enabled(&ed.harness) {
-            let saved = crate::layout_store::load();
-            if let Some(l) = &saved {
+            let mut saved = crate::layout_store::load();
+            if let Some(l) = &mut saved {
+                discard_invalid_docks(l);
                 l.apply(&mut ed);
                 if ed.harness.run.show_core_gui_explicit {
                     ed.ui.show_core_gui_saved = Some(ed.ui.show_core_gui);
