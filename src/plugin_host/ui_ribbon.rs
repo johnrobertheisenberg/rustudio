@@ -994,7 +994,9 @@ pub fn tool_for_ribbon(name: &str) -> Option<Tool> {
 
 /// The UI model of a VM whose objects live in `doc`.
 pub(super) fn snapshot(lua: &mlua::Lua, doc: &rustudio_core::doc::Document) -> UiModel {
-    let groups = toolbar::ribbon(lua, doc);
+    let mut groups = toolbar::ribbon(lua, doc);
+    // Stable partition: installed/built-in plugins first, local plugins last.
+    groups.sort_by_key(|group| group.plugin_name.starts_with("user_"));
     let s = |r: Ref, k: &str| match doc.prop(r, k) {
         Some(rbx_dom_weak::types::Variant::String(s)) => s,
         _ => String::new(),
