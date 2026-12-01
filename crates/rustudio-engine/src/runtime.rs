@@ -1270,6 +1270,12 @@ pub(super) fn prop_hidden_from_scripts(class: &str, name: &str) -> bool {
 }
 
 fn prop_desc(class: &str, name: &str) -> Option<(&'static str, DataType<'static>, bool)> {
+    // Decal.ColorMapContent is a non-serialized view of the stored texture.
+    // Route it through the real Content property, not the string-valued stub.
+    // The route cache uses this canonical name for both reads and writes.
+    if class == "Decal" && name == "ColorMapContent" {
+        return Some(("TextureContent", DataType::Value(VariantType::Content), false));
+    }
     // Sound.Pitch is a deprecated alias of PlaybackSpeed in Roblox, but the
     // reflection database lists it as its own property (RbxCharacterSounds sets it).
     if name == "Pitch" && class == "Sound" {
@@ -4847,7 +4853,7 @@ fn service_studio_only(lua: &Lua, class: &str) -> bool {
     // DataModel.)
     (matches!(
         class,
-        "DebuggerManager" | "StudioService" | "DraggerService" | "LiveSyncService" | "TestCoordinatorService"
+        "DebuggerManager" | "PluginDebugService" | "StudioService" | "DraggerService" | "LiveSyncService" | "TestCoordinatorService"
     ) && security::current(lua) == security::GAME)
     // Studio's edit DataModel hides StudioPublishService from user plugins and
     // game scripts, while
@@ -10419,15 +10425,17 @@ mod weld_offset_tests {
             assert(game:FindFirstChild("CoreGui") == nil, "CoreGui hidden")
             assert(game:FindFirstChild("StudioService") == nil, "StudioService hidden")
             assert(game:FindFirstChild("DebuggerManager") == nil, "DebuggerManager hidden")
+            assert(game:FindFirstChild("PluginDebugService") == nil, "PluginDebugService hidden")
             assert(game:FindFirstChild("ScriptEditorService") == nil, "ScriptEditorService hidden")
             assert(game:FindFirstChild("PluginGuiService") == nil, "PluginGuiService hidden")
             assert(game:FindFirstChild("DataStoreService") == nil, "DataStoreService on-demand")
             local ok_cg = pcall(function() return game.CoreGui end)
             local ok_ss = pcall(function() return game.StudioService end)
             local ok_dm = pcall(function() return game.DebuggerManager end)
+            local ok_pds = pcall(function() return game.PluginDebugService end)
             local ok_se = pcall(function() return game.ScriptEditorService end)
             local ok_ds = pcall(function() return game.DataStoreService end)
-            assert(not ok_cg and not ok_ss and not ok_dm and not ok_se and not ok_ds, "restricted/on-demand services not indexable")
+            assert(not ok_cg and not ok_ss and not ok_dm and not ok_pds and not ok_se and not ok_ds, "restricted/on-demand services not indexable")
             local folder = Instance.new("Folder")
             assert(folder:FindFirstChild("ContentProvider") == nil, "only on DataModel")
             local ok_f = pcall(function() return folder.ContentProvider end)

@@ -32,6 +32,10 @@ use super::*;
 use crate::plugin_host::PluginId;
 
 pub fn call(lua: &Lua, class: &str, name: &str, this: Ref, args: &MultiValue) -> Option<mlua::Result<MultiValue>> {
+    let trace = std::env::var_os("RUSTUDIO_PLUGIN_TRACE").is_some();
+    if trace && matches!(name, "CreateToolbar" | "CreateButton" | "CreatePopupButton") {
+        eprintln!("[plugin-trace] call {class}.{name} this={this:?}");
+    }
     let r = match (class, name) {
         ("Plugin", "CreateToolbar") => (|| {
             let title = arg_string(args, 1)?;
@@ -103,6 +107,12 @@ pub fn call(lua: &Lua, class: &str, name: &str, this: Ref, args: &MultiValue) ->
         })(),
         _ => return None,
     };
+    if trace && matches!(name, "CreateToolbar" | "CreateButton" | "CreatePopupButton") {
+        match &r {
+            Ok(_) => eprintln!("[plugin-trace] {class}.{name}: OK"),
+            Err(err) => eprintln!("[plugin-trace] {class}.{name}: ERROR {err}"),
+        }
+    }
     Some(r)
 }
 

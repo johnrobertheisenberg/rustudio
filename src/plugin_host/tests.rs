@@ -194,6 +194,59 @@ fn modules_have_no_plugin_global_and_scripts_run_as_studio_picks() {
 }
 
 #[test]
+fn nested_model_entry_script_receives_plugin_global_and_creates_toolbar() {
+    temp_data();
+    let mut doc = Document::new_place();
+    let mut host = PluginHost::default();
+    let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+    let root = dom.root_ref();
+    let container = dom.insert(root, InstanceBuilder::new("Folder").with_name("SyncServer"));
+    let modules = dom.insert(container, InstanceBuilder::new("Folder").with_name("modules"));
+    dom.insert(
+        modules,
+        InstanceBuilder::new("ModuleScript")
+            .with_name("buttons")
+            .with_property("Source", "return {}".to_string()),
+    );
+    dom.insert(
+        container,
+        InstanceBuilder::new("Script")
+            .with_name("main")
+            .with_property(
+                "Source",
+                r#"
+                    assert(typeof(plugin) == "Instance", "nested entry Script did not receive plugin")
+                    local button = plugin:CreateToolbar("Sync To serverStorage"):CreateButton("COPY", "", "")
+                    button.Click:Connect(function() print("nested local clicked") end)
+                "#
+                .to_string(),
+            ),
+    );
+    let id = host
+        .load(PluginSource::Tree {
+            name: "user_SyncStorage.rbxmx".into(),
+            asset_id: None,
+            dom: Arc::new(dom),
+        })
+        .unwrap();
+    frames(&mut host, &mut doc, 2);
+
+    let model = host.ui_model_for_edit(&doc);
+    let button = model
+        .groups
+        .iter()
+        .find(|g| g.plugin == id && g.name == "Sync To serverStorage")
+        .and_then(|g| g.buttons.first())
+        .expect("a Script below a model Folder must expose its plugin toolbar");
+    assert_eq!(button.id, "COPY");
+    assert!(host.loaded().iter().find(|p| p.id == id).is_some_and(|p| p.errors.is_empty()));
+
+    host.trigger(Trigger::Fire(button.r, "Click"));
+    frames(&mut host, &mut doc, 1);
+    assert!(has(&lines(&mut host), "nested local clicked"));
+}
+
+#[test]
 fn errors_are_attributed_and_reported() {
     temp_data();
     let mut doc = Document::new_place();
@@ -407,6 +460,65 @@ fn activation_is_one_plugin_at_a_time() {
     assert!(has(&out, "act2 true false"), "{out:#?}");
     assert!(has(&out, "act2 off false"), "{out:#?}");
     assert!(h.active_plugin().is_none());
+}
+
+#[test]
+fn local_toolbar_rebinds_to_the_new_edit_vm() {
+    temp_data();
+    let mut host = PluginHost::default();
+    let mut first = Document::new_place();
+    let local = host
+        .load(source(
+            "LocalToolbar",
+            r#"
+                local button = plugin:CreateToolbar("Local tools"):CreateButton("COPY", "", "")
+                button.Click:Connect(function() print("local clicked") end)
+            "#,
+        ))
+        .unwrap();
+    frames(&mut host, &mut first, 1);
+    let first_model = host.ui_model_for_edit(&first);
+    let old_button = first_model
+        .groups
+        .iter()
+        .find(|g| g.plugin == local)
+        .and_then(|g| g.buttons.first())
+        .map(|b| b.r)
+        .expect("the local toolbar must be visible in the first VM");
+
+    let mut next = Document::new_place();
+    assert!(host.ui_model_for_edit(&next).groups.is_empty());
+    frames(&mut host, &mut next, 2);
+    let next_model = host.ui_model_for_edit(&next);
+    let button = next_model
+        .groups
+        .iter()
+        .find(|g| g.plugin == local)
+        .and_then(|g| g.buttons.first())
+        .expect("the local toolbar must be visible after the VM is recreated");
+    assert_eq!(button.id, "COPY");
+    assert_ne!(button.r, old_button);
+
+    host.trigger(Trigger::Fire(button.r, "Click"));
+    frames(&mut host, &mut next, 1);
+    assert!(has(&lines(&mut host), "local clicked"));
+}
+
+#[test]
+fn plugin_debug_service_is_available_to_plugin_identity() {
+    temp_data();
+    let mut doc = Document::new_place();
+    let mut host = PluginHost::default();
+    host.load(source(
+        "PluginDebugger",
+        r#"
+            local service = game:GetService("PluginDebugService")
+            print("plugin debug service", service.ClassName, service.Parent == game, game.PluginDebugService == service)
+        "#,
+    ))
+    .unwrap();
+    frames(&mut host, &mut doc, 1);
+    assert!(has(&lines(&mut host), "plugin debug service PluginDebugService true true"));
 }
 
 #[test]
@@ -2215,4 +2327,35 @@ fn bundled_vide_suite_plugins_load_act_and_unmount_cleanly() {
         assert!(info.running, "{name} should be running after replace_builtins");
         assert!(info.errors.is_empty(), "{name} had errors after replace_builtins: {:?}", info.errors);
     }
+}
+
+#[test]
+fn decal_content_alias_allows_local_plugin_toolbar_registration() {
+    temp_data();
+    let mut doc = Document::new_place();
+    let mut host = PluginHost::default();
+    let id = host.load(source("DecalToolbarRegression", r#"
+        local toolbar = plugin:CreateToolbar("Decal regression")
+        local decal = Instance.new("Decal")
+        local uri = "rbxassetid://123456789"
+        decal.TextureContent = Content.fromUri(uri)
+        assert(typeof(decal.ColorMapContent) == "Content")
+        assert(decal.ColorMapContent.Uri == uri)
+        decal.ColorMapContent = Content.fromUri("rbxassetid://987654321")
+        assert(decal.TextureContent.Uri == "rbxassetid://987654321")
+        decal.Texture = uri
+        assert(decal.ColorMapContent.Uri == uri)
+        decal:Destroy()
+        for _, name in ipairs({"COPY", "SET", "SYNC"}) do
+            local b = toolbar:CreateButton(name, "", "")
+            b.Enabled = false
+            b.ClickableWhenViewportHidden = false
+        end
+    "#)).unwrap();
+    frames(&mut host, &mut doc, 2);
+    let model = host.ui_model_for_edit(&doc);
+    let group = model.groups.iter().find(|g| g.plugin == id && g.name == "Decal regression")
+        .expect("local toolbar must be registered");
+    assert_eq!(group.buttons.len(), 3, "all buttons must reach the ribbon model");
+    assert!(host.loaded().iter().find(|p| p.id == id).is_some_and(|p| p.errors.is_empty()));
 }
