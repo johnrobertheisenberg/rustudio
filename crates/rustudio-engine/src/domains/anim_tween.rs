@@ -79,6 +79,9 @@ pub struct Tween {
     repeats: i32,
     reverses: bool,
     delay: f64,
+    /// The properties passed to Create, kept across cancellation and replay.
+    original_goals: Vec<(String, Value)>,
+    /// The current run may lose properties to a newer overlapping tween.
     goals: Vec<(String, Value)>,
     starts: Option<Vec<Option<(Value, bool)>>>,
     state: State,
@@ -284,6 +287,7 @@ fn create(lua: &Lua, (inst, info, goals): (Value, Value, Value)) -> mlua::Result
             repeats,
             reverses,
             delay,
+            original_goals: list.clone(),
             goals: list,
             starts: None,
             state: State::Begin,
@@ -307,6 +311,12 @@ fn play(lua: &Lua, me: Value) -> mlua::Result<bool> {
             tw.delay_elapsed = 0.0;
             tw.rep = 0;
             tw.starts = None;
+            // Conflict resolution only removes properties from the current
+            // run. A new Play must animate all of Create's original goals
+            // again (e.g. the reusable ProximityPrompt fade-in/out tweens).
+            if tw.goals.len() != tw.original_goals.len() {
+                tw.goals.clone_from(&tw.original_goals);
+            }
             tw.state = if tw.delay > 0.0 { State::Delayed } else { State::Playing };
         }
     }
@@ -595,4 +605,69 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod replay_tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_prompt_fades_retain_goals_on_replay() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(rustudio_core::doc::Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        let exec = |source: &str| rt.lua.load(source).exec().unwrap();
+        exec(r#"
+            label = Instance.new("TextLabel")
+            label.TextTransparency = 0
+            local ts = game:GetService("TweenService")
+            local info = TweenInfo.new(0.2, Enum.EasingStyle.Linear)
+            fadeOut = ts:Create(label, info, {TextTransparency = 1})
+            fadeIn = ts:Create(label, info, {TextTransparency = 0})
+        "#);
+        for _ in 0..100 {
+            // A short press is released before the fade-out completes.
+            exec("fadeOut:Play()");
+            step(&rt.lua, 0.05).unwrap();
+            exec("assert(label.TextTransparency > 0 and label.TextTransparency < 1)");
+            exec("fadeIn:Play()");
+            step(&rt.lua, 0.05).unwrap();
+            exec("assert(fadeOut.PlaybackState == Enum.PlaybackState.Cancelled)");
+            // The next press must animate again, even though this very same
+            // Tween instance lost its property to fadeIn on the previous run.
+            exec("fadeOut:Play()");
+            step(&rt.lua, 0.25).unwrap();
+            exec("assert(label.TextTransparency == 1)");
+            exec("assert(fadeIn.PlaybackState == Enum.PlaybackState.Cancelled)");
+            exec("fadeIn:Play()");
+            step(&rt.lua, 0.25).unwrap();
+            exec("assert(label.TextTransparency == 0)");
+        }
+    }
+
+    #[test]
+    fn replay_restores_partially_overwritten_tween_properties() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(rustudio_core::doc::Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        let exec = |source: &str| rt.lua.load(source).exec().unwrap();
+        exec(r#"
+            label = Instance.new("TextLabel")
+            label.TextTransparency = 0
+            label.BackgroundTransparency = 0
+            local ts = game:GetService("TweenService")
+            local info = TweenInfo.new(0.2, Enum.EasingStyle.Linear)
+            both = ts:Create(label, info, {TextTransparency = 1, BackgroundTransparency = 1})
+            textOnly = ts:Create(label, info, {TextTransparency = 0})
+            both:Play()
+        "#);
+        step(&rt.lua, 0.05).unwrap();
+        exec("textOnly:Play()");
+        step(&rt.lua, 0.25).unwrap();
+        exec("assert(label.TextTransparency == 0 and label.BackgroundTransparency == 1)");
+        exec("assert(both.PlaybackState == Enum.PlaybackState.Completed)");
+        exec("label.BackgroundTransparency = 0; both:Play()");
+        step(&rt.lua, 0.25).unwrap();
+        exec("assert(label.TextTransparency == 1 and label.BackgroundTransparency == 1)");
+    }
 }
