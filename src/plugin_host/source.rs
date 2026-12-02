@@ -114,6 +114,23 @@ impl PluginSource {
         }
     }
 
+    /// Stable host-controlled namespace; installed plugin upgrades retain data.
+    pub(crate) fn storage_id(&self) -> Option<super::storage::StorageId> {
+        use super::storage::StorageId;
+        let (kind, path) = match self {
+            Self::Cloud { asset_id, .. } | Self::Tree { asset_id: Some(asset_id), .. } => {
+                return Some(StorageId::Cloud(*asset_id));
+            }
+            Self::File(p) | Self::Nested { path: p, .. } => ("local", p),
+            Self::BuiltIn(p) => ("builtin", p),
+            Self::Bundled(p) => ("bundled", p),
+            Self::Tree { name, .. } => return Some(StorageId::named("tree", name.as_bytes())),
+            Self::Native(_) => return None,
+        };
+        let path = std::fs::canonicalize(path).ok()?;
+        Some(StorageId::named(kind, path.as_os_str().as_encoded_bytes()))
+    }
+
     /// The file it was read from, if any.
     pub fn path(&self) -> Option<&Path> {
         match self {

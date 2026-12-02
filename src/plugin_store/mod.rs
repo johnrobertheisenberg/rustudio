@@ -473,6 +473,8 @@ impl Store {
     /// Removes an installed plugin: its row and its folder (Remove in
     /// Manage Plugins). Its settings.json goes with the folder, as in Studio.
     pub fn uninstall(&mut self, asset_id: u64) -> Result<(), String> {
+        let _storage_lock = crate::plugin_host::storage::lock_account(&self.root, self.user_id)
+            .map_err(|e| e.to_string())?;
         let before = self.meta.plugin_metadata.len();
         self.meta.plugin_metadata.retain(|m| m.plugin_asset_id != asset_id);
         let dir = self.installed_dir().join(asset_id.to_string());
@@ -658,7 +660,11 @@ pub(crate) mod tests {
         assert_eq!(s2.get("cloud_7").unwrap().name, "Seven");
         // Another account sees none of it.
         assert!(Store::open(root.clone(), dir, 43).get("cloud_7").is_none());
+        let storage = root.join("42/InstalledPlugins/7/storage");
+        std::fs::create_dir_all(&storage).unwrap();
+        std::fs::write(storage.join("meta.json"), b"{} ").unwrap();
         s.uninstall(7).unwrap();
+        assert!(!storage.exists());
         assert!(s.get("cloud_7").is_none());
         assert!(!root.join("42/InstalledPlugins/7").exists());
         assert!(s.uninstall(7).is_err());

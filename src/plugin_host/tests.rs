@@ -2418,3 +2418,105 @@ fn local_signed_rbxm_plugin_strips_hash_sign_and_loads_toolbar() {
     assert_eq!(group.buttons[0].id, "OPEN");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn plugin_storage_luau_round_trip_and_isolation() {
+    temp_data();
+    let mut doc = Document::new_place();
+    let mut h = PluginHost::default();
+    h.load(source("StorageA", r#"
+        plugin:ClearStorage()
+        plugin:SetStorage("foo", 123)
+        plugin:SetStorage("table", {a = true, b = {1, "two"}})
+        plugin:SetStorage("binary", buffer.create(1024 * 1024))
+        local bytes = plugin:GetStorage("binary")
+        assert(buffer.len(bytes) == 1024 * 1024 and buffer.readu8(bytes, 0) == 0)
+        buffer.writeu8(bytes, 1024 * 1024 - 1, 231)
+        plugin:SetStorage("binary", bytes)
+        local part = Instance.new("Part")
+        part.Name = "StoredPart"
+        part.Size = Vector3.new(2, 3, 4)
+        part.CFrame = CFrame.new(7, 8, 9)
+        plugin:SetStorage("part", part)
+        part.Name = "Changed"
+        local copy = plugin:GetStorage("part")
+        assert(copy ~= part and copy.Parent == nil and copy.Name == "StoredPart")
+        assert(copy.Size == Vector3.new(2, 3, 4) and copy.CFrame == CFrame.new(7, 8, 9))
+        assert(plugin:GetStorage("table").b[2] == "two")
+        assert(#plugin:GetStorageKeys() == 4)
+        plugin:SetStorage("temporary", "x")
+        plugin:RemoveStorage("temporary")
+        assert(plugin:GetStorage("temporary") == nil)
+        local ok, e = pcall(function() plugin:SetStorage("bad", Vector3.new()) end)
+        assert(not ok and string.find(tostring(e), "UnsupportedType", 1, true))
+        _G.storage_test_a = plugin
+        print("storage A", plugin:GetStorage("foo"))
+    "#)).unwrap();
+    frames(&mut h, &mut doc, 2);
+    h.load(source("StorageB", r#"
+        plugin:ClearStorage()
+        plugin:SetStorage("foo", 456)
+        local ok, e = pcall(function() return _G.storage_test_a:GetStorage("foo") end)
+        assert(not ok and string.find(tostring(e), "PermissionDenied", 1, true))
+        _G.storage_test_a = nil
+        print("storage B", plugin:GetStorage("foo"))
+    "#)).unwrap();
+    frames(&mut h, &mut doc, 2);
+    let out = lines(&mut h);
+    assert!(has(&out, "storage A 123") && has(&out, "storage B 456"), "{out:#?}");
+    drop(h);
+    let mut doc = Document::new_place();
+    let mut h = PluginHost::default();
+    h.load(source("StorageA", r#"
+        assert(buffer.readu8(plugin:GetStorage("binary"), 1024 * 1024 - 1) == 231)
+        assert(plugin:GetStorage("part").Name == "StoredPart")
+        print("storage reopened", plugin:GetStorage("foo"))
+        plugin:ClearStorage()
+    "#)).unwrap();
+    frames(&mut h, &mut doc, 2);
+    let out = lines(&mut h);
+    assert!(has(&out, "storage reopened 123"), "{out:#?}");
+}
+
+
+#[test]
+fn plugin_storage_async_round_trip() {
+    temp_data();
+    let mut doc = Document::new_place();
+    let mut h = PluginHost::default();
+    h.load(source("StorageAsync", r#"
+        plugin:ClearStorageAsync()
+        plugin:SetStorageAsync("foo", 123)
+        assert(plugin:GetStorageAsync("foo") == 123)
+        -- Synchronous and asynchronous calls share the same durable data.
+        assert(plugin:GetStorage("foo") == 123)
+        local data = buffer.create(1024 * 1024)
+        buffer.writeu32(data, 0, 456)
+        plugin:SetStorageAsync("data", data)
+        assert(buffer.tostring(plugin:GetStorageAsync("data")) == buffer.tostring(data))
+        local part = Instance.new("Part")
+        part.Name = "AsyncPart"
+        part.Size = Vector3.new(2, 3, 4)
+        plugin:SetStorageAsync("part", part)
+        local copy = plugin:GetStorageAsync("part")
+        assert(copy ~= part and copy.Parent == nil and copy.Name == "AsyncPart")
+        assert(copy.Size == part.Size)
+        part:Destroy()
+        copy:Destroy()
+        assert(#plugin:GetStorageKeysAsync() == 3)
+        plugin:RemoveStorageAsync("foo")
+        assert(plugin:GetStorageAsync("foo") == nil)
+        plugin:ClearStorageAsync()
+        assert(#plugin:GetStorageKeysAsync() == 0)
+        print("storage async pass")
+    "#)).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let mut out = Vec::new();
+    while std::time::Instant::now() < deadline {
+        frames(&mut h, &mut doc, 1);
+        out.extend(lines(&mut h));
+        if has(&out, "storage async pass") { return; }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    panic!("async storage did not finish: {out:#?}");
+}

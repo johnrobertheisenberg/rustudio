@@ -65,6 +65,11 @@ pub const METHODS: &[(&str, &str)] = &[
     // Plugin core (this file)
     ("GetSetting", "Plugin"),
     ("SetSetting", "Plugin"),
+    ("SetStorage", "Plugin"),
+    ("GetStorage", "Plugin"),
+    ("RemoveStorage", "Plugin"),
+    ("GetStorageKeys", "Plugin"),
+    ("ClearStorage", "Plugin"),
     ("GetStudioUserId", "Plugin"),
     ("IsActivated", "Plugin"),
     ("IsActivatedWithExclusiveMouse", "Plugin"),
@@ -379,6 +384,11 @@ pub const EVENTS: &[(&str, &str)] = &[
 ];
 
 pub const LUA_METHODS: &[(&str, &str)] = &[
+    ("SetStorageAsync", "Plugin"),
+    ("GetStorageAsync", "Plugin"),
+    ("RemoveStorageAsync", "Plugin"),
+    ("GetStorageKeysAsync", "Plugin"),
+    ("ClearStorageAsync", "Plugin"),
     ("ExecutePlayModeAsync", "StudioTestService"),
     ("ExecuteRunModeAsync", "StudioTestService"),
     // api_script_editor.rs (yields a frame: DidClose fires first)
@@ -547,6 +557,7 @@ pub fn write_acts(_class: &str, _key: &str) -> bool {
 
 pub fn install(lua: &Lua) -> mlua::Result<()> {
     vm::install(lua);
+    super::storage::install(lua)?;
     menus::install(lua)?;
     script_editor::install(lua)?;
     studio_service::install(lua)?;
@@ -859,6 +870,11 @@ fn core_call(lua: &Lua, class: &str, name: &str, this: Ref, args: &MultiValue) -
             }
             ret0()
         })(),
+        ("Plugin", "SetStorage") => super::storage::call(lua, this, name, args),
+        ("Plugin", "GetStorage") => super::storage::call(lua, this, name, args),
+        ("Plugin", "RemoveStorage") => super::storage::call(lua, this, name, args),
+        ("Plugin", "GetStorageKeys") => super::storage::call(lua, this, name, args),
+        ("Plugin", "ClearStorage") => super::storage::call(lua, this, name, args),
         ("Plugin", "GetStudioUserId") => ret1(Value::Number(crate::plugin_host::settings::user_id() as f64)),
         ("Plugin", "IsActivated") => (|| {
             let v = vm::vm(lua).and_then(|v| v.by_root(this).map(|p| p.activated)).unwrap_or(false);

@@ -39,6 +39,7 @@ pub mod permissions;
 pub mod prompts;
 pub mod script_docs;
 pub mod settings;
+pub(crate) mod storage;
 pub mod source;
 pub mod ui_ribbon;
 pub mod ui_shortcuts;
@@ -95,6 +96,7 @@ impl Spec {
             name: self.name.clone(),
             asset_id: self.source.asset_id(),
             settings_key: self.source.settings_key(),
+            storage_id: self.source.storage_id(),
             identity: if is_builtin {
                 rustudio_engine::runtime::security::BUILTIN_PLUGIN
             } else {
@@ -1479,10 +1481,11 @@ fn run_load(rt: &Runtime, specs: &mut [Spec], id: PluginId, log: &mut Vec<(Level
         };
         let asset_id = s.source.asset_id();
         let settings_key = s.source.settings_key();
+        let storage_id = s.source.storage_id();
         let identity = rustudio_engine::runtime::security::BUILTIN_PLUGIN;
         match (Arc::try_unwrap(model.dom), Arc::try_unwrap(model.bytecode)) {
             (Ok(dom), Ok(bytecode)) => {
-                vm::load_owned(rt, s.id, &s.name, asset_id, &settings_key, identity, true, dom, bytecode)
+                vm::load_owned(rt, s.id, &s.name, asset_id, &settings_key, storage_id, identity, true, dom, bytecode)
             }
             (dom_res, bc_res) => {
                 let dom = match dom_res {
@@ -1498,6 +1501,7 @@ fn run_load(rt: &Runtime, specs: &mut [Spec], id: PluginId, log: &mut Vec<(Level
                     name: s.name.clone(),
                     asset_id,
                     settings_key,
+                    storage_id,
                     identity,
                     is_builtin: true,
                     tree: dom,

@@ -46,6 +46,7 @@ pub struct LoadSpec {
     /// The settings file key: "0" for local/built-in plugins (they share one
     /// file), the asset id for installed ones.
     pub settings_key: String,
+    pub(crate) storage_id: Option<super::storage::StorageId>,
     /// Thread security identity (5 for user/cloud plugins, 6 for Studio built-ins).
     pub identity: u8,
     /// True for Roblox Studio built-in plugins (`BuiltInPlugins/Optimized_Embedded_Signature`).
@@ -96,6 +97,8 @@ pub struct VmPlugin {
     pub name: String,
     pub asset_id: i64,
     pub settings_key: String,
+    pub(crate) storage_id: Option<super::storage::StorageId>,
+    pub(crate) storage_user: u64,
     pub identity: u8,
     pub is_builtin: bool,
     /// Scripts started (each stopped on unload).
@@ -229,11 +232,17 @@ pub fn script_env(lua: &Lua, r: Ref, env: &Table) -> mlua::Result<()> {
         .d()
         .class_of(r)
         .is_some_and(|c| c == "Script" || c == "LocalScript");
-    if !is_script {
-        return Ok(());
-    }
     if let Some(root) = plugin_root_of(lua, r) {
-        env.raw_set("plugin", rustudio_engine::runtime::inst_value(lua, root)?)?;
+        // Register only scripts in the original load manifest; a moved-in
+        // foreign script must not gain the owner's storage authority.
+        let registered = lua.app_data_ref::<PluginVm>()
+            .and_then(|v| v.plugin_root_for_script(r)) == Some(root);
+        if registered {
+            super::storage::register_env(lua, env, root)?;
+        }
+        if is_script {
+            env.raw_set("plugin", rustudio_engine::runtime::inst_value(lua, root)?)?;
+        }
     }
     Ok(())
 }
@@ -346,6 +355,7 @@ pub fn load(rt: &Runtime, spec: &LoadSpec) -> Result<Ref, String> {
         &spec.name,
         spec.asset_id,
         &spec.settings_key,
+        spec.storage_id.clone(),
         spec.identity,
         spec.is_builtin,
         ModelTransfer::Clone { tree: &spec.tree, bytecode: &spec.bytecode },
@@ -361,12 +371,13 @@ pub fn load_owned(
     name: &str,
     asset_id: i64,
     settings_key: &str,
+    storage_id: Option<super::storage::StorageId>,
     identity: u8,
     is_builtin: bool,
     dom: WeakDom,
     bytecode: HashMap<Ref, Bytecode>,
 ) -> Result<Ref, String> {
-    load_inner(rt, id, name, asset_id, settings_key, identity, is_builtin, ModelTransfer::Move { dom, bytecode })
+    load_inner(rt, id, name, asset_id, settings_key, storage_id, identity, is_builtin, ModelTransfer::Move { dom, bytecode })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -376,6 +387,7 @@ fn load_inner(
     name: &str,
     asset_id: i64,
     settings_key: &str,
+    storage_id: Option<super::storage::StorageId>,
     identity: u8,
     is_builtin: bool,
     transfer: ModelTransfer<'_>,
@@ -460,6 +472,8 @@ fn load_inner(
             name: name.to_string(),
             asset_id,
             settings_key: settings_key.to_string(),
+            storage_id,
+            storage_user: super::settings::user_id(),
             identity,
             is_builtin,
             scripts: Vec::new(),
