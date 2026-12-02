@@ -94,6 +94,7 @@ impl Editor {
         match a {
             "new" | "open" | "open_roblox" | "open_folder" | "close_place" => (edit, None),
             "import_model" => (true, None),
+            "export_obj" | "export_gltf" => (edit && sel, None),
             "import_3d" => {
                 if self.builtin_tools.plugins_enabled {
                     self.builtin_button_state("AssetImporter", Some("Mesh Importer"), Some("Import"))
@@ -430,6 +431,8 @@ impl Editor {
                 self.cloud.refresh(client, tab);
             }
             "import_model" => self.insert_from_file(),
+            "export_obj" => self.export_obj_selection(),
+            "export_gltf" => self.export_gltf_selection(),
             "import_3d" => {
                 self.trigger_builtin_plugin_button("AssetImporter", Some("Mesh Importer"), Some("Import"));
             }
