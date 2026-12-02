@@ -60,6 +60,13 @@ fn build(doc: &Document, roots: &[Ref], scale: f32, mtl_name: &str, mut gltf: Op
         }
         true
     }).collect();
+    if let Some(scene) = gltf.as_deref_mut() {
+        let (rigs, membership, notes) = motor_rigs(doc, &roots, scale);
+        scene.writer.motor_rigs = rigs;
+        scene.writer.motor_membership = membership;
+        for note in &notes { eprintln!("[glTF export] {note}"); }
+        scene.notes.extend(notes);
+    }
     let mut stack: Vec<_> = roots.iter().rev().copied().map(|r|(r,String::new())).collect();
     let mut seen = HashSet::new();
     let mut meshes: HashMap<String, (mesh::MeshData, Option<std::sync::Arc<skin::Base>>)> = HashMap::new();
@@ -85,6 +92,7 @@ fn build(doc: &Document, roots: &[Ref], scale: f32, mtl_name: &str, mut gltf: Op
         let mut size = sp.draw.size;
         let mut rig = None;
         let mut baked_skin = false;
+
         let corners = if let Some(a) = &sp.mesh_asset {
             if a.id.starts_with("rustudio-truss:") {
                 if !size.is_finite() || size.min_element() <= 0.0 || size.max_element()/size.min_element() > 4096.0 { return Err("Invalid or excessive truss dimensions".into()); }
@@ -149,8 +157,11 @@ fn build(doc: &Document, roots: &[Ref], scale: f32, mtl_name: &str, mut gltf: Op
                     if p.len() != n.len() || p.len() != base.uvs.len() || p.len() % 3 != 0 {
                         return Err("Invalid deformed mesh attributes".into());
                     }
+                    // The renderer stores posed normals multiplied by base.extent.
+                    // The common writer divides by size; compensate for mesh scale
+                    // so nonuniformly scaled skinned meshes keep the rendered normals.
                     p.into_iter().zip(n).zip(base.uvs.iter().copied())
-                        .map(|((p,n),uv)| Corner { p,n,uv }).collect::<Vec<_>>()
+                        .map(|((p,n),uv)| Corner { p,n: n * size / base.extent,uv }).collect::<Vec<_>>()
                 }
             } else {
                 m.positions.iter().zip(&m.normals).zip(&m.uvs).map(|((&p,&n),&uv)| Corner{p:(p-center)/ext,n:n*ext,uv}).collect::<Vec<_>>()
@@ -176,7 +187,10 @@ fn build(doc: &Document, roots: &[Ref], scale: f32, mtl_name: &str, mut gltf: Op
                 eprintln!("[glTF export] {message}");
                 gltf.notes.push(message);
             }
-            gltf.writer.object(doc, object);
+            if let Some(note) = gltf.writer.object(doc, object, Some(r)) {
+                eprintln!("[glTF export] {note}");
+                gltf.notes.push(note);
+            }
             return Ok((obj, mtl, next));
         }
         writeln!(mtl,"newmtl mat_{count}\nKd {} {} {}\nd {alpha}\nillum 1\n",c[0],c[1],c[2]).unwrap();
@@ -315,16 +329,7 @@ impl GltfObject {
     fn new(doc: &Document, r: Ref, roots: &[Ref], name: &str, xf: Xform, size: Vec3, unit: f32,
            corners: &[Corner], color: [f32;3], alpha: f32, rig: Option<Rig>) -> Result<Self,String> {
         if !finite_xf(xf) || !(xf.pos * unit).is_finite() || !Quat::from_mat3(&xf.rot).normalize().is_finite() { return Err("Invalid transform".into()); }
-        let mut parents = Vec::new();
-        let mut cursor = r;
-        while !roots.contains(&cursor) {
-            let Some(inst) = doc.dom.get_by_ref(cursor) else { break; };
-            let parent = inst.parent();
-            let Some(p) = doc.dom.get_by_ref(parent) else { break; };
-            parents.push((parent,p.name.clone()));
-            cursor = parent;
-        }
-        parents.reverse();
+        let parents = export_parents(doc,r,roots);
         if let Some(rig) = &rig {
             let bones = &rig.base.skin.bones;
             if rig.palette.len() != bones.len() || !rig.scale.is_finite() || !rig.palette.iter().all(|m| finite_xf(*m)) {
@@ -362,6 +367,153 @@ impl GltfObject {
         Ok(Self {name:name.into(),parents,xf,unit,vertices,source,color,alpha,rig})
     }
 }
+// Motor6D links rigid BaseParts, not weighted mesh vertices. Build one tree
+// and one skin per connected component, without changing the live document.
+struct MotorJoint {
+    part: Ref,
+    name: String,
+    motor: Option<String>,
+    parent: Option<usize>,
+    rest_part: Xform,
+    current_part: Xform,
+    bind: Xform,
+    current: Xform,
+}
+struct MotorRig {
+    joints: Vec<MotorJoint>,
+    parents: Vec<(Ref, String)>,
+    skin: Option<usize>,
+}
+#[derive(Clone)]
+struct MotorEdge { p0: Ref, p1: Ref, c0: Xform, c1: Xform, name: String }
+
+fn motor_frame_ok(x: Xform, unit: f32) -> bool {
+    finite_xf(x) && (x.pos * unit).is_finite() && x.rot.determinant() > 1e-6
+        && Quat::from_mat3(&x.rot).normalize().is_finite()
+}
+
+fn export_parents(doc: &Document, r: Ref, roots: &[Ref]) -> Vec<(Ref, String)> {
+    let mut parents = Vec::new();
+    let mut cursor = r;
+    while !roots.contains(&cursor) {
+        let Some(inst) = doc.dom.get_by_ref(cursor) else { break; };
+        let parent = inst.parent();
+        let Some(p) = doc.dom.get_by_ref(parent) else { break; };
+        if parent == cursor { break; }
+        parents.push((parent, p.name.clone()));
+        cursor = parent;
+    }
+    parents.reverse();
+    parents
+}
+
+fn motor_rigs(doc: &Document, roots: &[Ref], unit: f32)
+    -> (Vec<MotorRig>, HashMap<Ref, (usize, usize)>, Vec<String>) {
+    use std::collections::VecDeque;
+    let mut parts = HashSet::new();
+    let mut visited = HashSet::new();
+    let mut stack = roots.to_vec();
+    while let Some(r) = stack.pop() {
+        if !visited.insert(r) { continue; }
+        let Some(i) = doc.dom.get_by_ref(r) else { continue; };
+        if doc::is_a(&i.class, "BasePart") { parts.insert(r); }
+        stack.extend(i.children().iter().copied());
+    }
+    let mut rigs = Vec::new();
+    let mut membership = HashMap::new();
+    let mut notes = Vec::new();
+    if parts.len() < 2 { return (rigs, membership, notes); }
+    let mut edges = Vec::<MotorEdge>::new();
+    let mut adjacent = HashMap::<Ref, Vec<usize>>::new();
+    let mut incoming = HashMap::<Ref, Vec<usize>>::new();
+    let mut outgoing = HashMap::<Ref, Vec<usize>>::new();
+    // Some plugins parent Motor6Ds outside their two parts. Scan the DOM once,
+    // but never pull unselected geometry into the exported skeleton.
+    for i in doc.dom.descendants_of(doc.dom.root_ref()) {
+        if i.class != "Motor6D" || !rustudio_core::body::joint_enabled(doc, i.referent()) { continue; }
+        let Some((p0,p1,c0,c1)) = rustudio_core::body::joint_frames_for(doc, i) else { continue; };
+        if !parts.contains(&p0) || !parts.contains(&p1) { continue; }
+        let k = edges.len();
+        edges.push(MotorEdge { p0,p1,c0,c1,name:i.name.clone() });
+        adjacent.entry(p0).or_default().push(k);
+        adjacent.entry(p1).or_default().push(k);
+        incoming.entry(p1).or_default().push(k);
+        outgoing.entry(p0).or_default().push(k);
+    }
+    let mut seen = HashSet::new();
+    for edge in &edges {
+        if !seen.insert(edge.p0) { continue; }
+        let mut component = vec![edge.p0];
+        let mut q = VecDeque::from([edge.p0]);
+        while let Some(p) = q.pop_front() {
+            for &k in &adjacent[&p] {
+                let e = &edges[k];
+                let other = if e.p0 == p { e.p1 } else { e.p0 };
+                if seen.insert(other) { component.push(other); q.push_back(other); }
+            }
+        }
+        let label = doc.dom.get_by_ref(edge.p0).map(|i| i.name.as_str()).unwrap_or("Motor6D rig");
+        let make = (|| -> Result<MotorRig, &'static str> {
+            if component.len() > 65536 { return Err("too many joints"); }
+            if component.iter().any(|p| incoming.get(p).is_some_and(|v| v.len() > 1)) {
+                return Err("multiple incoming Motor6Ds");
+            }
+            let candidates: Vec<_> = component.iter().copied().filter(|p| !incoming.contains_key(p)).collect();
+            if candidates.len() != 1 { return Err("cyclic or ambiguous Motor6D graph"); }
+            let root = candidates[0];
+            let frame = |p| doc::xform_of(doc, p).filter(|x| motor_frame_ok(*x, unit)).ok_or("invalid part CFrame");
+            let name = |p| doc.dom.get_by_ref(p).map(|i| i.name.clone()).ok_or("missing part");
+            let root_frame = frame(root)?;
+            let mut joints = vec![MotorJoint { part:root, name:name(root)?, motor:None, parent:None,
+                rest_part:root_frame, current_part:root_frame, bind:root_frame, current:root_frame }];
+            let mut cursor = 0;
+            while cursor < joints.len() {
+                let p = joints[cursor].part;
+                let rest = joints[cursor].rest_part;
+                if let Some(children) = outgoing.get(&p) {
+                    for &k in children {
+                        let e = &edges[k];
+                        if !motor_frame_ok(e.c0,unit) || !motor_frame_ok(e.c1,unit) { return Err("invalid C0/C1"); }
+                        let c0 = e.c0.orthonormalized();
+                        let c1 = e.c1.orthonormalized();
+                        // At rest: Part1 = Part0 * C0 * inverse(C1).
+                        // Current pose uses the document's actual part frames;
+                        // applying Transform again would double the pose.
+                        let bind = compose(rest,c0);
+                        let rest_part = compose(bind,c1.inverse());
+                        let current_part = frame(e.p1)?;
+                        let current = compose(current_part,c1);
+                        if ![bind, rest_part, current].into_iter().all(|x|motor_frame_ok(x,unit)) {
+                            return Err("invalid joint frame");
+                        }
+                        if joints.len() >= component.len() { return Err("cyclic Motor6D graph"); }
+                        joints.push(MotorJoint { part:e.p1, name:name(e.p1)?, motor:Some(e.name.clone()), parent:Some(cursor),
+                            rest_part,current_part,bind,current });
+                    }
+                }
+                cursor += 1;
+            }
+            if joints.len() != component.len() { return Err("incomplete Motor6D tree"); }
+            let mut parents = export_parents(doc,root,roots);
+            for j in &joints[1..] {
+                let other = export_parents(doc,j.part,roots);
+                let common = parents.iter().zip(&other).take_while(|(a,b)|a.0==b.0).count();
+                parents.truncate(common);
+            }
+            Ok(MotorRig { joints, parents, skin:None })
+        })();
+        match make {
+            Ok(rig) => {
+                let k = rigs.len();
+                for (i,j) in rig.joints.iter().enumerate() { membership.insert(j.part,(k,i)); }
+                rigs.push(rig);
+            }
+            Err(e) => notes.push(format!("{label}: {e}; Motor6D component exported without rigid skin")),
+        }
+    }
+    (rigs,membership,notes)
+}
+
 #[derive(Default)]
 struct GltfScene { writer: GltfWriter, warnings: Vec<String>, notes: Vec<String> }
 #[derive(Default)]
@@ -370,6 +522,8 @@ struct GltfWriter {
     meshes: Vec<Value>, materials: Vec<Value>, skins: Vec<Value>, roots: Vec<usize>,
     // Cache the node and its world-space pivot (studs) once per group.
     groups: HashMap<Ref,(usize,Xform)>,
+    motor_rigs: Vec<MotorRig>,
+    motor_membership: HashMap<Ref,(usize,usize)>,
 }
 impl GltfWriter {
     fn accessor(&mut self, bytes: &[u8], component: u32, kind: &str, count: usize, target: Option<u32>, bounds: Option<([f32;3],[f32;3])>) -> usize {
@@ -392,10 +546,10 @@ impl GltfWriter {
             self.nodes[p]["children"].as_array_mut().unwrap().push(json!(child));
         } else {self.roots.push(child);}
     }
-    fn object(&mut self, doc: &Document, obj:GltfObject) {
+    fn groups_for(&mut self, doc: &Document, parents: &[(Ref,String)], unit: f32) -> (Option<usize>, Xform) {
         let mut parent=None;
         let mut parent_world = Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY };
-        for (id,name) in &obj.parents {
+        for (id,name) in parents {
             let (node, world) = if let Some(&cached) = self.groups.get(id) {
                 cached
             } else {
@@ -403,12 +557,12 @@ impl GltfWriter {
                 // PivotOffset, explicit WorldPivotData, or descendant bounds.
                 // Non-spatial containers inherit their parent's frame.
                 let world = crate::part_drag::editor_model_pivot(doc, *id)
-                    .filter(|p| finite_xf(*p) && (p.pos * obj.unit).is_finite()
+                    .filter(|p| finite_xf(*p) && (p.pos * unit).is_finite()
                         && p.rot.determinant() > 0.0)
                     .map(Xform::orthonormalized)
                     .unwrap_or(parent_world);
                 let local = compose(parent_world.inverse(), world);
-                let (translation, rotation) = trs(local, obj.unit);
+                let (translation, rotation) = trs(local, unit);
                 let node = self.node(json!({"name":name,"translation":translation,"rotation":rotation}));
                 self.attach(parent,node);
                 self.groups.insert(*id,(node,world));
@@ -417,10 +571,97 @@ impl GltfWriter {
             parent=Some(node);
             parent_world=world;
         }
+        (parent,parent_world)
+    }
+    fn motor_skin(&mut self, doc: &Document, k: usize, unit: f32) -> usize {
+        if let Some(skin) = self.motor_rigs[k].skin { return skin; }
+        let parents = self.motor_rigs[k].parents.clone();
+        let (parent, parent_world) = self.groups_for(doc,&parents,unit);
+        let name = format!("{}_Motor6D", self.motor_rigs[k].joints[0].name);
+        let skeleton = self.node(json!({"name":name}));
+        self.attach(parent,skeleton);
+        // Bind vertices use world coordinates in meters. Inverse bind matrices
+        // therefore map world bind coordinates directly to joint space.
+        let matrices: Vec<_> = self.motor_rigs[k].joints.iter()
+            .flat_map(|j|matrix(j.bind.inverse(),unit)).collect();
+        let len = self.motor_rigs[k].joints.len();
+        let ib = self.floats(matrices,"MAT4",len,None,None);
+        let mut nodes = Vec::with_capacity(len);
+        for i in 0..len {
+            let j = &self.motor_rigs[k].joints[i];
+            let parent_frame = j.parent.map(|p| self.motor_rigs[k].joints[p].current).unwrap_or(parent_world);
+            let (translation,rotation) = trs(compose(parent_frame.inverse(),j.current),unit);
+            let mut value = json!({"name":j.name,"translation":translation,"rotation":rotation});
+            if let Some(motor) = &j.motor { value["extras"] = json!({"Motor6D":motor}); }
+            let attach_to = j.parent.map(|p|nodes[p]).unwrap_or(skeleton);
+            let node = self.node(value);
+            self.attach(Some(attach_to),node);
+            nodes.push(node);
+        }
+        let skin = self.skins.len();
+        self.skins.push(json!({"name":name,"joints":nodes,"inverseBindMatrices":ib,"skeleton":skeleton}));
+        self.motor_rigs[k].skin = Some(skin);
+        skin
+    }
+    // The renderer already knows which BasePart drives each native mesh bone.
+    // Reuse those Motor6D joints when the mapping is complete and unambiguous.
+    // Different meshes may need different inverse binds even with shared joints.
+    fn motor_native_binding(&self, doc: &Document, obj: &GltfObject, part: Ref, k: usize)
+        -> Option<(Vec<usize>, Vec<Xform>)>
+    {
+        let rig = obj.rig.as_ref()?;
+        let lookup = skin::lookup(doc, part, &rig.base);
+        if lookup.bones.len() != rig.palette.len() { return None; }
+        let mut used = HashSet::new();
+        let mut joints = Vec::with_capacity(lookup.bones.len());
+        let mut inverse_binds = Vec::with_capacity(lookup.bones.len());
+        for (i, target) in lookup.bones.iter().enumerate() {
+            let Some(skin::Target::Part(target)) = *target else { return None; };
+            let &(component, j) = self.motor_membership.get(&target)?;
+            if component != k || !used.insert(j) { return None; }
+            let joint = &self.motor_rigs[k].joints[j];
+            // Native palette maps mesh-local vertices to posed part space.
+            // J * IBM = mesh_world * palette, with J the exported joint frame.
+            let inverse_bind = compose(joint.current.inverse(), compose(obj.xf, rig.palette[i]));
+            if !motor_frame_ok(inverse_bind, obj.unit) { return None; }
+            joints.push(j);
+            inverse_binds.push(inverse_bind);
+        }
+        (!joints.is_empty()).then_some((joints, inverse_binds))
+    }
+    fn object(&mut self, doc: &Document, mut obj:GltfObject, part:Option<Ref>) -> Option<String> {
+        let motor = part.and_then(|p|self.motor_membership.get(&p).copied());
+        let mut note = None;
+        let mut rigid = None;
+        let mut native_motor = None;
+        if let Some((k,j)) = motor {
+            if obj.rig.is_some() {
+                native_motor = part.and_then(|p| self.motor_native_binding(doc, &obj, p, k))
+                    .map(|(joints, inverse_binds)| (k, joints, inverse_binds));
+                if native_motor.is_none() {
+                    note = Some(format!("{}: native mesh skin preserved separately from Motor6D armature (no complete unique BasePart mapping)",obj.name));
+                }
+            } else {
+                let joint = &self.motor_rigs[k].joints[j];
+                // Preserve the rendered offset/scale, but move the vertices
+                // from the current part frame into the Motor6D rest frame.
+                let rest = compose(joint.rest_part,compose(joint.current_part.inverse(),obj.xf));
+                if motor_frame_ok(rest,obj.unit) && obj.vertices.iter().all(|v|
+                    (rest.rot*v.p+rest.pos*obj.unit).is_finite() && (rest.rot*v.n).is_finite()) {
+                    for v in &mut obj.vertices {
+                        v.p = rest.rot*v.p+rest.pos*obj.unit;
+                        v.n = (rest.rot*v.n).normalize_or_zero();
+                    }
+                    rigid = Some((k,j));
+                } else { note = Some(format!("{}: invalid Motor6D bind geometry; exported static",obj.name)); }
+            }
+        }
+        let (parent,parent_world) = if rigid.is_some() || native_motor.is_some() {
+            (None,Xform { pos:Vec3::ZERO, rot:glam::Mat3::IDENTITY })
+        } else { self.groups_for(doc,&obj.parents,obj.unit) };
         // Part frames are already in world space in Roblox. glTF node TRS is
         // parent-local; rebasing avoids applying a Model's transform twice.
         let local_xf = compose(parent_world.inverse(), obj.xf);
-        let mut obj=obj;
         let mut index_accessor=None;
         if obj.rig.is_none() && obj.vertices.len() <= u32::MAX as usize {
             let mut ids=HashMap::<[u32;8],u32>::new();
@@ -443,8 +684,23 @@ impl GltfWriter {
         let n=self.floats(obj.vertices.iter().flat_map(|v|v.n.to_array()),"VEC3",count,Some(34962),None);
         let uv=self.floats(obj.vertices.iter().flat_map(|v|v.uv.to_array()),"VEC2",count,Some(34962),None);
         let mut attrs=json!({"POSITION":p,"NORMAL":n,"TEXCOORD_0":uv});
-        let skin_idx=if let Some(rig)=&obj.rig {
+        let skin_idx=if let Some((k,j))=rigid {
+            let skin=self.motor_skin(doc,k,obj.unit);
+            let joint=j as u16;
+            let ids:Vec<u8>=(0..count).flat_map(|_|[joint,0,0,0].into_iter().flat_map(u16::to_le_bytes)).collect();
+            let ja=self.accessor(&ids,5123,"VEC4",count,Some(34962),None);
+            let wa=self.floats((0..count).flat_map(|_|[1.0,0.0,0.0,0.0]),"VEC4",count,Some(34962),None);
+            attrs["JOINTS_0"]=json!(ja);attrs["WEIGHTS_0"]=json!(wa);Some(skin)
+        }else if let Some(rig)=&obj.rig {
             let base=&rig.base;
+            let (joints, ib, skeleton) = if let Some((k, slots, inverse_binds)) = native_motor {
+                let shared = self.motor_skin(doc,k,obj.unit);
+                let shared_joints = self.skins[shared]["joints"].as_array().expect("Motor6D joint array");
+                let joints: Vec<usize> = slots.iter().map(|&i| shared_joints[i].as_u64().expect("Motor6D joint index") as usize).collect();
+                let skeleton = self.skins[shared]["skeleton"].as_u64().expect("Motor6D skeleton index") as usize;
+                let ib = self.floats(inverse_binds.iter().flat_map(|b|matrix(*b,obj.unit)),"MAT4",joints.len(),None,None);
+                (joints, ib, skeleton)
+            } else {
             let bind:Vec<Xform>=base.skin.bones.iter().map(|b|Xform{pos:(b.pos-base.center)*rig.scale,rot:b.rot}).collect();
             let now:Vec<Xform>=bind.iter().zip(&rig.palette).map(|(&b,&pal)|compose(pal,b)).collect();
             // Inverse bind transforms map part-local vertices to joint-local
@@ -460,6 +716,8 @@ impl GltfWriter {
                 joints.push(self.node(json!({"name":b.name,"translation":translation,"rotation":rotation})));
             }
             for (i,b) in base.skin.bones.iter().enumerate(){self.attach(Some(b.parent.map(|p|joints[p]).unwrap_or(skeleton)),joints[i]);}
+            (joints, ib, skeleton)
+            };
             let ids:Vec<u8>=obj.source.iter().flat_map(|&c|{
                 let mut ids=base.skin.corner_bones[c];
                 for (id,&w) in ids.iter_mut().zip(&base.skin.corner_weights[c]){if w==0.0{*id=0;}}
@@ -479,7 +737,12 @@ impl GltfWriter {
         let node=if let Some(s)=skin_idx{json!({"name":obj.name,"mesh":mesh,"skin":s})}else{
             let (translation,rotation)=trs(local_xf,obj.unit);json!({"name":obj.name,"mesh":mesh,"translation":translation,"rotation":rotation})
         };
-        let i=self.node(node);self.attach(parent,i);
+        let i=self.node(node);
+        // A skinned mesh ignores its own world transform in glTF. Rigid
+        // skins use world-space bind vertices, so keep their mesh nodes at
+        // scene root; the armature retains the Model's original hierarchy.
+        self.attach(if rigid.is_some(){None}else{parent},i);
+        note
     }
     fn finish(self, warnings:Vec<String>, notes:Vec<String>, embedded:bool)->(Value,Vec<u8>){
         let mut buffer=json!({"byteLength":self.bin.len()});
@@ -526,10 +789,20 @@ mod gltf_tests {
     #[test] fn base64_padding(){assert_eq!(base64_data(b""),"");assert_eq!(base64_data(b"f"),"Zg==");assert_eq!(base64_data(b"fo"),"Zm8=");assert_eq!(base64_data(b"foo"),"Zm9v");}
     #[test] fn glb_header_and_alignment(){let b=glb_bytes(b"{}".to_vec(),vec![1,2,3]).unwrap();assert_eq!(&b[..4],b"glTF");assert_eq!(u32::from_le_bytes(b[8..12].try_into().unwrap()) as usize,b.len());assert_eq!(&b[16..20],b"JSON");assert_eq!(&b[28..32],b"BIN\0");assert_eq!(b.len()%4,0);}
     #[test] fn skin_bind_identity(){let x=Xform{pos:Vec3::new(1.0,2.0,3.0),rot:glam::Mat3::IDENTITY};let m=Mat4::from_cols_array(&matrix(x,0.28))*Mat4::from_cols_array(&matrix(x.inverse(),0.28));assert!(m.abs_diff_eq(Mat4::IDENTITY,1e-5));}
+    #[test] fn motor_native_inverse_bind_preserves_weighted_pose() {
+        let frame = |p, a| Xform { pos:p, rot:glam::Mat3::from_rotation_z(a) };
+        let mesh = frame(Vec3::new(3.0,-2.0,5.0),0.3);
+        let palette = frame(Vec3::new(-1.0,4.0,2.0),-0.8);
+        let joint = frame(Vec3::new(7.0,2.0,-4.0),1.2);
+        let ib = compose(joint.inverse(),compose(mesh,palette));
+        let unit = 0.28;
+        let m = |x| Mat4::from_cols_array(&matrix(x,unit));
+        assert!((m(joint)*m(ib)).abs_diff_eq(m(mesh)*m(palette),1e-5));
+    }
     #[test] fn static_triangle_document(){
         let mut w=GltfWriter::default();
-        w.object(&Document::empty(), GltfObject{name:"Triangle".into(),parents:vec![],xf:Xform{pos:Vec3::Y,rot:glam::Mat3::IDENTITY},unit:0.28,
-            vertices:[Vec3::ZERO,Vec3::X,Vec3::Y].into_iter().map(|p|Corner{p,n:Vec3::Z,uv:Vec2::ZERO}).collect(),source:vec![0,1,2],color:[1.0;3],alpha:1.0,rig:None});
+        let _ = w.object(&Document::empty(), GltfObject{name:"Triangle".into(),parents:vec![],xf:Xform{pos:Vec3::Y,rot:glam::Mat3::IDENTITY},unit:0.28,
+            vertices:[Vec3::ZERO,Vec3::X,Vec3::Y].into_iter().map(|p|Corner{p,n:Vec3::Z,uv:Vec2::ZERO}).collect(),source:vec![0,1,2],color:[1.0;3],alpha:1.0,rig:None},None);
         let (j,b)=w.finish(vec![],vec![],true);
         assert_eq!(j["asset"]["version"],json!("2.0"));
         assert_eq!(j["accessors"][0]["count"],json!(3));
@@ -679,10 +952,10 @@ mod export_integration_tests {
         });
         let unit = 0.28;
         let mut writer = GltfWriter::default();
-        writer.object(&doc, GltfObject { name: "SkinMesh".into(), parents: vec![(model,"SkinModel".into())],
+        let _ = writer.object(&doc, GltfObject { name: "SkinMesh".into(), parents: vec![(model,"SkinModel".into())],
             xf: part_frame, unit, vertices: positions.into_iter().map(|p| Corner {p,n:Vec3::Z,uv:Vec2::ZERO}).collect(),
             source: vec![0,1,2], color:[1.0;3], alpha:1.0,
-            rig: Some(Rig {base,palette:vec![identity],scale:Vec3::ONE}) });
+            rig: Some(Rig {base,palette:vec![identity],scale:Vec3::ONE}) },None);
         let (json,bin) = writer.finish(vec![],vec![],false);
         let nodes = json["nodes"].as_array().unwrap();
         let find = |name: &str| nodes.iter().position(|n| n["name"] == name).unwrap();
@@ -756,8 +1029,8 @@ mod export_integration_tests {
         let mut w=GltfWriter::default();
         let vertices=[Vec3::ZERO,Vec3::X,Vec3::Y,Vec3::ZERO,Vec3::Y,Vec3::NEG_X]
             .into_iter().map(|p|Corner{p,n:Vec3::Z,uv:Vec2::ZERO}).collect();
-        w.object(&Document::empty(), GltfObject{name:"Quad".into(),parents:vec![],xf:Xform{pos:Vec3::ZERO,rot:glam::Mat3::IDENTITY},unit:1.0,
-            vertices,source:(0..6).collect(),color:[1.0;3],alpha:1.0,rig:None});
+        let _ = w.object(&Document::empty(), GltfObject{name:"Quad".into(),parents:vec![],xf:Xform{pos:Vec3::ZERO,rot:glam::Mat3::IDENTITY},unit:1.0,
+            vertices,source:(0..6).collect(),color:[1.0;3],alpha:1.0,rig:None},None);
         let prim=&w.meshes[0]["primitives"][0];
         let ia=prim["indices"].as_u64().unwrap() as usize;
         let pa=prim["attributes"]["POSITION"].as_u64().unwrap() as usize;
@@ -768,4 +1041,153 @@ mod export_integration_tests {
         let ids:Vec<_>=w.bin[off..off+24].chunks_exact(4).map(|b|u32::from_le_bytes(b.try_into().unwrap())).collect();
         assert_eq!(ids,vec![0,1,2,0,2,3]);
     }
+    fn motor_part(doc: &mut Document, model: Ref, name: &str, frame: Xform) -> Ref {
+        doc.insert(model, InstanceBuilder::new("Part").with_name(name)
+            .with_property("Size", Vector3::new(2.0, 3.0, 1.0))
+            .with_property("CFrame", frame.to_cframe()))
+    }
+    fn motor_joint(doc: &mut Document, parent: Ref, child: Ref, c0: Xform, c1: Xform, enabled: bool) -> Ref {
+        doc.insert(parent, InstanceBuilder::new("Motor6D").with_name("TestJoint")
+            .with_property("Part0", Variant::Ref(parent)).with_property("Part1", Variant::Ref(child))
+            .with_property("C0", c0.to_cframe()).with_property("C1", c1.to_cframe())
+            .with_property("Enabled", Variant::Bool(enabled)))
+    }
+    fn accessor_data<'a>(json: &Value, bin: &'a [u8], index: usize) -> &'a [u8] {
+        let a = &json["accessors"][index];
+        let v = &json["bufferViews"][a["bufferView"].as_u64().unwrap() as usize];
+        let off = v["byteOffset"].as_u64().unwrap() as usize;
+        let len = v["byteLength"].as_u64().unwrap() as usize;
+        &bin[off..off+len]
+    }
+    fn read_floats(data: &[u8]) -> Vec<f32> {
+        data.chunks_exact(4).map(|b|f32::from_le_bytes(b.try_into().unwrap())).collect()
+    }
+    #[test]
+    fn motor6d_shared_skin_preserves_pose_and_joint_hierarchy() {
+        let mut doc = Document::new_place();
+        let parent = doc.default_parent();
+        let model_pivot = Xform::from_orientation_deg(Vec3::new(12.0,5.0,-7.0),Vec3::new(0.0,40.0,0.0));
+        let model = doc.insert(parent,InstanceBuilder::new("Model").with_name("MotorRig")
+            .with_property("WorldPivotData",Variant::OptionalCFrame(Some(model_pivot.to_cframe()))));
+        let root_xf = Xform::from_orientation_deg(Vec3::new(14.0,6.0,-9.0),Vec3::new(10.0,30.0,15.0));
+        let c0 = Xform::from_orientation_deg(Vec3::new(0.0,2.0,0.0),Vec3::new(5.0,15.0,0.0));
+        let c1 = Xform::from_orientation_deg(Vec3::new(0.0,-1.0,0.25),Vec3::new(0.0,0.0,20.0));
+        let pose = Xform::from_orientation_deg(Vec3::new(0.0,0.5,0.0),Vec3::new(35.0,0.0,20.0));
+        let rest_child = compose(compose(root_xf,c0),c1.inverse());
+        let child_xf = compose(compose(compose(root_xf,c0),pose),c1.inverse());
+        let root = motor_part(&mut doc,model,"Torso",root_xf);
+        let child = motor_part(&mut doc,model,"Arm",child_xf);
+        motor_joint(&mut doc,root,child,c0,c1,true);
+        let unit = 0.28;
+        let mut scene = GltfScene::default();
+        let (_,_,count,skipped) = build(&doc,&[model],unit,"",Some(&mut scene)).unwrap();
+        assert_eq!((count,skipped),(2,0));
+        assert!(scene.notes.is_empty(),"{:?}",scene.notes);
+        let (j,b) = scene.writer.finish(scene.warnings,scene.notes,false);
+        let nodes = j["nodes"].as_array().unwrap();
+        let skins = j["skins"].as_array().unwrap();
+        assert_eq!(skins.len(),1);
+        let joints = skins[0]["joints"].as_array().unwrap();
+        assert_eq!(joints.len(),2);
+        let i0 = joints[0].as_u64().unwrap() as usize;
+        let i1 = joints[1].as_u64().unwrap() as usize;
+        assert_eq!(nodes[i0]["children"],json!([i1]));
+        assert_eq!(nodes[i1]["extras"]["Motor6D"],"TestJoint");
+        let m = nodes.iter().position(|n| n["name"]=="MotorRig").unwrap();
+        assert_frame(node_frame(&nodes[m],unit),model_pivot);
+        let world0 = compose(model_pivot,node_frame(&nodes[i0],unit));
+        let world1 = compose(world0,node_frame(&nodes[i1],unit));
+        assert_frame(world0,root_xf);
+        assert_frame(world1,compose(child_xf,c1));
+        let ib = read_floats(accessor_data(&j,&b,skins[0]["inverseBindMatrices"].as_u64().unwrap() as usize));
+        let bind1 = Mat4::from_cols_array(&ib[16..32].try_into().unwrap());
+        assert!(bind1.abs_diff_eq(Mat4::from_cols_array(&matrix(compose(rest_child,c1).inverse(),unit)),1e-5));
+        let deform = Mat4::from_cols_array(&matrix(world1,unit))*bind1;
+        let mesh_nodes: Vec<_> = nodes.iter().filter(|n|n.get("mesh").is_some()).collect();
+        assert_eq!(mesh_nodes.len(),2);
+        assert!(mesh_nodes.iter().all(|n|n["skin"]==json!(0)));
+        let mesh_node = mesh_nodes.iter().find(|n|n["name"]=="Arm").unwrap();
+        let prim = &j["meshes"][mesh_node["mesh"].as_u64().unwrap() as usize]["primitives"][0];
+        let attrs = &prim["attributes"];
+        let data = |key: &str| accessor_data(&j,&b,attrs[key].as_u64().unwrap() as usize);
+        assert!(data("JOINTS_0").chunks_exact(8).all(|v|v==[1,0,0,0,0,0,0,0]));
+        assert!(read_floats(data("WEIGHTS_0")).chunks_exact(4).all(|v|v==[1.0,0.0,0.0,0.0]));
+        let positions = read_floats(data("POSITION"));
+        // Every posed vertex must land on the original part, not at its rest pose.
+        let inv = child_xf.inverse();
+        for p in positions.chunks_exact(3) {
+            let world = deform.transform_point3(Vec3::new(p[0],p[1],p[2]))/unit;
+            let local = inv.apply(world).abs();
+            assert!(local.abs_diff_eq(Vec3::new(1.0,1.5,0.5),2e-4),"{local:?}");
+        }
+        // The OBJ path is unchanged and still exports the current pose.
+        let (_,_,count,skipped) = build(&doc,&[model],unit,"fixture.mtl",None).unwrap();
+        assert_eq!((count,skipped),(2,0));
+        if let Some(dir) = std::env::var_os("RUSTUDIO_EXPORT_TEST_DIR") {
+            let dir = PathBuf::from(dir); fs::create_dir_all(&dir).unwrap();
+            let exporter = GltfExporter { meters_per_stud:unit };
+            exporter.export(&doc,&[model],&dir.join("motor6d.glb")).unwrap();
+            exporter.export(&doc,&[model],&dir.join("motor6d.gltf")).unwrap();
+        }
+    }
+    #[test]
+    fn motor6d_disabled_selection_and_cycles_are_safe() {
+        let mut doc = Document::new_place();
+        let parent = doc.default_parent();
+        let model = doc.insert(parent,InstanceBuilder::new("Model").with_name("InvalidRig"));
+        let x = Xform { pos:Vec3::ZERO,rot:glam::Mat3::IDENTITY };
+        let a = motor_part(&mut doc,model,"A",x);
+        let b = motor_part(&mut doc,model,"B",x);
+        let c = motor_part(&mut doc,model,"C",x);
+        motor_joint(&mut doc,a,b,x,x,true);
+        motor_joint(&mut doc,b,c,x,x,false);
+        let (rigs,map,notes) = motor_rigs(&doc,&[model],1.0);
+        assert_eq!(rigs.len(),1); assert_eq!(map.len(),2); assert!(!map.contains_key(&c)); assert!(notes.is_empty());
+        assert!(motor_rigs(&doc,&[b,c],1.0).0.is_empty());
+        motor_joint(&mut doc,b,a,x,x,true);
+        let (rigs,map,notes) = motor_rigs(&doc,&[model],1.0);
+        assert!(rigs.is_empty()); assert!(map.is_empty()); assert_eq!(notes.len(),1);
+        let mut scene=GltfScene::default();
+        let (_,_,count,skipped)=build(&doc,&[model],1.0,"",Some(&mut scene)).unwrap();
+        assert_eq!((count,skipped),(3,0)); assert!(scene.writer.skins.is_empty());
+    }
+
+    #[test]
+    fn motor6d_r6_and_r15_topologies_use_one_skin_each() {
+        let r6 = [("HumanoidRootPart",usize::MAX),("Torso",0),("Head",1),
+            ("Left Arm",1),("Right Arm",1),("Left Leg",1),("Right Leg",1)];
+        let r15 = [("HumanoidRootPart",usize::MAX),("LowerTorso",0),("UpperTorso",1),("Head",2),
+            ("LeftUpperArm",2),("LeftLowerArm",4),("LeftHand",5),("RightUpperArm",2),
+            ("RightLowerArm",7),("RightHand",8),("LeftUpperLeg",1),("LeftLowerLeg",10),
+            ("LeftFoot",11),("RightUpperLeg",1),("RightLowerLeg",13),("RightFoot",14)];
+        for (label, topology) in [("R6",r6.as_slice()),("R15",r15.as_slice())] {
+            let mut doc = Document::new_place();
+            let parent = doc.default_parent();
+            let model = doc.insert(parent,InstanceBuilder::new("Model").with_name(label));
+            let identity = Xform { pos:Vec3::ZERO,rot:glam::Mat3::IDENTITY };
+            let mut parts = Vec::new();
+            let mut frames = Vec::<Xform>::new();
+            for (i,&(name,p)) in topology.iter().enumerate() {
+                let frame = if i==0 {identity} else {
+                    compose(frames[p],Xform {pos:Vec3::new(i as f32*0.25,2.0,0.0),rot:glam::Mat3::IDENTITY})
+                };
+                let part = motor_part(&mut doc,model,name,frame);
+                if i!=0 {
+                    motor_joint(&mut doc,parts[p],part,compose(frames[p].inverse(),frame),identity,true);
+                }
+                frames.push(frame);parts.push(part);
+            }
+            let mut scene=GltfScene::default();
+            let (_,_,count,skipped)=build(&doc,&[model],0.28,"",Some(&mut scene)).unwrap();
+            assert_eq!((count,skipped),(topology.len(),0));
+            assert_eq!(scene.writer.skins.len(),1);
+            assert_eq!(scene.writer.skins[0]["joints"].as_array().unwrap().len(),topology.len());
+            assert_eq!(scene.writer.nodes.iter().filter(|n|n.get("mesh").is_some() && n["skin"]==json!(0)).count(),topology.len());
+            if let Some(dir)=std::env::var_os("RUSTUDIO_EXPORT_TEST_DIR") {
+                let dir=PathBuf::from(dir);fs::create_dir_all(&dir).unwrap();
+                GltfExporter{meters_per_stud:0.28}.export(&doc,&[model],&dir.join(format!("motor6d_{label}.glb"))).unwrap();
+            }
+        }
+    }
+
 }
