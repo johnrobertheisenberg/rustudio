@@ -1322,6 +1322,24 @@ pub fn to_curve_animation(
 // 3. FBX Animation Import (`rustudio_core::fbx_anim::read`)
 // ============================================================================
 
+fn resolve_fbx_track(rig: &RigCache, name: &str) -> Result<Option<String>, String> {
+    let has = |key: &str| rig.joints_by_part.contains_key(key)
+        || rig.root_part_name.as_deref() == Some(key);
+    if has(name) { return Ok(Some(name.to_owned())); }
+    let short = name.rsplit(':').next().unwrap_or(name);
+    if short != name && has(short) { return Ok(Some(short.to_owned())); }
+    let mut matches: Vec<&str> = rig.joints_by_part.iter()
+        .filter(|(_, joint)| joint.name == name || joint.name == short)
+        .map(|(key, _)| key.as_str()).collect();
+    matches.sort_unstable();
+    matches.dedup();
+    match matches.as_slice() {
+        [] => Ok(None),
+        [key] => Ok(Some((*key).to_owned())),
+        _ => Err(format!("Ambiguous FBX joint {name}: {}", matches.join(", "))),
+    }
+}
+
 /// Imports a binary FBX 7.x animation file into [`AnimationData`].
 pub fn import_fbx_file(
     path: &Path,
@@ -1355,17 +1373,22 @@ pub fn import_fbx_file(
         1.0
     };
 
-    // Prefer filtering to bones present on the rig; if none match, keep all bones.
-    let any_rig_match = !rig.joints_by_part.is_empty()
-        && clip
-            .bones
-            .iter()
-            .any(|b| rig.joints_by_part.contains_key(&b.name));
-
+    // Bind to the editor's actual track keys, including root motion. Do not
+    // report a successful import when no track can animate the selected rig.
+    let has_rig = rig.root_ref.is_some() || !rig.joints_by_part.is_empty();
+    let mut skipped = Vec::new();
+    let mut bound = BTreeSet::new();
     let root = data.instances.entry("Root".to_string()).or_default();
     for bone in &clip.bones {
-        if any_rig_match && !rig.joints_by_part.contains_key(&bone.name) {
-            continue;
+        let key = if has_rig {
+            let Some(key) = resolve_fbx_track(rig, &bone.name)? else {
+                skipped.push(bone.name.clone());
+                continue;
+            };
+            key
+        } else { bone.name.clone() };
+        if !bound.insert(key.clone()) {
+            return Err(format!("Multiple FBX tracks target {key}; use unique bone/joint names"));
         }
         let mut track = Track::new(TrackType::CFrame);
         for (i, &t) in clip.times.iter().enumerate() {
@@ -1374,24 +1397,29 @@ pub fn import_fbx_file(
             };
             let pos = xf.pos.as_vec3();
             let rot = xf.rot.as_mat3();
-            let safe_pos = if pos.is_finite() {
-                pos * scale
-            } else {
-                Vec3::ZERO
-            };
-            let safe_rot = if rot.is_finite() { rot } else { Mat3::IDENTITY };
+            let safe_pos = pos * scale;
+            if !safe_pos.is_finite() || !rot.is_finite() || rot.determinant() <= 1e-6
+                || !(t as f32).is_finite() {
+                return Err(format!("Invalid FBX pose for {} at {t}s", bone.name));
+            }
             let tick = seconds_to_tick(t as f32).max(0);
             track.add_keyframe(
                 tick,
                 Keyframe::new_pose(KeyframeValue::CFrame(Xform {
                     pos: safe_pos,
-                    rot: safe_rot,
+                    rot,
                 })),
             );
         }
         if !track.is_empty() {
-            root.tracks.insert(bone.name.clone(), track);
+            root.tracks.insert(key, track);
         }
+    }
+    if root.tracks.is_empty() {
+        return Err("FBX contains no usable animation tracks for the selected rig".into());
+    }
+    if !skipped.is_empty() {
+        eprintln!("[FBX animation] unmatched tracks: {}", skipped.join(", "));
     }
 
     data.set_end_tick();
@@ -1507,6 +1535,14 @@ mod tests {
     };
     use crate::anim_editor::state::{MigrationChoice, ValidationSeverity};
     use rbx_dom_weak::types::CFrame;
+
+    #[test]
+    fn fbx_track_resolves_root_and_namespace() {
+        let mut rig = RigCache::default();
+        rig.root_part_name = Some("HumanoidRootPart".into());
+        assert_eq!(resolve_fbx_track(&rig, "Armature:HumanoidRootPart").unwrap().as_deref(), Some("HumanoidRootPart"));
+        assert_eq!(resolve_fbx_track(&rig, "UnknownBone").unwrap(), None);
+    }
 
     fn make_simple_r15_rig(doc: &mut Document) -> Ref {
         let ws = doc.workspace().unwrap();
