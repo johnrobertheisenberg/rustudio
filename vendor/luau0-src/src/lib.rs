@@ -26,6 +26,8 @@ pub struct Artifacts {
     lib_dir: PathBuf,
     libs: Vec<String>,
     cpp_stdlib: Option<String>,
+    extra_link_dirs: Vec<PathBuf>,
+    extra_static_libs: Vec<String>,
 }
 
 impl Default for Build {
@@ -131,6 +133,22 @@ impl Build {
             fs::remove_dir_all(&build_dir).unwrap();
         }
 
+        let is_wasm_unknown = target == "wasm32-unknown-unknown";
+        let wasi_sdk: Option<PathBuf> = if is_wasm_unknown {
+            println!("cargo:rerun-if-env-changed=WASI_SDK_PATH");
+            let candidate = env::var_os("WASI_SDK_PATH")
+                .map(PathBuf::from)
+                .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/wasi-sdk")));
+            let sdk = candidate
+                .filter(|p| p.join("bin/clang++").is_file() && p.join("share/wasi-sysroot").is_dir())
+                .expect(
+                    "Building Luau for wasm32-unknown-unknown requires wasi-sdk (set WASI_SDK_PATH or install to ~/.local/wasi-sdk)",
+                );
+            Some(sdk)
+        } else {
+            None
+        };
+
         // Configure C++
         let mut config = cc::Build::new();
         config
@@ -138,6 +156,31 @@ impl Build {
             .cargo_metadata(false)
             .std("c++17")
             .cpp(true);
+
+        if let Some(ref sdk) = wasi_sdk {
+            let sysroot = sdk.join("share/wasi-sysroot");
+            config
+                .compiler(sdk.join("bin/clang++"))
+                .archiver(sdk.join("bin/llvm-ar"))
+                .target("wasm32-wasip1")
+                .flag("--target=wasm32-wasip1")
+                .flag(format!("--sysroot={}", sysroot.display()))
+                // Re-enable standard Wasm-native C++ exceptions (try_table, matching wasi-sdk's eh/libc++.a).
+                .flag("-fexceptions")
+                .flag("-fwasm-exceptions")
+                .flag("-mllvm")
+                .flag("-wasm-use-legacy-eh=false")
+                .flag("-msimd128")
+                .flag("-mbulk-memory")
+                .flag("-mnontrapping-fptoint")
+                .flag("-msign-ext")
+                .define("_WASI_EMULATED_PROCESS_CLOCKS", None)
+                .define("_WASI_EMULATED_SIGNAL", None)
+                .define("_WASI_EMULATED_GETPID", None);
+            if std::env::var_os("CARGO_CFG_DEBUG_ASSERTIONS").is_none() {
+                config.opt_level(3);
+            }
+        }
 
         // Extra compiler flags and include directories for the vendored C++.
         //
@@ -215,7 +258,7 @@ impl Build {
         let codegen_lib_name = "luaucodegen";
         let codegen_source_dir = luau_source_dir.join("CodeGen").join("src");
         let codegen_include_dir = luau_source_dir.join("CodeGen").join("include");
-        if self.enable_codegen {
+        if self.enable_codegen && !is_wasm_unknown {
             if target.ends_with("emscripten") {
                 panic!("codegen (jit) is not supported on emscripten");
             }
@@ -329,6 +372,51 @@ impl Build {
             .out_dir(&build_dir)
             .compile(vm_lib_name);
 
+        let mut extra_link_dirs = Vec::new();
+        let mut extra_static_libs = Vec::new();
+
+        if let Some(ref sdk) = wasi_sdk {
+            let sysroot = sdk.join("share/wasi-sysroot");
+            let shim_src = source_base_dir.join("wasi_shim.c");
+            println!("cargo:rerun-if-changed={}", shim_src.display());
+            cc::Build::new()
+                .warnings(false)
+                .cargo_metadata(false)
+                .compiler(sdk.join("bin/clang"))
+                .archiver(sdk.join("bin/llvm-ar"))
+                .target("wasm32-wasip1")
+                .flag("--target=wasm32-wasip1")
+                .flag(format!("--sysroot={}", sysroot.display()))
+                .file(&shim_src)
+                .out_dir(&build_dir)
+                .compile("luauwasishim");
+
+            extra_link_dirs.push(sysroot.join("lib/wasm32-wasip1/eh"));
+            extra_link_dirs.push(sysroot.join("lib/wasm32-wasip1"));
+            if let Ok(entries) = fs::read_dir(sdk.join("lib/clang")) {
+                for entry in entries.flatten() {
+                    let rt = entry.path().join("lib/wasm32-unknown-wasip1");
+                    if rt.is_dir() {
+                        extra_link_dirs.push(rt);
+                        break;
+                    }
+                }
+            }
+            for lib in [
+                "c++",
+                "c++abi",
+                "unwind",
+                "luauwasishim",
+                "c",
+                "wasi-emulated-process-clocks",
+                "wasi-emulated-signal",
+                "wasi-emulated-getpid",
+                "clang_rt.builtins",
+            ] {
+                extra_static_libs.push(lib.to_string());
+            }
+        }
+
         let mut artifacts = Artifacts {
             lib_dir: build_dir,
             libs: vec![
@@ -342,10 +430,16 @@ impl Build {
                 custom_lib_name.to_string(),
                 require_lib_name.to_string(),
             ],
-            cpp_stdlib: Self::get_cpp_link_stdlib(target, host),
+            cpp_stdlib: if is_wasm_unknown {
+                None
+            } else {
+                Self::get_cpp_link_stdlib(target, host)
+            },
+            extra_link_dirs,
+            extra_static_libs,
         };
 
-        if self.enable_codegen {
+        if self.enable_codegen && !is_wasm_unknown {
             artifacts.libs.push(codegen_lib_name.to_string());
         }
 
@@ -396,7 +490,13 @@ impl Artifacts {
 
     pub fn print_cargo_metadata(&self) {
         println!("cargo:rustc-link-search=native={}", self.lib_dir.display());
+        for dir in &self.extra_link_dirs {
+            println!("cargo:rustc-link-search=native={}", dir.display());
+        }
         for lib in &self.libs {
+            println!("cargo:rustc-link-lib=static={lib}");
+        }
+        for lib in &self.extra_static_libs {
             println!("cargo:rustc-link-lib=static={lib}");
         }
         if let Some(ref cpp_stdlib) = self.cpp_stdlib {

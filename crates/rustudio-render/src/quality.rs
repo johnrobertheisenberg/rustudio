@@ -59,6 +59,15 @@ impl Profile {
         self.0 >= 20
     }
     pub fn shadow_tile_divisor(self) -> u32 {
+        #[cfg(target_arch = "wasm32")]
+        {
+            return match self.0 {
+                1..=3 => 0,
+                4..=13 => 2,
+                _ => 1,
+            };
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         match self.0 {
             1..=3 => 0,
             4..=5 => 4,
@@ -70,6 +79,12 @@ impl Profile {
         // (weak-GPU mode: off below level 4, where sun shadows start)
         if self.0 <= 3 && rustudio_core::rustudio_settings::weak_gpu() {
             2
+        } else if cfg!(target_arch = "wasm32") {
+            // Keep grass density constant across automatic levels on wasm32 so
+            // stepping across L6 <-> L7 never tears down and rebuilds every
+            // grass chunk on the main thread (which caused ~10s oscillation
+            // spikes and visible grass popping on terrain places like Castle).
+            if rustudio_core::rustudio_settings::mobile_ui() { 1 } else { 0 }
         } else if self.0 <= 6 {
             1
         } else {
@@ -226,6 +241,11 @@ impl Automatic {
         {
             return;
         }
+        let max_level = if cfg!(target_arch = "wasm32") {
+            if rustudio_core::rustudio_settings::mobile_ui() { 3 } else { 13 }
+        } else {
+            MAX_LEVEL
+        };
         if self.down_delay == 0
             && self.level > 1
             && average > TARGET_MS[row] + 2.0
@@ -233,7 +253,7 @@ impl Automatic {
         {
             self.step(false, false);
         } else if self.up_delay == 0
-            && self.level < MAX_LEVEL
+            && self.level < max_level
             && render_average < (TARGET_MS[row + 1] * 0.8 - self.step_hill[row + 1]).max(17.5)
         {
             self.step(true, false);

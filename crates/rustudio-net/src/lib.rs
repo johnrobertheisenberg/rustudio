@@ -28,8 +28,11 @@ pub mod error;
 pub mod handshake;
 pub mod joinscript;
 pub mod live;
+#[cfg(target_arch = "wasm32")]
+pub mod live_web;
 pub mod matchmaker;
 pub mod model;
+pub mod pure_crypto;
 pub mod replicator;
 pub mod rtcio;
 pub mod rupp;

@@ -1665,7 +1665,8 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         lua.create_function(|lua, ()| {
             let Some(dir) = rustudio_core::default_scripts::studio_dir() else { return Ok(Value::Nil) };
             let path = dir.join("ExtraContent/scripts/CoreScripts/CoreScripts/ProximityPrompt.lua");
-            let Ok(mut src) = std::fs::read_to_string(&path) else { return Ok(Value::Nil) };
+            let Some(mut src) = rustudio_core::studio_vfs::read_vfs_path_text(&path)
+                .or_else(|| std::fs::read_to_string(&path).ok()) else { return Ok(Value::Nil) };
             let shims: [(&str, &str); 6] = [
                 ("local CoreGui = game:GetService(\"CoreGui\")\n", ""),
                 ("local CorePackages = game:GetService(\"CorePackages\")\n", ""),
@@ -1700,7 +1701,8 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         lua.create_function(|lua, ()| {
             let Some(dir) = rustudio_core::default_scripts::studio_dir() else { return Ok(Value::Nil) };
             let path = dir.join("ExtraContent/scripts/CoreScripts/CoreScripts/MainBotChatScript2.lua");
-            let Ok(mut src) = std::fs::read_to_string(&path) else { return Ok(Value::Nil) };
+            let Some(mut src) = rustudio_core::studio_vfs::read_vfs_path_text(&path)
+                .or_else(|| std::fs::read_to_string(&path).ok()) else { return Ok(Value::Nil) };
             let once: [(&str, &str); 14] = [
                 ("local CoreGui = game:GetService(\"CoreGui\")", "local CoreGui = __D.coregui"),
                 ("local CorePackages = game:GetService(\"CorePackages\")", ""),

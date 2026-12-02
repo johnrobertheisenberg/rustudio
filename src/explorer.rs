@@ -6,7 +6,7 @@
 //! that opens Insert Object for that object, and Studio's context menu.
 
 use std::collections::HashSet;
-use std::time::Instant;
+use rustudio_core::time::Instant;
 
 use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use rbx_dom_weak::types::Ref;
@@ -27,6 +27,9 @@ const AUTO_SCROLL_EDGE: f32 = 24.0;
 pub struct ExplorerState {
     pub expanded: HashSet<Ref>,
     pub renaming: Option<(Ref, String)>,
+    /// Frames after starting a rename during which focus-loss/outside-press
+    /// checks are suppressed so touch buttons don't immediately commit/cancel.
+    rename_grace: u8,
     pub filter: String,
     pub scroll_to: Option<Ref>,
     anchor: Option<Ref>,
@@ -229,29 +232,108 @@ impl Editor {
                 self.show_play_side(pick);
             }
         }
-        ui.horizontal(|ui| {
-            let r = ui.add(
-                egui::TextEdit::singleline(&mut self.explorer.filter)
-                    .hint_text("Search")
-                    .desired_width(f32::INFINITY),
-            );
-            self.ui_rects.insert("explorer.search", r.rect);
-            // An "x" inside the box's right end clears the search.
-            if !self.explorer.filter.is_empty() {
-                let x_rect = Rect::from_center_size(
-                    Pos2::new(r.rect.max.x - 10.0, r.rect.center().y),
-                    Vec2::splat(14.0),
+        let mobile = rustudio_core::rustudio_settings::mobile_ui();
+        if mobile && self.explorer.renaming.is_some() {
+            // Pin the rename box at the top of Explorer on mobile so shrinking
+            // the drawer above Android's soft keyboard never scrolls or unmounts
+            // the row being renamed out of view.
+            let (rr, mut text) = self.explorer.renaming.clone().unwrap();
+            let class = self
+                .game
+                .doc
+                .dom
+                .get_by_ref(rr)
+                .map(|i| i.class.to_string())
+                .unwrap_or_default();
+            let mut commit = false;
+            let mut cancel = false;
+            let mut bar_rect = Rect::NOTHING;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
+                let (ir, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                icons::paint_class_icon(ui.painter(), ir, &class);
+                let edit_w = (ui.available_width() - 56.0).max(80.0);
+                let edit = ui.add_sized(
+                    [edit_w, 26.0],
+                    egui::TextEdit::singleline(&mut text)
+                        .id(egui::Id::new(("explorer_mob_rename_edit", rr)))
+                        .hint_text("Rename…"),
                 );
-                let x = ui.interact(x_rect, egui::Id::new("explorer_search_clear"), Sense::click());
-                let x = x.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Clear search");
-                let col = if x.hovered() { Color32::WHITE } else { theme::TEXT_DIM };
-                rustudio_engine::ti::paint(ui.painter(), x_rect, "x", col);
-                self.ui_rects.insert("explorer.search_clear", x_rect);
-                if x.clicked() {
-                    self.explorer.filter.clear();
+                let (ok_r, ok_resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+                ui.painter().rect_filled(ok_r, 5.0, theme::ACCENT);
+                rustudio_engine::ti::paint(ui.painter(), ok_r.shrink(4.0), "check", Color32::WHITE);
+                let (no_r, no_resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+                ui.painter().rect_filled(no_r, 5.0, Color32::from_rgba_unmultiplied(255, 255, 255, 22));
+                rustudio_engine::ti::paint(ui.painter(), no_r.shrink(4.0), "x", theme::TEXT);
+
+                bar_rect = edit.rect.union(ok_r).union(no_r);
+                let grace = self.explorer.rename_grace > 0;
+                if grace {
+                    self.explorer.rename_grace -= 1;
                 }
+                if grace || edit.clicked() {
+                    edit.request_focus();
+                }
+                if edit.clicked() {
+                    crate::android_bridge::show_keyboard_now();
+                }
+                if ok_resp.clicked() {
+                    commit = true;
+                } else if no_resp.clicked() {
+                    cancel = true;
+                } else {
+                    let (enter, esc) =
+                        ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
+                    let clicked_out = !grace
+                        && ui.input(|i| {
+                            i.pointer.any_pressed()
+                                && i.pointer.interact_pos().is_some_and(|p| !bar_rect.contains(p))
+                        });
+                    if esc {
+                        cancel = true;
+                    } else if enter || clicked_out {
+                        commit = true;
+                    }
+                }
+            });
+            if cancel {
+                self.explorer.renaming = None;
+                crate::android_bridge::hide_keyboard_now();
+            } else if commit {
+                self.explorer.renaming = None;
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    self.game.doc.rename(rr, trimmed);
+                }
+                crate::android_bridge::hide_keyboard_now();
+            } else {
+                self.explorer.renaming = Some((rr, text));
             }
-        });
+        } else {
+            ui.horizontal(|ui| {
+                let r = ui.add(
+                    egui::TextEdit::singleline(&mut self.explorer.filter)
+                        .hint_text("Search")
+                        .desired_width(f32::INFINITY),
+                );
+                self.ui_rects.insert("explorer.search", r.rect);
+                // An "x" inside the box's right end clears the search.
+                if !self.explorer.filter.is_empty() {
+                    let x_rect = Rect::from_center_size(
+                        Pos2::new(r.rect.max.x - 10.0, r.rect.center().y),
+                        Vec2::splat(14.0),
+                    );
+                    let x = ui.interact(x_rect, egui::Id::new("explorer_search_clear"), Sense::click());
+                    let x = x.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Clear search");
+                    let col = if x.hovered() { Color32::WHITE } else { theme::TEXT_DIM };
+                    rustudio_engine::ti::paint(ui.painter(), x_rect, "x", col);
+                    self.ui_rects.insert("explorer.search_clear", x_rect);
+                    if x.clicked() {
+                        self.explorer.filter.clear();
+                    }
+                }
+            });
+        }
         // Clearing the search keeps what was picked in it in view.
         if self.explorer.filter.trim().is_empty() && !self.explorer.last_filter.trim().is_empty() {
             let sel = self.game.doc.selection.clone();
@@ -310,7 +392,7 @@ impl Editor {
             // Dragging near the top or bottom edge scrolls the list.
             if dragging {
                 let clip = ui.clip_rect();
-                if let Some(p) = ui.ctx().pointer_hover_pos() {
+                if let Some(p) = ui.ctx().pointer_hover_pos().or_else(|| ui.ctx().pointer_interact_pos()) {
                     if clip.x_range().contains(p.x) {
                         if p.y < clip.min.y + AUTO_SCROLL_EDGE && p.y > clip.min.y - AUTO_SCROLL_EDGE {
                             ui.scroll_with_delta(Vec2::new(0.0, 6.0));
@@ -343,6 +425,32 @@ impl Editor {
         });
         if dragging {
             ui.ctx().request_repaint();
+            if rustudio_core::rustudio_settings::mobile_ui() {
+                if let (Some(payload), Some(pos)) = (
+                    egui::DragAndDrop::payload::<DragRefs>(ui.ctx()),
+                    ui.ctx().pointer_hover_pos().or_else(|| ui.ctx().pointer_interact_pos()),
+                ) {
+                    let badge_text = if payload.0.len() == 1 {
+                        self.game
+                            .doc
+                            .dom
+                            .get_by_ref(payload.0[0])
+                            .map(|i| format!("Move {}", i.name))
+                            .unwrap_or_else(|| "Move object".to_string())
+                    } else {
+                        format!("Move {} objects", payload.0.len())
+                    };
+                    let layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("explorer_drag_badge"));
+                    let p = ui.ctx().layer_painter(layer);
+                    let font = egui::FontId::proportional(12.0);
+                    let galley = ui.fonts_mut(|f| f.layout_no_wrap(badge_text, font, Color32::WHITE));
+                    let size = galley.size() + Vec2::new(14.0, 8.0);
+                    let pill = Rect::from_center_size(pos - Vec2::new(0.0, 26.0), size);
+                    p.rect_filled(pill, 6.0, Color32::from_rgba_unmultiplied(30, 34, 42, 235));
+                    p.rect_stroke(pill, 6.0, Stroke::new(1.0, theme::ACCENT), egui::StrokeKind::Inside);
+                    p.galley(pill.min + Vec2::new(7.0, 4.0), galley, Color32::WHITE);
+                }
+            }
         } else {
             self.explorer.drag_hover = None;
         }
@@ -445,19 +553,30 @@ impl Editor {
         let selected = self.game.doc.selection.contains(&r);
         let expanded = self.explorer.expanded.contains(&r) || self.explorer.forced_open.contains(&r);
 
-        let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_H), Sense::click_and_drag());
+        let row_sense = if rustudio_core::rustudio_settings::mobile_ui() {
+            Sense::click()
+        } else {
+            Sense::click_and_drag()
+        };
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_H), row_sense);
         let painter = ui.painter_at(rect);
         // Drag over this row: above / into / below by the pointer's height.
-        let drop = resp.dnd_hover_payload::<DragRefs>().and_then(|_| {
-            let y = ui.ctx().pointer_hover_pos()?.y;
+        let drag_pos = ui.ctx().pointer_hover_pos().or_else(|| ui.ctx().pointer_interact_pos());
+        let drag_over_row = egui::DragAndDrop::has_payload_of_type::<DragRefs>(ui.ctx())
+            && (resp.contains_pointer() || drag_pos.is_some_and(|p| rect.contains(p)));
+        let drop = drag_over_row.then(|| {
+            if depth == 0 {
+                return Drop::Into;
+            }
+            let y = drag_pos.map_or(rect.center().y, |p| p.y);
             let t = (y - rect.min.y) / rect.height();
-            Some(if t < 0.25 {
+            if t < 0.25 {
                 Drop::Above
             } else if t > 0.75 && !expanded {
                 Drop::Below
             } else {
                 Drop::Into
-            })
+            }
         });
         if selected {
             painter.rect_filled(rect, 0.0, theme::SELECT_BG);
@@ -525,39 +644,93 @@ impl Editor {
             rustudio_engine::ti::paint(&painter, er, glyph, col);
             e.on_hover_text("Toggle UI Visibility (ShowDevelopmentGui)")
         });
-        // The "+" just right of the name while the row is hovered (Studio's quick insert).
+        // The "+" just right of the name while the row is hovered (Studio's quick insert),
+        // or right-aligned touch quick actions (+, Rename, Delete) on the selected row in Mobile UI.
+        let renaming = self.explorer.renaming.as_ref().is_some_and(|(rr, _)| *rr == r);
+        let mobile = rustudio_core::rustudio_settings::mobile_ui();
         let label = if name.is_empty() { format!("({class})") } else { name.clone() };
         let name_w = ui.fonts_mut(|f| f.layout_no_wrap(label, egui::FontId::proportional(13.0), theme::TEXT).size().x);
         let right_pad = if is_starter_gui { 28.0 } else { 10.0 };
-        let plus_x = (text_pos.x + name_w + 6.0 + 8.0).min(rect.max.x - right_pad);
-        let plus_rect = Rect::from_center_size(Pos2::new(plus_x, rect.center().y), Vec2::splat(16.0));
-        let row_hot = ui.rect_contains_pointer(rect) && !egui::DragAndDrop::has_any_payload(ui.ctx());
-        let plus = row_hot.then(|| ui.interact(plus_rect, egui::Id::new(("explorer_plus", r)), Sense::click()));
-        if let Some(p) = &plus {
-            if p.hovered() {
-                painter.rect_filled(plus_rect.expand(1.0), 3.0, theme::ACTIVE_TAB);
+        let mut mob_rename = None;
+        let mut mob_delete = None;
+        let mut mob_drag = None;
+        let plus = if mobile && selected && !renaming {
+            let mut rx = rect.max.x - right_pad;
+            let del_resp = if depth > 0 {
+                let dr = Rect::from_center_size(Pos2::new(rx, rect.center().y), Vec2::splat(18.0));
+                rx -= 22.0;
+                let d = ui.interact(dr, egui::Id::new(("explorer_mob_del", r)), Sense::click());
+                painter.rect_filled(dr, 4.0, Color32::from_rgba_unmultiplied(239, 68, 68, 42));
+                rustudio_engine::ti::paint(&painter, dr.shrink(2.0), "trash", Color32::from_rgb(248, 130, 130));
+                Some(d)
+            } else {
+                None
+            };
+            mob_delete = del_resp;
+            let rr = Rect::from_center_size(Pos2::new(rx, rect.center().y), Vec2::splat(18.0));
+            rx -= 22.0;
+            let ren = ui.interact(rr, egui::Id::new(("explorer_mob_rename", r)), Sense::click());
+            painter.rect_filled(rr, 4.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28));
+            rustudio_engine::ti::paint(&painter, rr.shrink(2.0), "pencil", Color32::WHITE);
+            mob_rename = Some(ren);
+            let pr = Rect::from_center_size(Pos2::new(rx, rect.center().y), Vec2::splat(18.0));
+            rx -= 22.0;
+            let p = ui.interact(pr, egui::Id::new(("explorer_plus", r)), Sense::click());
+            painter.rect_filled(pr, 4.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28));
+            rustudio_engine::ti::paint(&painter, pr.shrink(2.0), "plus", Color32::WHITE);
+            self.explorer.plus_rect = Some((r, pr));
+            if depth > 0 {
+                let gr = Rect::from_center_size(Pos2::new(rx, rect.center().y), Vec2::new(20.0, 18.0));
+                let g = ui.interact(gr, egui::Id::new(("explorer_mob_drag", r)), Sense::drag());
+                let fill = if g.dragged() {
+                    theme::ACCENT
+                } else {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 36)
+                };
+                painter.rect_filled(gr, 4.0, fill);
+                rustudio_engine::ti::paint(&painter, gr.shrink(2.0), "grip-vertical", Color32::WHITE);
+                mob_drag = Some(g);
             }
-            rustudio_engine::ti::paint(&painter, plus_rect, "plus", if p.hovered() { Color32::WHITE } else { theme::TEXT });
-            self.explorer.plus_rect = Some((r, plus_rect));
-        }
+            Some(p)
+        } else {
+            let plus_x = (text_pos.x + name_w + 6.0 + 8.0).min(rect.max.x - right_pad);
+            let plus_rect = Rect::from_center_size(Pos2::new(plus_x, rect.center().y), Vec2::splat(16.0));
+            let row_hot = ui.rect_contains_pointer(rect) && !egui::DragAndDrop::has_any_payload(ui.ctx());
+            let plus = row_hot.then(|| ui.interact(plus_rect, egui::Id::new(("explorer_plus", r)), Sense::click()));
+            if let Some(p) = &plus {
+                if p.hovered() {
+                    painter.rect_filled(plus_rect.expand(1.0), 3.0, theme::ACTIVE_TAB);
+                }
+                rustudio_engine::ti::paint(&painter, plus_rect, "plus", if p.hovered() { Color32::WHITE } else { theme::TEXT });
+                self.explorer.plus_rect = Some((r, plus_rect));
+            }
+            plus
+        };
 
-        let renaming = self.explorer.renaming.as_ref().is_some_and(|(rr, _)| *rr == r);
-        if renaming {
+        if renaming && !mobile {
             let edit_rect = Rect::from_min_max(Pos2::new(text_pos.x, rect.min.y + 1.0), Pos2::new(rect.max.x - 4.0, rect.max.y - 1.0));
             let mut text = self.explorer.renaming.as_ref().map(|(_, t)| t.clone()).unwrap_or_default();
             let edit = ui.put(edit_rect, egui::TextEdit::singleline(&mut text).margin(Vec2::new(2.0, 0.0)));
+            let grace = self.explorer.rename_grace > 0;
+            if grace {
+                self.explorer.rename_grace -= 1;
+            }
             // A press anywhere else (the 3D view included, which egui's focus
             // never sees) ends the rename and keeps the new name, as in Studio.
-            let clicked_out = ui.input(|i| {
-                i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !edit_rect.contains(p))
-            });
-            if !clicked_out {
+            let clicked_out = !grace
+                && ui.input(|i| {
+                    i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !edit_rect.contains(p))
+                });
+            if grace || edit.clicked() {
                 edit.request_focus();
+            }
+            if edit.clicked() {
+                crate::android_bridge::show_keyboard_now();
             }
             let (enter, esc) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
             if esc {
                 self.explorer.renaming = None;
-            } else if enter || edit.lost_focus() || clicked_out {
+            } else if enter || (!grace && (edit.lost_focus() || clicked_out)) {
                 actions.push(RowAction::Rename(r, text));
             } else {
                 self.explorer.renaming = Some((r, text));
@@ -586,6 +759,14 @@ impl Editor {
             actions.push(RowAction::InsertDialog(r, p.rect.right_bottom()));
             return;
         }
+        if mob_rename.is_some_and(|b| b.clicked()) {
+            actions.push(RowAction::StartRename(r));
+            return;
+        }
+        if mob_delete.is_some_and(|b| b.clicked()) {
+            actions.push(RowAction::Action("delete"));
+            return;
+        }
         if resp.clicked() {
             let on_tri = has_children && resp.interact_pointer_pos().is_some_and(|p| tri_rect.expand(3.0).contains(p));
             if on_tri {
@@ -600,6 +781,12 @@ impl Editor {
                 actions.push(RowAction::OpenScript(r));
             } else {
                 actions.push(RowAction::StartRename(r));
+            }
+        }
+        if let Some(g) = mob_drag.as_ref() {
+            if g.drag_started() {
+                let refs = if selected { self.game.doc.selection.clone() } else { vec![r] };
+                g.dnd_set_drag_payload(DragRefs(refs));
             }
         }
         if resp.drag_started() {
@@ -624,7 +811,11 @@ impl Editor {
             }
         }
         if egui::DragAndDrop::has_payload_of_type::<DragRefs>(ui.ctx()) {
-            if let Some(p) = resp.dnd_release_payload::<DragRefs>() {
+            if let Some(p) = resp.dnd_release_payload::<DragRefs>().or_else(|| {
+                (drag_over_row && ui.input(|i| i.pointer.any_released()))
+                    .then(|| egui::DragAndDrop::take_payload::<DragRefs>(ui.ctx()))
+                    .flatten()
+            }) {
                 let target = match drop.unwrap_or(Drop::Into) {
                     Drop::Into => r,
                     // Above / below: beside this row, in its parent (Studio then
@@ -826,6 +1017,9 @@ impl Editor {
             RowAction::StartRename(r) => {
                 let name = self.game.doc.dom.get_by_ref(r).map(|i| i.name.clone()).unwrap_or_default();
                 self.explorer.renaming = Some((r, name));
+                self.explorer.rename_grace = 8;
+                self.explorer.scroll_to = Some(r);
+                crate::android_bridge::show_keyboard_now();
             }
             RowAction::Rename(r, name) => {
                 self.explorer.renaming = None;

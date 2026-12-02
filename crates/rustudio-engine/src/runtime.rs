@@ -9,7 +9,7 @@
 //! coroutine and the scheduler here resumes it later.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::time::{Duration, Instant};
+use rustudio_core::time::{Duration, Instant};
 
 use glam::Vec3;
 use mlua::thread::ThreadStatus;
@@ -663,12 +663,52 @@ mod interrupt_watchdog {
     use std::sync::Mutex;
     use mlua::ffi;
     type Proc = unsafe extern "C-unwind" fn(*mut ffi::lua_State, std::ffi::c_int);
+    #[cfg(not(target_arch = "wasm32"))]
     const WATCHDOG_MS: u64 = 100;
+    #[cfg(not(target_arch = "wasm32"))]
     static VMS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+    #[cfg(not(target_arch = "wasm32"))]
     static STARTED: std::sync::Once = std::sync::Once::new();
+
+    #[cfg(target_arch = "wasm32")]
+    static WASM_PROC: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    #[cfg(target_arch = "wasm32")]
+    thread_local! {
+        static WASM_TICK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+    #[cfg(target_arch = "wasm32")]
+    unsafe extern "C-unwind" fn wasm_trampoline(state: *mut ffi::lua_State, gc: std::ffi::c_int) {
+        let hit = WASM_TICK.with(|t| {
+            let n = t.get().wrapping_add(1);
+            t.set(n);
+            (n & 65535) == 0
+        });
+        if !hit {
+            return;
+        }
+        let p = WASM_PROC.load(std::sync::atomic::Ordering::Relaxed);
+        if p != 0 {
+            let proc: Proc = std::mem::transmute::<usize, Proc>(p);
+            proc(state, gc);
+        }
+    }
 
     /// Takes the installed interrupt off `cb` and arms it periodically.
     pub fn register(cb: *mut ffi::lua_Callbacks) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            // Single-threaded wasm32 has no watchdog thread; replace mlua's
+            // heavy Rust interrupt wrapper with a tiny C-ABI counter trampoline
+            // so normal Luau loops don't pay callback_error_ext per backedge.
+            let proc = unsafe { (*cb).interrupt };
+            if let Some(proc) = proc {
+                WASM_PROC.store(proc as usize, std::sync::atomic::Ordering::Relaxed);
+                unsafe { (*cb).interrupt = Some(wasm_trampoline) };
+            }
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
         let proc = unsafe { (*cb).interrupt.take() };
         let Some(proc) = proc else { return };
         VMS.lock().unwrap().push((cb as usize, proc as usize));
@@ -691,8 +731,10 @@ mod interrupt_watchdog {
                 })
                 .ok();
         });
+        }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn disarm(cb: usize) {
         if cb != 0 {
             let cb = cb as *mut ffi::lua_Callbacks;
@@ -701,7 +743,10 @@ mod interrupt_watchdog {
     }
 
     pub fn unregister(cb: usize) {
+        #[cfg(not(target_arch = "wasm32"))]
         VMS.lock().unwrap().retain(|e| e.0 != cb);
+        #[cfg(target_arch = "wasm32")]
+        let _ = cb;
     }
 }
 
@@ -6257,10 +6302,22 @@ impl Runtime {
         domains::plugin_api::freeze();
         luau_flags();
         let lua = Lua::new();
+        // On mobile browsers (iOS Safari ~1 GB Jetsam cap), tighten Luau's GC
+        // goal so the heap collects early instead of doubling before sweeping.
+        #[cfg(target_arch = "wasm32")]
+        if rustudio_core::rustudio_settings::mobile_ui() {
+            let _ = unsafe {
+                lua.exec_raw::<()>((), |state| {
+                    mlua::ffi::lua_gc(state, mlua::ffi::LUA_GCSETGOAL, 120);
+                    mlua::ffi::lua_gc(state, mlua::ffi::LUA_GCSETSTEPMUL, 300);
+                })
+            };
+        }
         // Scripts marked --!native (and @native functions) run as native
         // code, as in Roblox (vendor mlua state/raw.rs: other chunks are
         // interpreted). RUSTUDIO_NO_NATIVE=1: everything interpreted.
         let native_on = !std::env::var_os("RUSTUDIO_NO_NATIVE").is_some_and(|v| v != "0");
+        #[cfg(not(target_arch = "wasm32"))]
         if !native_on {
             lua.enable_jit(false);
         }
@@ -6320,7 +6377,10 @@ impl Runtime {
         }
         .map_err(|e| e.to_string())?;
         lua.set_interrupt(move |lua| {
-            // Armed by the watchdog (interrupt_watchdog): one check, then off.
+            // On native, armed periodically by interrupt_watchdog: one check, then off.
+            // On wasm32, interrupt_watchdog::wasm_trampoline only forwards every
+            // 65,536 edges so we reach here rarely without per-edge callback overhead.
+            #[cfg(not(target_arch = "wasm32"))]
             interrupt_watchdog::disarm(callbacks);
             if let Some(b) = lua.app_data_ref::<Budget>() {
                 if let Some(s) = b.start {
@@ -7731,12 +7791,23 @@ impl Runtime {
     /// (GC_FRAME_MAX_KB; a huge heap's cycle takes longer instead): one
     /// step of heap / 2 (up to 16 MB) per pass was a 10-14 ms frame twice a
     /// second in Place E, 16 ms (89 ms at worst) in a Place A match.
-    /// Nothing to do while no unparented instance is watched.
+    /// Full garbage collection cycle (used on mobile browsers after Play
+    /// startup to reclaim script-compilation & bootstrap temporary allocations).
+    pub fn gc_collect(&self) {
+        let _ = self.lua.gc_collect();
+    }
+
+    /// Nothing to do while no unparented instance is watched (except on mobile
+    /// browsers, where incremental GC keeps transient Luau heap growth flat).
     pub fn gc_step(&self, dt: f64) {
         let lua = &self.lua;
+        #[cfg(target_arch = "wasm32")]
+        let mobile = rustudio_core::rustudio_settings::mobile_ui();
+        #[cfg(not(target_arch = "wasm32"))]
+        let mobile = false;
         let Some(busy) = lua
             .app_data_ref::<World>()
-            .filter(|w| w.doc.is_some() && !w.orphans.is_empty())
+            .filter(|w| w.doc.is_some() && (mobile || !w.orphans.is_empty()))
             .map(|w| w.gc_busy)
         else {
             return;
@@ -8188,10 +8259,13 @@ fn native_drain(lua: &Lua) {
     if q.items.is_empty() {
         return;
     }
-    let t0 = std::time::Instant::now();
+    let t0 = Instant::now();
     q.frames += 1;
     while let Some((f, bytes)) = q.items.pop() {
+        #[cfg(not(target_arch = "wasm32"))]
         lua.compile_native(&f);
+        #[cfg(target_arch = "wasm32")]
+        let _ = &f;
         q.built += 1;
         q.bytes += bytes;
         if t0.elapsed() >= BUDGET {
@@ -8240,12 +8314,13 @@ fn compile_script(lua: &Lua, r: Ref, shared: &Table) -> mlua::Result<Function> {
     }
     // Big sources compile once (the other side of Play, the next run):
     // bytecode_cache.rs.
-    let t0 = std::time::Instant::now();
+    let t0 = Instant::now();
     let cached = crate::bytecode_cache::get(&source);
     let (bytes, was_cached, native) = (source.len(), cached.is_some(), native_marked(&source));
     // (NativeQueue: a --!native script loads interpreted and is built in
     // the frames after)
     let defer = native && lua.app_data_ref::<NativeQueue>().is_some_and(|q| q.on);
+    #[cfg(not(target_arch = "wasm32"))]
     if defer {
         lua.enable_jit(false);
     }
@@ -8260,6 +8335,7 @@ fn compile_script(lua: &Lua, r: Ref, shared: &Table) -> mlua::Result<Function> {
             .into_function(),
     };
     if defer {
+        #[cfg(not(target_arch = "wasm32"))]
         lua.enable_jit(true);
         if let (Ok(f), Some(mut q)) = (&f, lua.app_data_mut::<NativeQueue>()) {
             q.items.push((f.clone(), bytes));

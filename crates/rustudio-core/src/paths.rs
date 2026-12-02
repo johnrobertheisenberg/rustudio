@@ -10,10 +10,13 @@ use std::path::PathBuf;
 
 /// The user's home folder ("." when it can't be found).
 pub fn home() -> PathBuf {
-    #[cfg(unix)]
+    #[cfg(target_arch = "wasm32")]
+    return PathBuf::from("/rustudio");
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    #[cfg(not(unix))]
+    #[cfg(all(not(unix), not(target_arch = "wasm32")))]
     let home = dirs::home_dir();
+    #[cfg(not(target_arch = "wasm32"))]
     home.unwrap_or_else(|| PathBuf::from("."))
 }
 
@@ -29,41 +32,51 @@ fn xdg(var: &str, fallback: &str) -> PathBuf {
 /// rustudio already put there (the content link, the Studio download) keep
 /// being found.
 pub fn data() -> PathBuf {
+    #[cfg(target_arch = "wasm32")]
+    return home().join("data");
     #[cfg(all(unix, not(target_os = "macos")))]
     return home().join(".local/share");
-    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    #[cfg(not(any(target_arch = "wasm32", all(unix, not(target_os = "macos")))))]
     return dirs::data_local_dir().unwrap_or_else(home);
 }
 
 /// Settings: `$XDG_CONFIG_HOME` or `~/.config` on Linux.
 pub fn config() -> PathBuf {
+    #[cfg(target_arch = "wasm32")]
+    return home().join("config");
     #[cfg(all(unix, not(target_os = "macos")))]
     return xdg("XDG_CONFIG_HOME", ".config");
-    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    #[cfg(not(any(target_arch = "wasm32", all(unix, not(target_os = "macos")))))]
     return dirs::config_dir().unwrap_or_else(home);
 }
 
 /// State that outlives a run: `$XDG_STATE_HOME` or `~/.local/state` on Linux.
 pub fn state() -> PathBuf {
+    #[cfg(target_arch = "wasm32")]
+    return home().join("state");
     #[cfg(all(unix, not(target_os = "macos")))]
     return xdg("XDG_STATE_HOME", ".local/state");
-    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    #[cfg(not(any(target_arch = "wasm32", all(unix, not(target_os = "macos")))))]
     return dirs::data_local_dir().unwrap_or_else(home);
 }
 
 /// Caches: `$XDG_CACHE_HOME` or `~/.cache` on Linux.
 pub fn cache() -> PathBuf {
+    #[cfg(target_arch = "wasm32")]
+    return home().join("cache");
     #[cfg(all(unix, not(target_os = "macos")))]
     return xdg("XDG_CACHE_HOME", ".cache");
-    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    #[cfg(not(any(target_arch = "wasm32", all(unix, not(target_os = "macos")))))]
     return dirs::cache_dir().unwrap_or_else(std::env::temp_dir);
 }
 
 /// Where screenshots go: `~/Pictures` on Linux, the Pictures folder elsewhere.
 pub fn pictures() -> PathBuf {
+    #[cfg(target_arch = "wasm32")]
+    return home().join("pictures");
     #[cfg(all(unix, not(target_os = "macos")))]
     return home().join("Pictures");
-    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    #[cfg(not(any(target_arch = "wasm32", all(unix, not(target_os = "macos")))))]
     return dirs::picture_dir().unwrap_or_else(|| home().join("Pictures"));
 }
 

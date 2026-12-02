@@ -39,6 +39,7 @@ impl Dialogs {
         self.start(Want::Save { selection }, Box::pin(d.save_file()));
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn start(&mut self, want: Want, fut: std::pin::Pin<Box<dyn std::future::Future<Output = Option<rfd::FileHandle>> + Send>>) {
         if self.pending.is_some() {
             return;
@@ -54,6 +55,9 @@ impl Dialogs {
             self.pending = Some((want, rx));
         }
     }
+
+    #[cfg(target_arch = "wasm32")]
+    fn start(&mut self, _want: Want, _fut: std::pin::Pin<Box<dyn std::future::Future<Output = Option<rfd::FileHandle>>>>) {}
 
     pub fn poll(&mut self) -> Option<Done> {
         let (_, rx) = self.pending.as_ref()?;
@@ -73,7 +77,7 @@ impl Dialogs {
 
 /// "20261119-2315" from the system clock (UTC; just to make names unique).
 fn chrono_like_stamp() -> String {
-    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let secs = rustudio_core::time::SystemTime::now().duration_since(rustudio_core::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let days = secs / 86_400;
     let (y, m, d) = civil(days as i64);
     let hm = secs % 86_400;

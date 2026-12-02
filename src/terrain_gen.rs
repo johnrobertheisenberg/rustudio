@@ -643,6 +643,64 @@ pub fn generate_with_progress(v: &mut Voxels, lo: [i32; 3], size: [i32; 3], o: &
     }
     let ctx = Ctx::new(lo, size, o);
     let jobs = (size[0] + SLAB_COLUMNS - 1) / SLAB_COLUMNS;
+    #[cfg(target_arch = "wasm32")]
+    {
+        let mut held = std::collections::HashSet::new();
+        if v.count() > 0 {
+            for cx in lo[0] >> 5..=(lo[0] + size[0] - 1) >> 5 {
+                for cy in lo[1] >> 5..=(lo[1] + size[1] - 1) >> 5 {
+                    for cz in lo[2] >> 5..=(lo[2] + size[2] - 1) >> 5 {
+                        if v.chunk_has_voxels([cx << 5, cy << 5, cz << 5]) {
+                            held.insert([cx, cy, cz]);
+                        }
+                    }
+                }
+            }
+        }
+        let held = &held;
+        for j in 0..jobs {
+            let x0 = j * SLAB_COLUMNS;
+            let nx = SLAB_COLUMNS.min(size[0] - x0);
+            let mut rows = Vec::with_capacity((nx * size[2]) as usize);
+            let mut cells = Vec::new();
+            for xi in x0..x0 + nx {
+                for zi in 0..size[2] {
+                    let before = cells.len();
+                    ctx.column(xi, zi, &mut cells);
+                    rows.push((cells.len() - before) as u32);
+                }
+            }
+            if let Some(d) = done {
+                d.fetch_add((nx * size[2]) as usize, Ordering::Relaxed);
+            }
+            let mut cells = cells.into_iter();
+            let mut out = Vec::with_capacity(cells.len());
+            let mut col = 0;
+            for xi in x0..x0 + nx {
+                for zi in 0..size[2] {
+                    let n = rows[col] as i32;
+                    col += 1;
+                    let (x, z) = (lo[0] + xi, lo[2] + zi);
+                    for yi in 0..n {
+                        let (m, occ) = cells.next().expect("slab cells");
+                        out.push(([x, lo[1] + yi, z], m, occ));
+                    }
+                    if !held.is_empty() {
+                        for yi in n..size[1] {
+                            let at = [x, lo[1] + yi, z];
+                            if held.contains(&[x >> 5, at[1] >> 5, z >> 5]) {
+                                out.push((at, AIR, 0.0));
+                            }
+                        }
+                    }
+                }
+            }
+            v.set_many(out);
+        }
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 32).min(jobs as usize);
     let next = AtomicI32::new(0);
     let (tx, rx) = std::sync::mpsc::sync_channel::<Slab>(threads * 2);
@@ -716,6 +774,7 @@ pub fn generate_with_progress(v: &mut Voxels, lo: [i32; 3], size: [i32; 3], o: &
             out
         }));
     });
+    }
 }
 
 // ------------------------------------------------------------ import
@@ -930,7 +989,7 @@ mod tests {
         let Ok(path) = std::env::var("RUSTUDIO_TERRAIN_DUMP") else { return };
         let o = Options { biomes: Biome::ALL.to_vec(), ..opts() };
         let (lo, size) = ([-128, -32, -128], [256, 64, 256]);
-        let t = std::time::Instant::now();
+        let t = rustudio_core::time::Instant::now();
         let mut v = Voxels::empty();
         generate(&mut v, lo, size, &o);
         eprintln!("generate: {:?}", t.elapsed());

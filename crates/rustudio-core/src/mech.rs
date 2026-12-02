@@ -205,7 +205,10 @@ pub const TEXTURE_ANISOTROPY: u16 = 8; // part textures: mipmapped, trilinear, 8
 pub const LIGHT_TEST_TOLERANCE: u8 = 8; // self-test: lit colours within this many levels (0-255) of Studio's
 // Light grid skylight (lightgrid.rs; Studio measurements "Light grid
 // (skylight)"): read from Studio and a running Studio.
+#[cfg(not(target_arch = "wasm32"))]
 pub const LIGHTGRID_CHUNKS: [usize; 3] = [8, 4, 8]; // chunks (32×16×32 voxels of 4 studs) in Studio's grid: 1024×256×1024 studs
+#[cfg(target_arch = "wasm32")]
+pub const LIGHTGRID_CHUNKS: [usize; 3] = [4, 2, 4]; // 128×32×128 voxels on wasm32 (8× less CPU+GPU RAM: ~14 MB vs ~134 MB)
 pub const LIGHTGRID_NORMAL_OFFSET: f32 = 6.0; // studs out along the normal the shaders read the grid (DefaultUnified*VS, SmoothClusterVS: pos + normal × 6)
 pub const LIGHTGRID_BORDER: f32 = 0.4921875; // the shaders take the grid only within this share of its size from its centre, per axis, and open sky beyond (CB0 LightConfig3, read from memory: 0.5 − 1/128)
 pub const LIGHTGRID_MOVES_REFRESH_S: f32 = 1.5; // ...and after parts only moved (characters, enemies) at most this often
@@ -216,8 +219,14 @@ pub const LIGHTGRID_LOCAL_PATCH_MAX: usize = 16_384; // bound synchronous light 
 // (Future: shadow maps, hard; Soft: its 4-stud lighting voxels, which a
 // closed room keeps the light in but an open wall lets it round); Shadows
 // off goes through everything.
+#[cfg(not(target_arch = "wasm32"))]
 pub const LIGHTOCC_CELLS_XZ: usize = 128; // voxels per side
+#[cfg(target_arch = "wasm32")]
+pub const LIGHTOCC_CELLS_XZ: usize = 64; // 6× fewer voxels on single-threaded wasm32
+#[cfg(not(target_arch = "wasm32"))]
 pub const LIGHTOCC_CELLS_Y: usize = 48; // voxels tall
+#[cfg(target_arch = "wasm32")]
+pub const LIGHTOCC_CELLS_Y: usize = 32;
 pub const LIGHTOCC_VOXEL_SOFT: f32 = 4.0; // studs per voxel, LightingStyle Soft (Studio's lighting voxels)
 pub const LIGHTOCC_VOXEL_REAL: f32 = 2.0; // studs per voxel, Realistic (finer for its shadow-mapped lights; estimated)
 pub const LIGHTOCC_AHEAD: f32 = 0.6; // grid centre this many half-widths ahead of the camera (estimated: Place B Newer N4's lights are 250 studs ahead)

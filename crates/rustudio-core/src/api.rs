@@ -98,6 +98,15 @@ fn dump_path() -> std::path::PathBuf {
 pub fn get() -> Option<&'static Api> {
     static API: OnceLock<Option<Api>> = OnceLock::new();
     API.get_or_init(|| {
+        #[cfg(target_arch = "wasm32")]
+        let text = {
+            use std::io::Read as _;
+            const GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/api-dump.json.gz"));
+            let mut out = String::new();
+            flate2::read::GzDecoder::new(GZ).read_to_string(&mut out).ok()?;
+            out
+        };
+        #[cfg(not(target_arch = "wasm32"))]
         let text = std::fs::read_to_string(dump_path()).ok()?;
         parse(&text)
     })

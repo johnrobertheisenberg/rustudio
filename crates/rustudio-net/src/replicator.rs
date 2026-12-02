@@ -1116,13 +1116,38 @@ pub fn split_stream(b: &[u8]) -> Option<(u8, [u8; 4], Vec<&[u8]>)> {
     Some((b[2], b[3..7].try_into().unwrap(), msgs))
 }
 
-fn unzstd(d: &[u8], size: usize) -> R<Vec<u8>> {
-    let out = zstd::bulk::decompress(d, size.max(1))
-        .map_err(|e| DecodeError::Bad(format!("zstd: {e}")))?;
+#[allow(dead_code)]
+pub(crate) fn unzstd_pure(d: &[u8], size: usize) -> R<Vec<u8>> {
+    use std::io::Read;
+    let mut decoder = ruzstd::decoding::StreamingDecoder::new(d)
+        .map_err(|e| DecodeError::Bad(format!("ruzstd init: {e}")))?;
+    let mut out = Vec::with_capacity(size.min(4 << 20));
+    // Read up to size + 1 bytes so we detect oversized streams without OOMing.
+    let limit = size.saturating_add(1) as u64;
+    (&mut decoder)
+        .take(limit)
+        .read_to_end(&mut out)
+        .map_err(|e| DecodeError::Bad(format!("ruzstd: {e}")))?;
     if out.len() != size {
         return bad("zstd size mismatch");
     }
     Ok(out)
+}
+
+fn unzstd(d: &[u8], size: usize) -> R<Vec<u8>> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let out = zstd::bulk::decompress(d, size.max(1))
+            .map_err(|e| DecodeError::Bad(format!("zstd: {e}")))?;
+        if out.len() != size {
+            return bad("zstd size mismatch");
+        }
+        Ok(out)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        unzstd_pure(d, size)
+    }
 }
 
 /// Studio 0.748 `DeserializedClusterItem::deserialize` and
@@ -2258,6 +2283,57 @@ mod tests {
         assert!(dec.decode_frame(0x97, &m).is_empty());
         assert!(dec.errors.is_empty(), "{:?}", dec.errors);
         dec
+    }
+
+    #[test]
+    fn ruzstd_decompresses_real_zstd_payloads_identically_to_native() {
+        let samples: &[Vec<u8>] = &[
+            Vec::new(),
+            b"hello team create".to_vec(),
+            schema_body(),
+            b"repetitive roblox replicator payload 1234567890 ".repeat(500),
+            (0..=255u8).cycle().take(65_537).collect(),
+        ];
+        for payload in samples {
+            for level in [1, 3, 9] {
+                let compressed = zstd::bulk::compress(payload, level).unwrap();
+                let native = unzstd(&compressed, payload.len()).unwrap();
+                let pure = unzstd_pure(&compressed, payload.len()).unwrap();
+                assert_eq!(pure, native);
+                assert_eq!(&pure, payload);
+            }
+        }
+        // Rejects wrong expected size and corrupt data.
+        let compressed = zstd::bulk::compress(b"abc", 3).unwrap();
+        assert!(unzstd_pure(&compressed, 2).is_err());
+        assert!(unzstd_pure(&compressed, 4).is_err());
+        assert!(unzstd_pure(&[0xde, 0xad, 0xbe, 0xef], 4).is_err());
+    }
+
+    #[test]
+    fn compressed_0xa9_packet_unwraps_inner_frame_and_rejects_nested() {
+        let mut dec = decoder();
+        // Raw LZ4 literal block: token (len << 4) + literal bytes (valid for len < 15).
+        let lz4_literals = |src: &[u8]| -> Vec<u8> {
+            assert!(src.len() < 15);
+            let mut out = vec![src.len() as u8, (src.len() as u8) << 4];
+            out.extend_from_slice(src);
+            out
+        };
+        // Wrap a `0x83` DATA packet containing marker 13 (initial_data_complete) in `0xa9`.
+        let inner = [packet_id::DATA, 0x10, 13, 0, 0, 0, 0];
+        let body = lz4_literals(&inner);
+        assert!(!dec.initial_data_complete);
+        let ops = dec.decode_frame(packet_id::COMPRESSED, &body);
+        assert!(dec.errors.is_empty(), "{:?}", dec.errors);
+        assert!(dec.initial_data_complete);
+        assert!(ops.is_empty());
+
+        // Rejects nested 0xa9 to prevent unbounded recursion.
+        let nested = [packet_id::COMPRESSED, 1, 0x10, 0x84];
+        let bad_body = lz4_literals(&nested);
+        dec.decode_frame(packet_id::COMPRESSED, &bad_body);
+        assert_eq!(dec.errors.len(), 1);
     }
 
     #[test]

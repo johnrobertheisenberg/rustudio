@@ -20,6 +20,7 @@ static JOBS: std::sync::LazyLock<Mutex<Jobs>> =
     std::sync::LazyLock::new(|| Mutex::new(Jobs { next: 1, done: HashMap::new() }));
 
 /// The signed-in session, waiting briefly for a check still under way.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn session() -> Option<rustudio_account::session::Session> {
     if !rustudio_core::assets::wait_for_session(std::time::Duration::from_secs(20)) {
         return None;
@@ -31,16 +32,35 @@ pub(crate) fn session() -> Option<rustudio_account::session::Session> {
 
 /// The signed-in user's id (0 signed out).
 pub fn user_id() -> u64 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        0
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     rustudio_core::assets::session_client()
         .and_then(|c| c.lock().ok().and_then(|g| g.as_ref().map(|c| c.user_id())))
         .unwrap_or(0)
 }
 
 fn reason(status: u16) -> &'static str {
-    ureq::http::StatusCode::from_u16(status)
-        .ok()
-        .and_then(|s| s.canonical_reason())
-        .unwrap_or("Error")
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        ureq::http::StatusCode::from_u16(status)
+            .ok()
+            .and_then(|s| s.canonical_reason())
+            .unwrap_or("Error")
+    }
+    #[cfg(target_arch = "wasm32")]
+    match status {
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        _ => "Error",
+    }
 }
 
 /// "HTTP 404 (Not Found)", Studio's text for a failed web call.
@@ -54,9 +74,20 @@ pub fn start(method: &str, url: String, body: Option<String>) -> u64 {
         let mut j = JOBS.lock().unwrap_or_else(|e| e.into_inner());
         let id = j.next;
         j.next += 1;
-        j.done.insert(id, None);
-        id
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (method, url, body);
+            j.done.insert(id, Some(Err(http_error(401))));
+            return id;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            j.done.insert(id, None);
+            id
+        }
     };
+    #[cfg(not(target_arch = "wasm32"))]
+    {
     let post = method.eq_ignore_ascii_case("POST");
     std::thread::spawn(move || {
         let r: Reply = match session() {
@@ -75,6 +106,7 @@ pub fn start(method: &str, url: String, body: Option<String>) -> u64 {
         }
     });
     id
+    }
 }
 
 /// None while running; the reply once (then forgotten).
@@ -103,9 +135,24 @@ pub fn start_asset(id: u64, format: Option<String>) -> u64 {
         let mut g = ASSETS.lock().unwrap_or_else(|e| e.into_inner());
         let j = g.0;
         g.0 += 1;
-        g.1.insert(j, None);
-        j
+        #[cfg(target_arch = "wasm32")]
+        {
+            let r = if format.is_none() {
+                rustudio_core::assets::remote_cached(id).map(|b| (*b).clone())
+            } else {
+                Err(http_error(401))
+            };
+            g.1.insert(j, Some(r));
+            return j;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            g.1.insert(j, None);
+            j
+        }
     };
+    #[cfg(not(target_arch = "wasm32"))]
+    {
     std::thread::spawn(move || {
         let cache = rustudio_core::assets::cache_dir().join(format!(
             "assets/{id}_{}.bin",
@@ -151,6 +198,7 @@ pub fn start_asset(id: u64, format: Option<String>) -> u64 {
         }
     });
     job
+    }
 }
 
 pub fn poll_asset(job: u64) -> Option<Bytes> {

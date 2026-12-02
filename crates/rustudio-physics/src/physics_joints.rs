@@ -515,6 +515,37 @@ pub(super) struct SjCache {
     deps: HashMap<Ref, Vec<u32>>,
 }
 
+/// Compares two descendants of `ws` in `WeakDom::descendants_of(ws)` pre-order
+/// DFS order without walking `ws` (O(depth) ancestor-chain LCA comparison).
+fn doc_order_cmp(dom: &rbx_dom_weak::WeakDom, ws: Ref, a: Ref, b: Ref) -> std::cmp::Ordering {
+    if a == b {
+        return std::cmp::Ordering::Equal;
+    }
+    let chain = |mut r: Ref| -> Vec<Ref> {
+        let mut out = Vec::with_capacity(8);
+        while r != ws && r.is_some() {
+            out.push(r);
+            let Some(i) = dom.get_by_ref(r) else { break };
+            r = i.parent();
+        }
+        out.reverse();
+        out
+    };
+    let ca = chain(a);
+    let cb = chain(b);
+    let mut parent = ws;
+    for (xa, xb) in ca.iter().zip(&cb) {
+        if xa != xb {
+            let children = dom.get_by_ref(parent).map(|i| i.children()).unwrap_or(&[]);
+            let pa = children.iter().position(|c| c == xa).unwrap_or(usize::MAX);
+            let pb = children.iter().position(|c| c == xb).unwrap_or(usize::MAX);
+            return pa.cmp(&pb);
+        }
+        parent = *xa;
+    }
+    ca.len().cmp(&cb.len())
+}
+
 impl Physics {
     pub(super) fn studio_constraints(&mut self, doc: &Document, marks: doc::Marks) {
         if self.studio.is_none() {
@@ -522,7 +553,14 @@ impl Physics {
         }
         let Some(ws) = self.root_of(doc) else { return };
         let mut seen: HashSet<Ref> = HashSet::default();
-        let mut refs: Vec<Ref> = self.joint_cons.iter().chain(self.ropes.iter()).chain(self.movers.keys()).copied().filter(|r| seen.insert(*r)).collect();
+        let mut refs: Vec<Ref> = self
+            .joint_cons
+            .iter()
+            .chain(self.ropes.iter())
+            .chain(self.movers.keys())
+            .copied()
+            .filter(|r| seen.insert(*r))
+            .collect();
         // A networked client simulates only its character and what its server gave it;
         // every other part is a fixed collider here (`all_external`). A constraint or
         // mover on fixed parts alone makes no connector, and thousands of them coming
@@ -534,29 +572,47 @@ impl Physics {
             refs.retain(|r| self.acts_on_simulated(doc, *r));
             seen = refs.iter().copied().collect();
         }
+        // Drop constraints/movers outside Workspace up front (O(depth * |seen|))
+        // so off-Workspace items never trigger a Workspace walk or order rebuild.
+        let before = refs.len();
+        refs.retain(|&r| doc.is_ancestor(ws, r));
+        if refs.len() < before {
+            let inside: HashSet<Ref> = refs.iter().copied().collect();
+            let outside = |r: &Ref| seen.contains(r) && !inside.contains(r);
+            self.joint_cons.retain(|r| !outside(r));
+            self.ropes.retain(|r| !outside(r));
+            self.movers.retain(|r, _| !outside(r));
+            seen = inside;
+        }
         // Connectors are allocated (and keyed: the batch's sort key, DUAL §1 step 5) in
         // document order, standing in for Studio's creation order: new Instances are
         // upserted in the order the Workspace lists them.
-        // (A Ref is new when last frame's list did not have it: one with no description
-        // never gets a solver Instance, and testing that made every frame walk the whole
-        // Workspace — the 3.2 M instructions a step of og.rbxl's ph_joints.)
-        let new = match &self.sj_cache {
-            Some(c) => refs.len() > c.known.len() || refs.iter().any(|r| !c.known.contains(r)),
-            None => true,
+        let new_refs: Vec<Ref> = match &self.sj_cache {
+            Some(c) => refs.iter().copied().filter(|r| !c.known.contains(r)).collect(),
+            None => refs.clone(),
         };
+        let new = self.sj_cache.is_none() || !new_refs.is_empty();
         if new {
             let _w = rustudio_core::bench::scope("sj_walk");
-            refs = doc.dom.descendants_of(ws).map(|i| i.referent()).filter(|r| seen.contains(r)).collect();
-            // Constraints outside Workspace (a character's ragdoll sockets kept in a
-            // Model, a destroyed original) are no connectors: forgotten here, or every
-            // frame finds them "new" and walks the Workspace again (round HANG: the
-            // client's world in a test place, 330k instances, every frame it stepped). A tree
-            // mark brings one back if it is ever parented in (`note_other`).
-            if refs.len() < seen.len() {
-                let inside: HashSet<Ref> = refs.iter().copied().collect();
-                let outside = |r: &Ref| seen.contains(r) && !inside.contains(r);
-                self.joint_cons.retain(|r| !outside(r));
-                self.ropes.retain(|r| !outside(r));
+            if let Some(c) = &self.sj_cache {
+                if new_refs.len() <= 64 {
+                    // Incremental exact document-order insertion: O(k * log n * depth)
+                    // instead of walking all 100k+ Workspace descendants.
+                    let mut ordered: Vec<Ref> = c.refs.iter().copied().filter(|r| seen.contains(r)).collect();
+                    for r in new_refs {
+                        let idx = ordered
+                            .binary_search_by(|&other| doc_order_cmp(&doc.dom, ws, other, r))
+                            .unwrap_or_else(|i| i);
+                        ordered.insert(idx, r);
+                    }
+                    refs = ordered;
+                } else {
+                    refs = doc.dom.descendants_of(ws).map(|i| i.referent()).filter(|r| seen.contains(r)).collect();
+                }
+            } else if refs.len() <= 256 {
+                refs.sort_by(|&a, &b| doc_order_cmp(&doc.dom, ws, a, b));
+            } else {
+                refs = doc.dom.descendants_of(ws).map(|i| i.referent()).filter(|r| seen.contains(r)).collect();
             }
         } else if let Some(c) = &self.sj_cache {
             refs = c.refs.iter().copied().filter(|r| seen.contains(r)).collect();

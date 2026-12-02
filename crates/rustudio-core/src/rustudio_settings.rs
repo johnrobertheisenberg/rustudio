@@ -23,7 +23,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::RwLock;
-use std::time::Instant;
+use crate::time::Instant;
 
 use serde_json::Value;
 
@@ -479,6 +479,23 @@ fn file_for(persist: bool, deterministic: bool, explicit: Option<PathBuf>) -> Op
 
 /// Startup (main): loads the saved options for runs a person drives.
 pub fn init(persist: bool) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        if !persist {
+            return;
+        }
+        let vals = web_sys::window()
+            .and_then(|w| w.local_storage().ok().flatten())
+            .and_then(|st| st.get_item("rustudio_settings_v1").ok().flatten())
+            .and_then(|t| serde_json::from_str::<serde_json::Map<String, Value>>(&t).ok())
+            .unwrap_or_default();
+        let mut s = STORE.write().unwrap();
+        s.vals = Some(vals);
+        s.file = Some(PathBuf::from("rustudio_settings_v1"));
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
     let file = file_for(
         persist,
         std::env::var_os("RUSTUDIO_DETERMINISTIC").is_some(),
@@ -498,6 +515,7 @@ pub fn init(persist: bool) {
     let mut s = STORE.write().unwrap();
     s.vals = Some(vals);
     s.file = Some(f);
+    }
 }
 
 fn saved(key: &str) -> Option<Value> {
@@ -533,12 +551,23 @@ pub fn flush() {
         let Some(f) = s.file.clone() else { return };
         (f, serde_json::to_string_pretty(&Value::Object(s.vals.clone().unwrap_or_default())).unwrap_or_default())
     };
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = file;
+        if let Some(st) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
+            let _ = st.set_item("rustudio_settings_v1", &text);
+        }
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
     if let Some(dir) = file.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
     let tmp = file.with_extension("json.tmp");
     if std::fs::write(&tmp, text).is_ok() {
         let _ = std::fs::rename(&tmp, &file);
+    }
     }
 }
 
@@ -697,11 +726,12 @@ pub fn spin_guard_now() -> bool {
 }
 
 /// Live cloud data in a published place: `RUSTUDIO_LIVE_DATA` when set (only
-/// "1" means live, as before), then saved, then off.
+/// "1" means live, as before), then saved, then on for web / off for native.
 pub fn resolve_live_data(env: Option<&str>, saved: Option<&Value>) -> bool {
+    let default = cfg!(target_arch = "wasm32");
     match env {
         Some(v) => v == "1",
-        None => saved.and_then(Value::as_bool).unwrap_or(false),
+        None => saved.and_then(Value::as_bool).unwrap_or(default),
     }
 }
 
@@ -1057,7 +1087,10 @@ pub fn inactive(o: &Opt) -> Option<&'static str> {
 /// outside the repository, built-in plugins and invert camera Y start off;
 /// Roblox's CoreScripts start on).
 pub fn bool_default(key: &str) -> bool {
-    !matches!(key, "live_data" | "project_any_path" | "builtin_plugins" | "camera_invert_y")
+    if key == "live_data" {
+        return cfg!(target_arch = "wasm32");
+    }
+    !matches!(key, "project_any_path" | "builtin_plugins" | "camera_invert_y")
 }
 
 /// The dialog writes a value: defaults are removed from the file.
@@ -1111,6 +1144,32 @@ pub fn set_choice(key: &str, v: &str, default: &str) {
 pub fn set_path(key: &str, v: &str) {
     let t = v.trim();
     set(key, (!t.is_empty()).then(|| Value::String(t.to_string())));
+}
+
+static MOBILE_UI_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0); // 0=unset, 1=false, 2=true
+
+/// Opt-in touch-first Mobile Studio UI.
+pub fn mobile_ui() -> bool {
+    match MOBILE_UI_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => false,
+    }
+}
+
+pub fn set_mobile_ui(enabled: bool) {
+    MOBILE_UI_OVERRIDE.store(if enabled { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+static POINTER_LOCK_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// HTML5 Pointer Lock for camera orbit, Shift Lock, and First Person on web (on by default).
+pub fn pointer_lock() -> bool {
+    POINTER_LOCK_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_pointer_lock(enabled: bool) {
+    POINTER_LOCK_ENABLED.store(enabled, std::sync::atomic::Ordering::Relaxed);
 }
 
 #[cfg(test)]

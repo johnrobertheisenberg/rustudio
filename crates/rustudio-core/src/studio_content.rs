@@ -78,6 +78,10 @@ fn post(err: bool, t: String) {
 
 /// On a normal launch with no Studio content anywhere, download it in the
 /// background and report to Output.
+#[cfg(target_arch = "wasm32")]
+pub fn spawn_background_install_if_missing() {}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn spawn_background_install_if_missing() {
     fetch_classic_oof_once();
     if std::env::var_os("RUSTUDIO_NO_STUDIO_FETCH").is_some() {
@@ -129,6 +133,7 @@ pub fn spawn_background_install_if_missing() {
     });
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(std::time::Duration::from_secs(600)))
@@ -137,6 +142,7 @@ fn agent() -> ureq::Agent {
         .into()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn get(agent: &ureq::Agent, url: &str, range: Option<(u64, u64)>) -> Result<Vec<u8>, String> {
     let mut req = agent.get(url);
     if let Some((a, b)) = range {
@@ -153,6 +159,7 @@ pub(crate) fn get(agent: &ureq::Agent, url: &str, range: Option<(u64, u64)>) -> 
         .map_err(|e| format!("{url}: {e}"))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn content_length(agent: &ureq::Agent, url: &str) -> Result<u64, String> {
     let resp = agent.head(url).call().map_err(|e| format!("{url}: {e}"))?;
     resp.headers()
@@ -175,6 +182,10 @@ pub fn classic_oof() -> PathBuf {
 }
 
 /// Fetch the classic Oof in the background, once, unless it is already here.
+#[cfg(target_arch = "wasm32")]
+pub fn fetch_classic_oof_once() {}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn fetch_classic_oof_once() {
     static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     // (RUSTUDIO_NO_STUDIO_FETCH or the rustudio option turns it off)
@@ -215,6 +226,7 @@ fn has_view_selector(root: &Path) -> bool {
         })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn install_view_selector(agent: &ureq::Agent, version: &str, root: &Path) -> Result<(), String> {
     // Publish the body last so the renderer can pick up the complete cube.
     for kind in ["textures", "models"] {
@@ -256,6 +268,7 @@ fn has_lua_package_assets(root: &Path) -> bool {
         .all(|rel| root.join("ExtraContent/LuaPackages").join(rel).is_file())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn install_lua_package_assets(agent: &ureq::Agent, version: &str, root: &Path) -> Result<(), String> {
     let url = format!("{CDN}/{version}-extracontent-luapackages.zip");
     let bytes = get(agent, &url, None)?;
@@ -278,6 +291,7 @@ fn has_studio_ui_textures(root: &Path) -> bool {
         && root.join("StudioContent/textures/StudioToolbox/RoundedBackground.png").is_file()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn install_studio_ui_textures(agent: &ureq::Agent, version: &str, root: &Path) -> Result<(), String> {
     for (pkg, sub) in [
         ("content-studio_svg_textures.zip", "content/studio_svg_textures"),
@@ -300,6 +314,12 @@ fn install_studio_ui_textures(agent: &ureq::Agent, version: &str, root: &Path) -
         .ok_or_else(|| "Studio packages are missing Studio UI textures".into())
 }
 
+#[cfg(target_arch = "wasm32")]
+pub fn install(_progress: &dyn Fn(&str)) -> Result<String, String> {
+    Err("Studio content download is not available in the browser build".into())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn install(progress: &dyn Fn(&str)) -> Result<String, String> {
     let agent = agent();
     let v: serde_json::Value = serde_json::from_slice(&get(&agent, VERSION_URL, None)?)
@@ -411,12 +431,14 @@ fn write_file(root: &Path, name: &str, data: &[u8]) -> Result<(), String> {
 
 /// One file out of a remote zip: the end record, the central directory and
 /// that one entry, by range requests.
+#[cfg(not(target_arch = "wasm32"))]
 fn fetch_one(agent: &ureq::Agent, url: &str, file: &str) -> Result<Vec<u8>, String> {
     let mut out = fetch_many(agent, url, &[file])?;
     Ok(out.remove(0).1)
 }
 
 /// Several files out of a remote zip, reading the central directory once.
+#[cfg(not(target_arch = "wasm32"))]
 fn fetch_many<'a>(agent: &ureq::Agent, url: &str, files: &[&'a str]) -> Result<Vec<(&'a str, Vec<u8>)>, String> {
     let size = content_length(agent, url)?;
     let tail_len = size.min(65_536 + 22);

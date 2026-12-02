@@ -5,7 +5,9 @@
 
 use serde::Serialize;
 
+#[cfg(not(target_arch = "wasm32"))]
 use crate::api::agent;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::{Error, Result};
 
 pub const AVATAR_URL: &str = "https://avatar.roblox.com/v2/avatar/users";
@@ -171,6 +173,7 @@ pub fn avatar_fetch_url(place_id: u64, user_id: u64) -> String {
 }
 
 /// Fetches a user's current avatar description.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn fetch_avatar(user_id: u64) -> Result<AvatarInfo> {
     let mut r = agent()
         .get(&format!("{AVATAR_URL}/{user_id}/avatar"))
@@ -186,6 +189,7 @@ pub fn fetch_avatar(user_id: u64) -> Result<AvatarInfo> {
 }
 
 /// Resolves a username to a user id.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn user_id_for(username: &str) -> Result<u64> {
     let body = serde_json::json!({ "usernames": [username], "excludeBannedUsers": true });
     let mut r = agent().post(USERNAMES_URL).send_json(&body)?;

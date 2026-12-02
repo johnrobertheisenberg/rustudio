@@ -172,6 +172,25 @@ impl WaterPass {
         }
     }
 
+    /// Reloads the 25 animated normal map frames once Studio content finishes
+    /// loading in the background (e.g. `studio-extra.pack.gz` on `wasm32`).
+    /// Returns `true` if real normal maps replaced the flat fallback.
+    pub fn try_reload_normals(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
+        if self.layers >= FRAMES {
+            return false;
+        }
+        if rustudio_core::assets::read_local_bytes("rbxasset://textures/water/normal_01.dds", None).is_none() {
+            return false;
+        }
+        let (normals, layers) = load_normals(device, queue);
+        if layers >= FRAMES {
+            self.normals = normals;
+            self.layers = layers;
+            return true;
+        }
+        false
+    }
+
     /// The bind group for one render target (its scene copy and depth).
     pub fn bind(
         &self,
@@ -227,8 +246,7 @@ fn load_normals(device: &wgpu::Device, queue: &wgpu::Queue) -> (wgpu::TextureVie
     let mut frames: Vec<Vec<u8>> = Vec::new();
     for i in 1..=FRAMES {
         let id = format!("rbxasset://textures/water/normal_{i:02}.dds");
-        let img = rustudio_core::assets::resolve(&id, None)
-            .and_then(|p| std::fs::read(p).ok())
+        let img = rustudio_core::assets::read_local_bytes(&id, None)
             .and_then(|b| rustudio_core::texture::decode(&b).ok())
             .filter(|img| img.width == SIZE && img.height == SIZE);
         match img {

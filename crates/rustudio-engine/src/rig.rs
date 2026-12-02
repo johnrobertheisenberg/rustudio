@@ -756,7 +756,7 @@ pub fn studio_character_file(rig: RigType) -> Option<std::path::PathBuf> {
         RigType::R15 => dir.join("characterR15DynamicHeadV2.rbxm"),
         RigType::R6 => dir.join("character.rbxm"),
     };
-    p.exists().then_some(p)
+    (rustudio_core::studio_vfs::exists_vfs_path(&p) || p.exists()).then_some(p)
 }
 
 fn dom_child(dom: &rbx_dom_weak::WeakDom, parent: Ref, name: &str) -> Option<Ref> {
@@ -835,7 +835,9 @@ fn take_from_file(
     parent: Ref,
     class: &str,
 ) -> Option<Ref> {
-    let bytes = std::fs::read(path).ok()?;
+    let bytes = rustudio_core::studio_vfs::read_vfs_path(path)
+        .map(|b| b.as_ref().clone())
+        .or_else(|| std::fs::read(path).ok())?;
     let mut file = Document::decode(&bytes).ok()?;
     let root = file.root_ref();
     let top = dom_class_child(&file, root, class)?;
@@ -1503,7 +1505,7 @@ impl Rig {
 /// Shared by native keyframe evaluation, NPC pose solving and its queries.
 /// Small groups stay on the caller to avoid waking workers for one avatar.
 pub fn character_pool(rigs: usize) -> Option<&'static rapier3d::rayon::ThreadPool> {
-    if rigs < 32 {
+    if cfg!(target_arch = "wasm32") || rigs < 32 {
         return None;
     }
     static POOL: std::sync::OnceLock<Option<rapier3d::rayon::ThreadPool>> = std::sync::OnceLock::new();
@@ -1522,7 +1524,8 @@ pub fn character_pool(rigs: usize) -> Option<&'static rapier3d::rayon::ThreadPoo
 
 /// Writes solved part CFrames into a document.
 pub fn write_pose(doc: &mut Document, pose: &[(Ref, Xform)], map: Option<&rustudio_core::RefMap>) {
-    let key = ustr("CFrame");
+    static CFRAME_KEY: std::sync::OnceLock<rbx_dom_weak::Ustr> = std::sync::OnceLock::new();
+    let key = *CFRAME_KEY.get_or_init(|| ustr("CFrame"));
     for (r, xf) in pose {
         let target = match map {
             Some(m) => match m.get(r) {
@@ -1533,9 +1536,17 @@ pub fn write_pose(doc: &mut Document, pose: &[(Ref, Xform)], map: Option<&rustud
         };
         if let Some(inst) = doc.dom.get_by_ref_mut(target) {
             let value = Variant::CFrame(xf.to_cframe());
-            if inst.properties.get(&key) != Some(&value) {
-                inst.properties.insert(key, value);
-                doc.mark_prop(target, key);
+            match inst.properties.get_mut(&key) {
+                Some(slot) => {
+                    if *slot != value {
+                        *slot = value;
+                        doc.mark_prop(target, key);
+                    }
+                }
+                None => {
+                    inst.properties.insert(key, value);
+                    doc.mark_prop(target, key);
+                }
             }
         }
     }

@@ -4,7 +4,7 @@
 //! destroys stream over; client changes stay on the client.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::time::{Duration, Instant};
+use rustudio_core::time::{Duration, Instant};
 
 use rbx_dom_weak::types::{Ref, Variant};
 use rbx_dom_weak::{ustr, InstanceBuilder, Ustr, WeakDom};
@@ -41,6 +41,10 @@ pub struct RepMap {
     /// Prop / Attr / Tag / CFrame ops waiting in the queue (a newer one adds
     /// nothing: the value is read from the server when the op is applied).
     queued_props: rustc_hash::FxHashSet<(Ref, RepKey)>,
+    /// Streaming arrival refs already waiting in `queue` (prevents repeated
+    /// `update_streaming` steps from re-enqueuing tens of thousands of
+    /// duplicate `RepOp::Parent` ops while the backlog drains).
+    queued_arrivals: rustc_hash::FxHashSet<Ref>,
     /// Server → client remote calls waiting for the replication sent
     /// before them (Roblox keeps remotes and replication in one order).
     held: VecDeque<(u64, RemoteMsg)>,
@@ -95,7 +99,10 @@ const JOB_SCALING: f64 = 10.0;
 const STEP_S: f64 = 1.0 / 120.0;
 /// Instances per piece when a big new subtree streams over (about what a
 /// few of Studio's packets carry); smaller subtrees arrive whole.
+#[cfg(not(target_arch = "wasm32"))]
 const PIECE: usize = 128;
+#[cfg(target_arch = "wasm32")]
+const PIECE: usize = 16;
 /// Physics updates per borrow and replication deadline check.
 const MOVE_BATCH: usize = 32;
 
@@ -180,9 +187,17 @@ impl RepMap {
             .is_some_and(|p| p.at.elapsed() > MAX_DELAY);
         let secs = if late {
             let waiting = (self.queue.len() as f64).min(STEPS_PER_CYCLIC);
-            (waiting * (dt * 60.0).max(1.0)).min(JOB_SCALING) * STEP_S
+            let s = (waiting * (dt * 60.0).max(1.0)).min(JOB_SCALING) * STEP_S;
+            // On single-threaded wasm32, never let catch-up replication starve
+            // the frame loop into an 80+ ms/frame (6 FPS) death spiral.
+            #[cfg(target_arch = "wasm32")]
+            let s = s.min(0.0035);
+            s
         } else {
-            (HEALTHY_PERCENT / 100.0 * self.frame_ema_us).max(MIN_US) * 1e-6
+            let s = (HEALTHY_PERCENT / 100.0 * self.frame_ema_us).max(MIN_US) * 1e-6;
+            #[cfg(target_arch = "wasm32")]
+            let s = s.min(0.003);
+            s
         };
         self.frame_budget = Some(Duration::from_secs_f64(secs));
     }
@@ -443,8 +458,14 @@ pub fn update_streaming(
     let time = world.time;
     drop(world);
     state.player = player;
-    state.changed(server, ops);
-    let changed = state.step(server, time, requests);
+    {
+        let _sc = rustudio_core::bench::scope("rep_str_chg");
+        state.changed(server, ops);
+    }
+    let changed = {
+        let _sc = rustudio_core::bench::scope("rep_str_step");
+        state.step(server, time, requests)
+    };
     let terrain = state.terrain_blob.take();
     let paused = state.paused;
     if changed {
@@ -468,8 +489,15 @@ pub fn update_streaming(
                 park(client, map, c);
             }
         }
-        let arrivals = map.streaming.as_ref().unwrap().arrivals(&map.s2c);
-        ops.extend(arrivals.into_iter().map(RepOp::Parent));
+        let arrivals = {
+            let _sc = rustudio_core::bench::scope("rep_str_arr");
+            map.streaming.as_ref().unwrap().arrivals_unseen(&map.s2c, &map.queued_arrivals)
+        };
+        for r in arrivals {
+            if map.queued_arrivals.insert(r) {
+                ops.push(RepOp::Parent(r));
+            }
+        }
     }
     if let Some(blob) = terrain {
         let terrain = server.workspace().and_then(|ws| server.find_child(ws, "Terrain"));
@@ -527,6 +555,27 @@ pub fn apply(server: &Document, client: &Runtime, map: &mut RepMap, ops: Vec<Rep
     drain(server, client, map, false)
 }
 
+/// Applies `ops` immediately ahead of any buffered streaming backlog, then
+/// appends `deferred` streaming arrivals to the backlog for budgeted delivery.
+/// Used when interactive Play spawns a character or resets PlayerGui while
+/// `StreamingEnabled` has thousands of workspace parts queued: the character
+/// arrives in <2 ms instead of blocking the frame to drain the entire map.
+pub fn apply_immediate_with_deferred(
+    server: &Document,
+    client: &Runtime,
+    map: &mut RepMap,
+    ops: Vec<RepOp>,
+    deferred: Vec<RepOp>,
+) -> Vec<Ref> {
+    let saved_queue = std::mem::take(&mut map.queue);
+    let created = apply(server, client, map, ops);
+    map.queue = saved_queue;
+    if !deferred.is_empty() {
+        map.enqueue(deferred);
+    }
+    created
+}
+
 /// Applies server changes within this frame's budget (`RepMap::begin_frame`),
 /// as Studio's ProcessPacketsJob does: what doesn't fit waits for the next
 /// frame, in order. Fixed-step runs (no wall clock) apply everything.
@@ -545,11 +594,27 @@ fn drain(server: &Document, client: &Runtime, map: &mut RepMap, budgeted: bool) 
     let limit = map.frame_budget.unwrap_or(Duration::MAX);
     let used = map.frame_used;
     // At least one piece a frame, as Studio's job always takes a packet.
-    let over = |map: &RepMap| budgeted && map.frame_items > 0 && used + start.elapsed() >= limit;
+    // On wasm32, also cap items per frame so browsers with coarsened timers
+    // (e.g. Firefox privacy.resistFingerprinting's 16.67 ms clock step) cannot
+    // overrun a 4 ms budget into 20–90 ms stalls.
+    let over = |map: &RepMap| {
+        if !budgeted || map.frame_items == 0 {
+            return false;
+        }
+        #[cfg(target_arch = "wasm32")]
+        if map.frame_items >= 16 {
+            return true;
+        }
+        used + start.elapsed() >= limit
+    };
     let mut seen_props = rustc_hash::FxHashSet::default();
     let cframe = ustr("CFrame");
     while let Some(p) = map.queue.front() {
         if over(map) {
+            break;
+        }
+        #[cfg(target_arch = "wasm32")]
+        if budgeted && !created.is_empty() && created.len() >= 24 {
             break;
         }
         if matches!(p.kind, PendingKind::Op(RepOp::Moved(_))) {
@@ -624,6 +689,9 @@ fn drain(server: &Document, client: &Runtime, map: &mut RepMap, budgeted: bool) 
                     RepOp::Tag(r, t) => {
                         map.queued_props.remove(&(*r, RepKey::Tag(ustr(t))));
                     }
+                    RepOp::Parent(r) => {
+                        map.queued_arrivals.remove(r);
+                    }
                     _ => {}
                 }
                 apply_op(server, client, map, op, p.seq, budgeted, &mut seen_props, &mut created);
@@ -644,7 +712,8 @@ fn drain(server: &Document, client: &Runtime, map: &mut RepMap, budgeted: bool) 
         }
         flush_refs(client, map);
     }
-    map.frame_used += start.elapsed();
+    let elapsed = start.elapsed();
+    map.frame_used += elapsed;
     crate::anim_replicate::sync(&client.lua, std::mem::take(&mut map.anim_dirty));
     note_server_humanoids(client, &created);
     created
@@ -683,30 +752,42 @@ fn arrive(
         let Some(mut w) = client.world_mut() else {
             return false;
         };
-        // A fresh leaf has no client instance for existing joints or scripts
-        // to reference yet. Put it directly under Workspace and queue the
-        // same parent signals after remapping its properties.
+        // A fresh leaf BasePart under Workspace (or a Folder/Model inside it)
+        // has no client instance for existing joints or scripts to reference yet.
+        // Put it directly under `cp` and fire the same parent signals after
+        // remapping its properties, avoiding full set_parent_opts overhead.
+        let direct_parent = w.d().workspace().is_some_and(|ws| {
+            cp == ws
+                || (w.d().dom.get_by_ref(cp).is_some_and(|p| matches!(p.class.as_str(), "Folder" | "Model"))
+                    && w.d().is_ancestor(ws, cp))
+        });
         let direct = map.streaming()
             && !parked
-            && w.d().workspace() == Some(cp)
+            && direct_parent
             && server.dom.get_by_ref(r).is_some_and(|instance| {
                 instance.children().is_empty()
                     && instance.class != "Terrain"
                     && rustudio_core::doc::is_a(&instance.class, "BasePart")
             });
-        let copy = if big {
-            builder_of(&server.dom, r).map(|b| {
-                let c = w.dm().dom.insert(Ref::none(), b);
-                map.link(r, c);
-                created.push(c);
-                c
-            })
-        } else {
-            let parent = if direct { cp } else { Ref::none() };
-            copy_subtree(&server.dom, r, &mut w.dm().dom, parent, map, created)
+        let copy = {
+            let _sc = rustudio_core::bench::scope("rep_arr_copy");
+            if big {
+                builder_of(&server.dom, r).map(|b| {
+                    let c = w.dm().dom.insert(Ref::none(), b);
+                    map.link(r, c);
+                    created.push(c);
+                    c
+                })
+            } else {
+                let parent = if direct { cp } else { Ref::none() };
+                copy_subtree(&server.dom, r, &mut w.dm().dom, parent, map, created)
+            }
         };
         let new_refs = &created[first_created..];
-        remap_refs(Some(server), &mut w.dm().dom, new_refs, map);
+        {
+            let _sc = rustudio_core::bench::scope("rep_arr_remap");
+            remap_refs(Some(server), &mut w.dm().dom, new_refs, map);
+        }
         w.structure_changed = true;
         if let Some(c) = copy.filter(|_| direct) {
             w.dm().mark_tree(c);
@@ -722,8 +803,10 @@ fn arrive(
     };
     if let Some(c) = copy {
         if attached {
+            let _sc = rustudio_core::bench::scope("rep_arr_notify");
             client.notify_parent(c, Ref::none(), cp, vec![c]);
         } else {
+            let _sc = rustudio_core::bench::scope("rep_arr_parent");
             client.apply_parent_replicated(c, cp);
         }
     }
@@ -764,7 +847,13 @@ fn attach(
             k -= 1;
             break;
         }
+        #[cfg(target_arch = "wasm32")]
+        if did && created.len() >= 24 {
+            k -= 1;
+            break;
+        }
         did = true;
+        map.frame_items += 1;
         let len = map.queue.len();
         arrive(server, client, map, sc, cs, false, seq, created);
         if map.queue.len() > len {
@@ -921,6 +1010,7 @@ fn apply_op(
             let cp = map.s2c.get(&sp).copied();
             match (visible, map.s2c.get(&r).copied(), cp) {
                 (true, Some(c), Some(cp)) => {
+                    let _sc = rustudio_core::bench::scope("rep_reparent");
                     crate::runtime::domains::services::perf::net(true, false, 10);
                     client.apply_parent_replicated(c, cp)
                 }

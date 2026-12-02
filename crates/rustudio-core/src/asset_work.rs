@@ -32,8 +32,52 @@ static POOL: LazyLock<Mutex<mpsc::Sender<Job>>> = LazyLock::new(|| {
     Mutex::new(tx)
 });
 
-/// Runs `job` on the asset workers.
+/// Runs `job` on the asset workers (on `wasm32`, paced asynchronously on the
+/// main event loop so bursts of mesh parses / composites never spawn OS
+/// threads or freeze the browser tab).
 pub fn spawn(job: impl FnOnce() + Send + 'static) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use std::cell::RefCell;
+        use std::collections::VecDeque;
+        thread_local! {
+            static QUEUE: RefCell<VecDeque<Job>> = const { RefCell::new(VecDeque::new()) };
+            static RUNNING: RefCell<bool> = const { RefCell::new(false) };
+        }
+        QUEUE.with(|q| q.borrow_mut().push_back(Box::new(job)));
+        let should_start = RUNNING.with(|r| {
+            let mut b = r.borrow_mut();
+            if *b {
+                false
+            } else {
+                *b = true;
+                true
+            }
+        });
+        if should_start {
+            wasm_bindgen_futures::spawn_local(async {
+                loop {
+                    let t0 = crate::time::Instant::now();
+                    let mut ran = false;
+                    while let Some(job) = QUEUE.with(|q| q.borrow_mut().pop_front()) {
+                        ran = true;
+                        job();
+                        // Yield back to the browser once ~4 ms of CPU work ran.
+                        if t0.elapsed().as_secs_f32() * 1000.0 >= 4.0 {
+                            break;
+                        }
+                    }
+                    if !ran || QUEUE.with(|q| q.borrow().is_empty()) {
+                        RUNNING.with(|r| *r.borrow_mut() = false);
+                        return;
+                    }
+                    crate::studio_vfs::sleep_ms(0).await;
+                }
+            });
+        }
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     if let Ok(tx) = POOL.lock() {
         let _ = tx.send(Box::new(job));
     }

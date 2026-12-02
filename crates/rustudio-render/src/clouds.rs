@@ -33,7 +33,7 @@ use rustudio_core::doc::Document;
 use glam::Vec3;
 use rbx_dom_weak::types::Variant;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Instant;
+use rustudio_core::time::Instant;
 use egui_wgpu::wgpu;
 
 /// What the place asks for: the active Clouds (the first under Terrain).
@@ -240,8 +240,7 @@ fn decode_bc1(src: &[u8], w: u32, h: u32) -> Vec<u8> {
 /// A texture from Studio's content (`rbxasset://sky/…`), all its mips; a
 /// 1-texel stand-in when missing.
 fn content_texture(device: &wgpu::Device, queue: &wgpu::Queue, id: &str, three_d: bool) -> wgpu::TextureView {
-    let parsed = rustudio_core::assets::resolve(id, None)
-        .and_then(|p| std::fs::read(p).ok())
+    let parsed = rustudio_core::assets::read_local_bytes(id, None)
         .and_then(|b| read_dds(&b));
     if parsed.is_none() {
         eprintln!("[clouds] {id} missing: clouds will not draw right");

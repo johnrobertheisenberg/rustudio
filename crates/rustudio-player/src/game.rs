@@ -71,6 +71,10 @@ pub struct Game {
     /// finger began over a GUI that took it (gameProcessedEvent).
     pub touch: crate::touch::TouchEmu,
     pub(crate) touch_gpe: HashMap<u32, bool>,
+    /// Native multi-touch tracker for real touchscreens (mobile web / Android).
+    pub multi_touch: crate::touch::MultiTouchTracker,
+    pub(crate) multi_touch_active_frame: bool,
+    pub(crate) multi_touch_frame_events: Vec<(crate::touch::TouchEvent, bool)>,
     /// A key (or a console's mouse) was used on a device without them.
     pub input_flip: InputFlip,
     /// The modifier keys last frame (LeftAlt, Shift and Ctrl count as keys
@@ -96,7 +100,7 @@ pub struct Game {
     pub render_state: Option<egui_wgpu::RenderState>,
     pub renderer: Option<Renderer>,
     pub(crate) automatic_quality: rustudio_render::quality::Automatic,
-    pub(crate) quality_frame_at: Option<(std::time::Instant, bool)>,
+    pub(crate) quality_frame_at: Option<(rustudio_core::time::Instant, bool)>,
     pub(crate) quality_cpu_ms: f32,
     /// The document's Highlights, kept from its change journal (viewport.rs).
     pub highlight_index: Option<rustudio_core::doc::ClassIndex>,
@@ -133,6 +137,9 @@ pub struct Game {
     /// The terrain as last drawn (document id, Terrain, voxels), so an edit
     /// re-meshes only the chunks it changed (round 21).
     pub terrain_drawn: Option<(u64, rbx_dom_weak::types::Ref, rustudio_core::terrain::Voxels)>,
+    /// Length + FNV-1a hash of the last decoded `Terrain.SmoothGrid` bytes so
+    /// Edit ↔ Play switches with identical terrain skip re-decoding `Voxels`.
+    pub terrain_grid_sig: Option<(usize, u64)>,
     /// Terrain shader parameters to rebuild (colours, packs arriving), and
     /// the material-pack generation they were built at.
     pub terrain_params_dirty: bool,
@@ -166,6 +173,8 @@ pub struct Game {
     /// Whether Play Core UI (`CoreGui`: topbar, leaderboard, chat, backpack, …)
     /// is shown (View > Show Core UI; off by default in `--headless` runs).
     pub show_core_gui: bool,
+    #[cfg(test)]
+    pub(crate) force_native_touch: bool,
 }
 
 impl Game {
@@ -178,13 +187,55 @@ impl Game {
         }
     }
 
+    /// True when running on a real touch device (mobile web / Android) without
+    /// the desktop Device Simulator active.
+    pub fn native_touch_mode(&self) -> bool {
+        #[cfg(test)]
+        if self.device.is_none() && self.force_native_touch {
+            return true;
+        }
+        self.device.is_none()
+            && (cfg!(target_os = "android")
+                || (cfg!(target_arch = "wasm32")
+                    && rustudio_core::rustudio_settings::mobile_ui()))
+    }
+
     /// What the client is told about its device: the simulated device's own
-    /// input, else Studio's desktop; a key on a phone, or a mouse or key on
-    /// a console, turns its keyboard and mouse on until the next touch
-    /// (measured in Studio's simulator).
+    /// input, else real mobile touch when running on a touch screen, else
+    /// Studio's desktop; a key on a phone, or a mouse or key on a console,
+    /// turns its keyboard and mouse on until the next touch.
     pub fn device_input(&self) -> rustudio_engine::runtime::ext::DeviceInput {
-        use rustudio_core::devices::Preferred;
-        let mut d = self.device.as_ref().map(|v| v.input()).unwrap_or_default();
+        use rustudio_core::devices::{DisplaySize, InputFlags, Preferred};
+        let mut d = match &self.device {
+            Some(v) => v.input(),
+            None if self.native_touch_mode() => {
+                let w = self.viewport_rect.width().max(1.0);
+                let h = self.viewport_rect.height().max(1.0);
+                rustudio_engine::runtime::ext::DeviceInput {
+                    flags: InputFlags {
+                        touch: true,
+                        keyboard: false,
+                        mouse: false,
+                        gamepad: false,
+                        ten_foot: false,
+                        preferred: Preferred::Touch,
+                    },
+                    portrait: h > w,
+                    screen: [w, h],
+                    safe: [0.0; 4],
+                    display_size: if w.min(h) < 600.0 {
+                        DisplaySize::Small
+                    } else {
+                        DisplaySize::Medium
+                    },
+                    simulated: false,
+                    flip: false,
+                    id: 0,
+                    own_pad: false,
+                }
+            }
+            None => Default::default(),
+        };
         if d.simulated && !(d.flags.keyboard && d.flags.mouse) && self.input_flip != InputFlip::None {
             d.flip = true;
             d.flags.keyboard = true;
@@ -206,21 +257,37 @@ impl Game {
         d
     }
 
-    /// Mouse-as-touch: Play on a simulated touch device without a mouse
-    /// (phones, tablets, the TV).
+    /// Touch mode: Play on a simulated touch device without a mouse (phones,
+    /// tablets, the TV), or natively on a real mobile touchscreen.
     pub fn touch_mode(&self) -> bool {
-        let flags = self.device.as_ref().map(|v| v.device.flags());
-        flags.is_some_and(|f| f.touch && !f.mouse)
-            && self.play.as_ref().is_some_and(|s| s.mode == rustudio_engine::runtime::RunMode::Play && s.showing == rustudio_engine::runtime::Side::Client)
+        let sim_touch = self
+            .device
+            .as_ref()
+            .map(|v| v.device.flags())
+            .is_some_and(|f| f.touch && !f.mouse);
+        (sim_touch || self.native_touch_mode())
+            && self.play.as_ref().is_some_and(|s| {
+                s.mode == rustudio_engine::runtime::RunMode::Play
+                    && s.showing == rustudio_engine::runtime::Side::Client
+            })
     }
 
     /// The device screen's centre and extent in GUI coordinates (the
     /// second finger mirrors about the whole screen's centre, measured).
     pub fn touch_frame(&self) -> Option<(egui::Pos2, egui::Rect)> {
-        let v = self.device.as_ref()?;
-        let o = egui::vec2(-v.safe.left, -v.safe.top - mech::GUI_TOP_INSET);
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO + o, egui::vec2(v.logical[0], v.logical[1]));
-        Some((screen.center(), screen))
+        if let Some(v) = self.device.as_ref() {
+            let o = egui::vec2(-v.safe.left, -v.safe.top - mech::GUI_TOP_INSET);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO + o, egui::vec2(v.logical[0], v.logical[1]));
+            Some((screen.center(), screen))
+        } else if self.native_touch_mode() {
+            let screen = egui::Rect::from_min_size(
+                egui::pos2(0.0, -mech::GUI_TOP_INSET),
+                self.viewport_rect.size(),
+            );
+            Some((screen.center(), screen))
+        } else {
+            None
+        }
     }
 
     /// A window point in the view as GUI-space coordinates (InputObject /
@@ -280,6 +347,9 @@ impl Game {
             view_panel: egui::Rect::NOTHING,
             touch: Default::default(),
             touch_gpe: HashMap::new(),
+            multi_touch: Default::default(),
+            multi_touch_active_frame: false,
+            multi_touch_frame_events: Vec::new(),
             input_flip: InputFlip::None,
             mods_prev: egui::Modifiers::NONE,
             controller_on: false,
@@ -317,6 +387,7 @@ impl Game {
             wrap_warned: Default::default(),
             terrain_tris: 0,
             terrain_drawn: None,
+            terrain_grid_sig: None,
             terrain_params_dirty: true,
             terrain_params_gen: u64::MAX,
             terrain_present: [false; 23],
@@ -333,14 +404,16 @@ impl Game {
             extra_adorn: Vec::new(),
             extra_highlights: Vec::new(),
             show_core_gui: true,
+            #[cfg(test)]
+            force_native_touch: false,
         }
     }
 }
 
 fn timestamp() -> String {
     // Studio's Output timestamp: HH:MM:SS.mmm in local time.
-    let ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    let ms = rustudio_core::time::SystemTime::now()
+        .duration_since(rustudio_core::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
     let secs = (ms / 1000) as i64;
@@ -580,7 +653,9 @@ impl Game {
     }
 
     pub fn play_step(&self, dt: f32) -> f32 {
+        #[allow(unused_mut)]
         let mut step = self.fixed_dt.unwrap_or_else(|| crate::run_harness::frame_grid(dt));
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(fixed) = self.fixed_dt.filter(|_| std::env::var_os("RUSTUDIO_GAME_CLOCK").is_some()) {
             step += rustudio_engine::runtime::take_game_clock_spent(1.0 / fixed);
         }

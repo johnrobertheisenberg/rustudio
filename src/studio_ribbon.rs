@@ -221,6 +221,41 @@ impl Editor {
             if en && resp.clicked() {
                 self.run_action("device_simulator");
             }
+            let mob_on = rustudio_core::rustudio_settings::mobile_ui();
+            if top_icon(
+                ui,
+                "device-tablet",
+                if mob_on { theme::ACCENT } else { theme::TEXT },
+                true,
+            )
+            .on_hover_text("Toggle Touch / Mobile Studio UI")
+            .clicked()
+            {
+                rustudio_core::rustudio_settings::set_mobile_ui(!mob_on);
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let pl_on = rustudio_core::rustudio_settings::pointer_lock();
+                let pl_resp = top_icon(
+                    ui,
+                    if pl_on { "pointer-pin" } else { "pointer-off" },
+                    if pl_on { theme::ACCENT } else { theme::TEXT },
+                    true,
+                )
+                .on_hover_text(if pl_on {
+                    "Pointer Lock: On — locks cursor when orbiting camera, Shift Lock, or First Person (click to turn off)"
+                } else {
+                    "Pointer Lock: Off — free cursor orbit without browser lock banner (click to turn on)"
+                });
+                self.ui_rects.insert("test.pointer_lock", pl_resp.rect);
+                if pl_resp.clicked() {
+                    let next = !pl_on;
+                    rustudio_core::rustudio_settings::set_pointer_lock(next);
+                    if !next {
+                        rustudio_core::studio_vfs::set_pointer_lock(false);
+                    }
+                }
+            }
 
             // The tabs, centred like Studio's.
             let tab_w = 80.0;

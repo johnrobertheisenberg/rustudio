@@ -4,7 +4,7 @@
 //! over a channel and are polled each frame. The cookie never reaches this
 //! module: it stays inside rustudio_account's Session.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use rustudio_account::{AccountConfig, Client, CookieSource, Profile, PublishKeyStore, SavedAccount, SignedOut};
 
 use rustudio_core::log::Level;
+use rustudio_core::time::Instant;
 use rustudio_engine::theme;
 
 enum Msg {
@@ -64,7 +65,7 @@ pub struct Account {
     changed: bool,
     heads: HashMap<u64, egui::TextureHandle>,
     head_images: Vec<(u64, egui::ColorImage)>,
-    heads_asked: HashSet<u64>,
+    heads_asked: HashMap<u64, Instant>,
     adding_pending: bool,
     /// A Quick Sign-in in progress (Sign in with your browser).
     pub quick: Option<QuickView>,
@@ -111,7 +112,7 @@ impl Account {
             changed: false,
             heads: HashMap::new(),
             head_images: Vec::new(),
-            heads_asked: HashSet::new(),
+            heads_asked: HashMap::new(),
             adding_pending: false,
             quick: None,
         }
@@ -149,6 +150,7 @@ impl Account {
             return;
         }
         self.avatar_requested = true;
+        #[cfg(not(target_arch = "wasm32"))]
         self.spawn("Loading the avatar for Play", move |client, tx| {
             let txl = tx.clone();
             let mut log = |s: String| {
@@ -163,6 +165,25 @@ impl Account {
                 Err(e) => Err(rustudio_account::Error::new(e)),
             }
         });
+        #[cfg(target_arch = "wasm32")]
+        {
+            let Ok(snap) = client_snapshot(&self.client) else { return };
+            let snapshot = Arc::new(Mutex::new(Some(snap)));
+            let tx = self.tx.clone();
+            self.spawn_async("Loading the avatar for Play", async move {
+                match rustudio_engine::avatar::load_async(snapshot).await {
+                    Ok((look, logs)) => {
+                        for s in logs {
+                            let _ = tx.send(Msg::Log(Level::Info, s));
+                        }
+                        let _ = tx.send(Msg::Avatar(Box::new(look)));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Msg::Log(Level::Error, format!("Loading the avatar for Play failed: {e}")));
+                    }
+                }
+            });
+        }
     }
 
     /// Runs `f` with the signed-in client (self-test checks).
@@ -217,16 +238,24 @@ impl Account {
     /// otherwise the session's identity is enough and the avatar reaches the
     /// running Play when it arrives (Editor::play_tick).
     pub fn settle_for_play(&mut self, max: std::time::Duration, avatar: bool) -> Vec<(Level, String)> {
-        let t0 = std::time::Instant::now();
-        let mut logs = Vec::new();
-        loop {
-            logs.extend(self.poll());
-            let checking = matches!(self.state, SessionState::Checking(_)) && self.restored;
-            let avatar_pending = avatar && self.signed_in() && self.avatar.is_none() && self.busy();
-            if !(checking || avatar_pending) || t0.elapsed() >= max {
-                return logs;
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (max, avatar);
+            return self.poll();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let t0 = Instant::now();
+            let mut logs = Vec::new();
+            loop {
+                logs.extend(self.poll());
+                let checking = matches!(self.state, SessionState::Checking(_)) && self.restored;
+                let avatar_pending = avatar && self.signed_in() && self.avatar.is_none() && self.busy();
+                if !(checking || avatar_pending) || t0.elapsed() >= max {
+                    return logs;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
             }
-            std::thread::sleep(std::time::Duration::from_millis(20));
         }
     }
 
@@ -350,6 +379,7 @@ impl Account {
     }
 
     /// Runs `f` on a worker thread with access to the shared client.
+    #[cfg(not(target_arch = "wasm32"))]
     fn spawn(
         &mut self,
         label: &str,
@@ -370,6 +400,20 @@ impl Account {
         });
     }
 
+    #[cfg(target_arch = "wasm32")]
+    fn spawn_async<F>(&mut self, label: &str, f: F)
+    where
+        F: std::future::Future<Output = ()> + 'static,
+    {
+        self.jobs += 1;
+        let tx = self.tx.clone();
+        let _ = tx.send(Msg::Log(Level::Info, format!("{label}…")));
+        wasm_bindgen_futures::spawn_local(async move {
+            f.await;
+            let _ = tx.send(Msg::Done);
+        });
+    }
+
     /// Checks the session once at start (and on "Check again").
     pub fn restore(&mut self) {
         if self.restored {
@@ -381,20 +425,38 @@ impl Account {
 
     fn check_session(&mut self) {
         self.state = SessionState::Checking(None);
-        let tx = self.tx.clone();
-        self.connect("Checking the Roblox session", false, move |cfg| {
-            let cached = Client::cached_profile().map(|c| c.profile.display());
-            let _ = tx.send(Msg::CachedName(cached));
-            // Tokens an older (OAuth) rustudio left in the keyring go.
-            PublishKeyStore::forget_oauth_tokens();
-            Client::open(cfg)
-        });
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let tx = self.tx.clone();
+            self.connect("Checking the Roblox session", false, move |cfg| {
+                let cached = Client::cached_profile().map(|c| c.profile.display());
+                let _ = tx.send(Msg::CachedName(cached));
+                // Tokens an older (OAuth) rustudio left in the keyring go.
+                PublishKeyStore::forget_oauth_tokens();
+                Client::open(cfg)
+            });
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let cfg = self.config().clone();
+            let client = self.client.clone();
+            let tx = self.tx.clone();
+            rustudio_core::assets::session_checking(true);
+            self.spawn_async("Checking the Roblox session", async move {
+                let cached = Client::cached_profile().map(|c| c.profile.display());
+                let _ = tx.send(Msg::CachedName(cached));
+                PublishKeyStore::forget_oauth_tokens();
+                let r = Client::restore_async(cfg).await;
+                finish_connect(&client, &tx, r);
+            });
+        }
     }
 
     /// Runs a sign-in style job: on success its client becomes the session
     /// (kept for switching), else the editor is signed out.
     /// With `keep`, a failure reports itself and re-opens the active
     /// session (the keyring's active slot only changes on success).
+    #[cfg(not(target_arch = "wasm32"))]
     fn connect(
         &mut self,
         label: &str,
@@ -413,24 +475,7 @@ impl Account {
                     r = Client::open(cfg);
                 }
             }
-            match r {
-                Ok(c) => {
-                    let _ = c.remember_account();
-                    let profile = c.session.profile.clone();
-                    let source = c.source;
-                    *client.lock().unwrap() = Some(c);
-                    rustudio_core::assets::session_ready(Some(client.clone()));
-                    let _ = tx.send(Msg::SignedIn {
-                        profile,
-                        source,
-                    });
-                }
-                Err(e) => {
-                    *client.lock().unwrap() = None;
-                    rustudio_core::assets::session_ready(None);
-                    let _ = tx.send(Msg::SignedOut(e.describe()));
-                }
-            }
+            finish_connect(client, tx, r);
             Ok(())
         });
     }
@@ -464,9 +509,25 @@ impl Account {
             .unwrap_or_else(|| format!("user {id}"));
         self.state = SessionState::Checking(Some(name.clone()));
         self.add_error = None;
+        #[cfg(not(target_arch = "wasm32"))]
         self.connect(&format!("Switching to {name}"), true, move |cfg| {
             Client::switch_to(cfg, id)
         });
+        #[cfg(target_arch = "wasm32")]
+        {
+            let cfg = self.config().clone();
+            let client = self.client.clone();
+            let tx = self.tx.clone();
+            rustudio_core::assets::session_checking(true);
+            self.spawn_async(&format!("Switching to {name}"), async move {
+                let mut r = Client::switch_account_async(cfg.clone(), id).await;
+                if let Err(e) = &r {
+                    let _ = tx.send(Msg::Failed(e.describe()));
+                    r = Client::restore_async(cfg).await;
+                }
+                finish_connect(&client, &tx, r);
+            });
+        }
     }
 
     /// Signs in with the pasted session value (Add account).
@@ -478,10 +539,26 @@ impl Account {
         self.add_error = None;
         self.adding_pending = true;
         self.state = SessionState::Checking(None);
+        #[cfg(not(target_arch = "wasm32"))]
         self.connect("Signing in", true, move |cfg| {
             let c = Client::sign_in_with(cfg, &raw)?;
             Ok(c)
         });
+        #[cfg(target_arch = "wasm32")]
+        {
+            let cfg = self.config().clone();
+            let client = self.client.clone();
+            let tx = self.tx.clone();
+            rustudio_core::assets::session_checking(true);
+            self.spawn_async("Signing in", async move {
+                let mut r = Client::sign_in_with_async(cfg.clone(), &raw).await;
+                if let Err(e) = &r {
+                    let _ = tx.send(Msg::Failed(e.describe()));
+                    r = Client::restore_async(cfg).await;
+                }
+                finish_connect(&client, &tx, r);
+            });
+        }
     }
 
     /// Forgets a saved account that isn't the active one.
@@ -489,7 +566,10 @@ impl Account {
         self.config().accounts.retain(|a| a.id != id);
         let _ = self.config().save();
         self.heads.remove(&id);
+        #[cfg(not(target_arch = "wasm32"))]
         std::thread::spawn(move || Client::forget_account(id));
+        #[cfg(target_arch = "wasm32")]
+        Client::forget_account(id);
     }
 
     /// Sign in after a sign-out: the import file may be read again.
@@ -511,6 +591,7 @@ impl Account {
         let (code, note, stop) = (view.code.clone(), view.note.clone(), view.stop.clone());
         *note.lock().unwrap() = "Getting a code from Roblox…".into();
         self.quick = Some(view);
+        #[cfg(not(target_arch = "wasm32"))]
         self.connect("Signing in with the browser", true, move |cfg| {
             let fail = |m: String| SignedOut::Rejected(m);
             let q = QuickLogin::start().map_err(|e| fail(e.to_string()))?;
@@ -538,6 +619,54 @@ impl Account {
                 None => Err(fail(why)),
             }
         });
+        #[cfg(target_arch = "wasm32")]
+        {
+            let cfg = self.config().clone();
+            let client = self.client.clone();
+            let tx = self.tx.clone();
+            rustudio_core::assets::session_checking(true);
+            self.spawn_async("Signing in with the browser", async move {
+                let fail = |m: String| SignedOut::Rejected(m);
+                let step: Result<Client, SignedOut> = async {
+                    let q = QuickLogin::start().await.map_err(|e| fail(e.to_string()))?;
+                    *code.lock().unwrap() = Some(q.code.clone());
+                    *note.lock().unwrap() = "Waiting for you to enter the code…".into();
+                    let mut why = "the sign-in code expired; try again".to_string();
+                    let got = q
+                        .wait(stop.clone(), &mut |st| {
+                            let line = match st {
+                                QuickStatus::UserLinked(Some(name)) => {
+                                    format!("Confirm as @{name} in your browser…")
+                                }
+                                QuickStatus::UserLinked(None) => "Confirm in your browser…".into(),
+                                QuickStatus::Validated => "Confirmed, signing in…".into(),
+                                QuickStatus::Cancelled => {
+                                    why = "the sign-in was turned down in the browser".into();
+                                    return;
+                                }
+                                _ => return,
+                            };
+                            *note.lock().unwrap() = line;
+                        })
+                        .await
+                        .map_err(|e| fail(e.to_string()))?;
+                    match got {
+                        Some(raw) => Client::sign_in_with_async(cfg.clone(), &raw).await,
+                        None if stop.load(Ordering::Relaxed) => Err(fail("sign-in cancelled".into())),
+                        None => Err(fail(why)),
+                    }
+                }
+                .await;
+                let r = match step {
+                    Ok(c) => Ok(c),
+                    Err(e) => {
+                        let _ = tx.send(Msg::Failed(e.describe()));
+                        Client::restore_async(cfg).await
+                    }
+                };
+                finish_connect(&client, &tx, r);
+            });
+        }
     }
 
     /// Signs the active account out and forgets it on this computer; other
@@ -549,6 +678,7 @@ impl Account {
         }
         self.config().signed_out = true;
         let cfg = self.config().clone();
+        #[cfg(not(target_arch = "wasm32"))]
         self.spawn("Signing out", move |client, tx| {
             client.lock().unwrap().take();
             rustudio_core::assets::session_ready(None);
@@ -559,34 +689,85 @@ impl Account {
             let _ = tx.send(Msg::SignedOut("signed out".into()));
             Ok(())
         });
+        #[cfg(target_arch = "wasm32")]
+        {
+            let client = self.client.clone();
+            let tx = self.tx.clone();
+            self.spawn_async("Signing out", async move {
+                client.lock().unwrap().take();
+                rustudio_core::assets::session_ready(None);
+                if let Some(id) = id {
+                    Client::forget_account(id);
+                }
+                if let Err(e) = Client::sign_out(cfg) {
+                    let _ = tx.send(Msg::Log(Level::Error, format!("Signing out failed: {e}")));
+                }
+                let _ = tx.send(Msg::SignedOut("signed out".into()));
+            });
+        }
     }
 
     /// Fetches headshots for the saved accounts not asked for yet, and turns
-    /// fetched ones into textures.
+    /// fetched ones into textures. Retries failed/pending fetches after a brief
+    /// cooldown and wakes the UI immediately when images arrive.
     pub fn heads(&mut self, ctx: &egui::Context) {
         for (id, img) in std::mem::take(&mut self.head_images) {
             let t = ctx.load_texture(format!("account-head-{id}"), img, egui::TextureOptions::LINEAR);
             self.heads.insert(id, t);
+            self.heads_asked.remove(&id);
         }
+        let now = Instant::now();
+        let retry_after = std::time::Duration::from_secs(8);
         let user = self.user;
         let mut ids: Vec<u64> = self.config().accounts.iter().map(|a| a.id).chain(user).collect();
-        ids.retain(|i| !self.heads_asked.contains(i));
+        ids.retain(|i| {
+            !self.heads.contains_key(i)
+                && self.heads_asked.get(i).is_none_or(|t| now.duration_since(*t) >= retry_after)
+        });
         ids.dedup();
         if ids.is_empty() {
             return;
         }
-        self.heads_asked.extend(ids.iter().copied());
+        for &id in &ids {
+            self.heads_asked.insert(id, now);
+        }
         let tx = self.tx.clone();
-        let repaint = ctx.clone();
+        let wake = ctx.clone();
+        #[cfg(not(target_arch = "wasm32"))]
         std::thread::spawn(move || {
-            let Ok(list) = rustudio_account::headshots(&ids) else { return };
+            let list = match rustudio_account::headshots(&ids) {
+                Ok(l) => l,
+                Err(e) => {
+                    eprintln!("rustudio: account headshots fetch failed: {e}");
+                    return;
+                }
+            };
+            let mut sent = false;
             for (id, bytes) in list {
                 let Ok(img) = image::load_from_memory(&bytes) else { continue };
                 let img = img.thumbnail(96, 96).to_rgba8();
                 let size = [img.width() as usize, img.height() as usize];
                 let _ = tx.send(Msg::Head(id, egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw())));
+                sent = true;
             }
-            repaint.request_repaint();
+            if sent {
+                wake.request_repaint();
+            }
+        });
+        #[cfg(target_arch = "wasm32")]
+        wasm_bindgen_futures::spawn_local(async move {
+            let Ok(list) = rustudio_account::api::headshots_async(&ids).await else { return };
+            let mut sent = false;
+            for (id, bytes) in list {
+                let Ok(img) = image::load_from_memory(&bytes) else { continue };
+                let img = img.thumbnail(96, 96).to_rgba8();
+                let size = [img.width() as usize, img.height() as usize];
+                let _ = tx.send(Msg::Head(id, egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw())));
+                sent = true;
+            }
+            if sent {
+                wake.request_repaint();
+            }
         });
     }
 
@@ -626,6 +807,28 @@ impl Account {
     }
 
 
+}
+
+fn finish_connect(
+    client: &Arc<Mutex<Option<Client>>>,
+    tx: &Sender<Msg>,
+    r: Result<Client, SignedOut>,
+) {
+    match r {
+        Ok(c) => {
+            let _ = c.remember_account();
+            let profile = c.session.profile.clone();
+            let source = c.source;
+            *client.lock().unwrap() = Some(c);
+            rustudio_core::assets::session_ready(Some(client.clone()));
+            let _ = tx.send(Msg::SignedIn { profile, source });
+        }
+        Err(e) => {
+            *client.lock().unwrap() = None;
+            rustudio_core::assets::session_ready(None);
+            let _ = tx.send(Msg::SignedOut(e.describe()));
+        }
+    }
 }
 
 /// Copy the session under a short lock before doing network work. Downloader

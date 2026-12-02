@@ -14,28 +14,29 @@ struct CubeLevel {
 
 impl CubeLevel {
     fn render(width: usize, sample: impl Fn(usize, f32, f32) -> Vec3 + Sync) -> Self {
+        let render_face = |face: usize| {
+            let mut pixels = Vec::with_capacity(width * width);
+            for y in 0..width {
+                for x in 0..width {
+                    let u = (x as f32 + 0.5) / width as f32;
+                    let v = (y as f32 + 0.5) / width as f32;
+                    pixels.push(r11g11b10(sample(face, u, v)));
+                }
+            }
+            pixels
+        };
+        #[cfg(not(target_arch = "wasm32"))]
         let pixels = std::thread::scope(|scope| {
             let faces: Vec<_> = (0..6)
-                .map(|face| {
-                    let sample = &sample;
-                    scope.spawn(move || {
-                        let mut pixels = Vec::with_capacity(width * width);
-                        for y in 0..width {
-                            for x in 0..width {
-                                let u = (x as f32 + 0.5) / width as f32;
-                                let v = (y as f32 + 0.5) / width as f32;
-                                pixels.push(r11g11b10(sample(face, u, v)));
-                            }
-                        }
-                        pixels
-                    })
-                })
+                .map(|face| scope.spawn(move || render_face(face)))
                 .collect();
             faces
                 .into_iter()
                 .flat_map(|face| face.join().unwrap())
                 .collect()
         });
+        #[cfg(target_arch = "wasm32")]
+        let pixels = (0..6).flat_map(render_face).collect();
         Self { width, pixels }
     }
 

@@ -468,7 +468,7 @@ fn mesh_shape(sig: &Sig) -> Option<(rp::SharedShape, bool)> {
     }
     let key: Key = (id.to_string(), sig.fidelity, sig.size.to_array().map(f32::to_bits), sig.anchored);
     if let Some((s, pending)) = SHAPES.with(|m| m.borrow().get(&key).cloned()) {
-        if !pending || matches!(col::hulls(id, sig.fidelity), Lookup::Pending) {
+        if !pending || col::is_pending(id, sig.fidelity) {
             return Some((s, pending));
         }
     }
@@ -487,6 +487,32 @@ fn mesh_shape(sig: &Sig) -> Option<(rp::SharedShape, bool)> {
 
 fn mesh_shape_uncached(sig: &Sig, id: &str) -> Option<(rp::SharedShape, bool)> {
     use crate::collision::{self as col, Lookup};
+    #[cfg(target_arch = "wasm32")]
+    {
+        // On single-threaded wasm32 there are no V-HACD worker threads:
+        // - Anchored Default/Precise MeshParts use exact triangle meshes
+        //   (fast to build and preserves concave terrain, rooms, and stairs).
+        // - Hull or unanchored MeshParts use a fast inline convex hull.
+        // - If mesh bytes are still downloading, keep a temporary box marked
+        //   `pending = true` so `mesh_pending` rebuilds the collider once ready.
+        let interim_box = || {
+            let h = (sig.size * 0.5).max(Vec3::splat(0.025));
+            rp::SharedShape::cuboid(h.x, h.y, h.z)
+        };
+        if sig.anchored && sig.fidelity != col::FIDELITY_HULL {
+            if let Some(s) = col::trimesh(id, sig.size) {
+                return Some((s, false));
+            }
+            return col::is_pending(id, sig.fidelity).then(|| (interim_box(), true));
+        }
+        return match col::hulls(id, col::FIDELITY_HULL) {
+            Lookup::Ready(h) => col::shape_from_hulls(&h, sig.size).map(|s| (s, false)),
+            Lookup::Pending => Some((interim_box(), true)),
+            Lookup::Unavailable => None,
+        };
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
     // RUSTUDIO_DETERMINISTIC=1 (test runs): wait for the decomposition, so the part has
     // its final shape from its first tick on every run (the workers finish on wall time).
     let found = if rbx_dom_weak::deterministic() {
@@ -508,6 +534,7 @@ fn mesh_shape_uncached(sig: &Sig, id: &str) -> Option<(rp::SharedShape, bool)> {
             };
             interim.map(|s| (s, true))
         }
+    }
     }
 }
 
@@ -1142,9 +1169,15 @@ struct PartBody {
     buoy: BuoyPart,
 }
 
+type PublishedPose = ([u32; 3], [u32; 4], Option<[u32; 9]>);
+
 struct Assembly {
     body: rp::RigidBodyHandle,
     parts: Vec<Ref>,
+    /// Bit-exact body pose last published to the Document (invalidated on
+    /// rebuild, teleport, or concurrent script edit). Avoids re-writing and
+    /// re-comparing thousands of stationary parts held by the throttle.
+    last_published: Option<PublishedPose>,
 }
 
 /// The player's capsule (position = capsule centre).
@@ -1244,7 +1277,7 @@ impl PhysicsJob {
 
     /// Consume a completed job at the publication boundary.
     pub fn try_join(&self) -> Option<(Box<Physics>, PhysicsFrame)> {
-        let start = std::time::Instant::now();
+        let start = rustudio_core::time::Instant::now();
         let result = match self.result.try_recv() {
             Ok(result) => result,
             Err(std::sync::mpsc::TryRecvError::Empty) => return None,
@@ -1269,13 +1302,13 @@ impl PhysicsJob {
 
     /// Wait for the world when stopping or reading a final benchmark snapshot.
     pub fn join(self) -> (Box<Physics>, PhysicsFrame) {
-        let start = std::time::Instant::now();
+        let start = rustudio_core::time::Instant::now();
         let result = self.result.recv().expect("physics worker disconnected");
         Self::finish_join(start, result)
     }
 
     fn finish_join(
-        start: std::time::Instant,
+        start: rustudio_core::time::Instant,
         result: std::thread::Result<PhysicsJobOutput>,
     ) -> (Box<Physics>, PhysicsFrame) {
         rustudio_core::bench::add("physics_join_wall", start.elapsed().as_secs_f64() * 1000.0, 1);
@@ -1388,7 +1421,7 @@ pub struct Physics {
     /// Off-centre unions' shape offsets (mesh_bvh::union_offset), kept for
     /// teleports.
     union_offsets: HashMap<rp::ColliderHandle, rp::Pose>,
-    mesh_checked: Option<std::time::Instant>,
+    mesh_checked: Option<rustudio_core::time::Instant>,
     controller: KinematicCharacterController,
     /// The Humanoid's body box mover (no steps, no snapping: the floor
     /// rays and the hip spring do that, as in Studio).
@@ -1561,6 +1594,9 @@ fn new_world(gravity: f32) -> rp::PhysicsWorld {
     // rapier's tolerances and sleep thresholds assume metre-sized objects;
     // Roblox parts are measured in studs with 20× Earth gravity.
     world.integration_parameters.length_unit = mech::PHYSICS_LENGTH_UNIT;
+    // On wasm32, rapier's profiler counters call performance.now() ~30 times
+    // per physics substep via JS FFI; leave them disabled there.
+    #[cfg(not(target_arch = "wasm32"))]
     world.physics_pipeline.counters.enable();
     world
 }
@@ -2447,6 +2483,7 @@ impl Physics {
             Assembly {
                 body,
                 parts: group.to_vec(),
+                last_published: None,
             },
         );
     }
@@ -2659,16 +2696,11 @@ impl Physics {
                 .mesh_checked
                 .is_none_or(|t| t.elapsed().as_secs_f32() > 0.25)
         {
-            self.mesh_checked = Some(std::time::Instant::now());
+            self.mesh_checked = Some(rustudio_core::time::Instant::now());
             let done: Vec<Ref> = self
                 .mesh_pending
                 .iter()
-                .filter(|(_, (id, fid))| {
-                    !matches!(
-                        crate::collision::hulls(id, *fid),
-                        crate::collision::Lookup::Pending
-                    )
-                })
+                .filter(|(_, (id, fid))| !crate::collision::is_pending(id, *fid))
                 .map(|(r, _)| *r)
                 .collect();
             for r in done {
@@ -2898,61 +2930,106 @@ impl Physics {
         if voxels.count() == 0 {
             return;
         }
-        let mesh_scope = rustudio_core::bench::scope("pt_mesh");
-        let (pos, idx) = terrain::collision_mesh(&terrain::build_solid_meshes(&voxels));
-        drop(mesh_scope);
-        let _col = rustudio_core::bench::scope("pt_colliders");
+        // Cache the built terrain collision shapes for the last terrain grid
+        // (SmoothGrid hash + use2022) so Edit <-> Play cycles skip remeshing
+        // and TriMesh BVH construction completely.
         self.terrain_bounds = voxels.world_bounds().map(|(lo, hi)| (Vec3::from(lo), Vec3::from(hi)));
-        self.voxels = Some(voxels);
-        // Bucket triangles by the cell holding their centroid.
-        let cell = mech::TERRAIN_COLLIDER_CELL.max(terrain::VOXEL);
-        let mut buckets: HashMap<[i32; 3], Vec<u32>> = HashMap::default();
-        for tri in idx.chunks_exact(3) {
-            let p = [0, 1, 2].map(|k| Vec3::from(pos[tri[k] as usize]));
-            let c = (p[0] + p[1] + p[2]) / 3.0;
-            let key = (c / cell).floor();
-            buckets
-                .entry([key.x as i32, key.y as i32, key.z as i32])
-                .or_default()
-                .extend_from_slice(tri);
-        }
-        let groups: Vec<Vec<u32>> = buckets.into_values().collect();
-        use rapier3d::rayon::prelude::*;
-        // (On the shared pool: a thread that steps physics is a one-worker pool of
-        // its own, `with_inline_pool`.)
-        let build = || -> Vec<(rp::ColliderBuilder, usize)> { groups
-            .par_iter()
-            .filter_map(|tris| {
-                let mut remap: HashMap<u32, u32> = HashMap::default();
-                let mut verts: Vec<rp::Vector> = Vec::new();
-                let mut faces: Vec<[u32; 3]> = Vec::with_capacity(tris.len() / 3);
-                for t in tris.chunks_exact(3) {
-                    let f = [0, 1, 2].map(|k| {
-                        *remap.entry(t[k]).or_insert_with(|| {
-                            verts.push(rv(Vec3::from(pos[t[k] as usize])));
-                            verts.len() as u32 - 1
+        let terrain_cache_key: Option<u64> = terrain::Voxels::smooth_grid_bytes(&doc.dom)
+            .and_then(Result::ok)
+            .map(|bytes| {
+                use std::hash::{Hash, Hasher};
+                let mut h = rustc_hash::FxHasher::default();
+                bytes.len().hash(&mut h);
+                bytes.hash(&mut h);
+                terrain::use2022().hash(&mut h);
+                h.finish()
+            });
+        static TERRAIN_SHAPE_CACHE: Mutex<Option<(u64, Vec<(rp::SharedShape, usize)>)>> =
+            Mutex::new(None);
+        let cached_shapes = terrain_cache_key.and_then(|key| {
+            TERRAIN_SHAPE_CACHE
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().filter(|(k, _)| *k == key).map(|(_, s)| s.clone()))
+        });
+        let shapes: Vec<(rp::SharedShape, usize)> = if let Some(cached) = cached_shapes {
+            self.voxels = Some(voxels);
+            cached
+        } else {
+            let mesh_scope = rustudio_core::bench::scope("pt_mesh");
+            let (pos, idx) = terrain::collision_mesh(&terrain::build_solid_meshes(&voxels));
+            drop(mesh_scope);
+            let _col = rustudio_core::bench::scope("pt_colliders");
+            self.voxels = Some(voxels);
+            // Bucket triangles by the cell holding their centroid.
+            let cell = mech::TERRAIN_COLLIDER_CELL.max(terrain::VOXEL);
+            let mut buckets: HashMap<[i32; 3], Vec<u32>> = HashMap::default();
+            for tri in idx.chunks_exact(3) {
+                let p = [0, 1, 2].map(|k| Vec3::from(pos[tri[k] as usize]));
+                let c = (p[0] + p[1] + p[2]) / 3.0;
+                let key = (c / cell).floor();
+                buckets
+                    .entry([key.x as i32, key.y as i32, key.z as i32])
+                    .or_default()
+                    .extend_from_slice(tri);
+            }
+            let groups: Vec<Vec<u32>> = buckets.into_values().collect();
+            use rapier3d::rayon::prelude::*;
+            // (On the shared pool: a thread that steps physics is a one-worker pool of
+            // its own, `with_inline_pool`.)
+            let build = || -> Vec<(rp::SharedShape, usize)> { groups
+                .par_iter()
+                .filter_map(|tris| {
+                    let mut remap: HashMap<u32, u32> = HashMap::default();
+                    let mut verts: Vec<rp::Vector> = Vec::new();
+                    let mut faces: Vec<[u32; 3]> = Vec::with_capacity(tris.len() / 3);
+                    for t in tris.chunks_exact(3) {
+                        let f = [0, 1, 2].map(|k| {
+                            *remap.entry(t[k]).or_insert_with(|| {
+                                verts.push(rv(Vec3::from(pos[t[k] as usize])));
+                                verts.len() as u32 - 1
+                            })
+                        });
+                        faces.push(f);
+                    }
+                    let n = faces.len();
+                    // Fixing internal edges stops balls catching on triangle
+                    // seams; fall back to a plain mesh if the topology is odd.
+                    let flags = rapier3d::parry::shape::TriMeshFlags::FIX_INTERNAL_EDGES
+                        | rapier3d::parry::shape::TriMeshFlags::DELETE_DEGENERATE_TRIANGLES;
+                    let shape = rp::SharedShape::trimesh_with_flags(verts, faces, flags)
+                        .or_else(|_| {
+                            let mut remap2: HashMap<u32, u32> = HashMap::default();
+                            let mut verts2: Vec<rp::Vector> = Vec::new();
+                            let mut faces2: Vec<[u32; 3]> = Vec::with_capacity(tris.len() / 3);
+                            for t in tris.chunks_exact(3) {
+                                let f = [0, 1, 2].map(|k| {
+                                    *remap2.entry(t[k]).or_insert_with(|| {
+                                        verts2.push(rv(Vec3::from(pos[t[k] as usize])));
+                                        verts2.len() as u32 - 1
+                                    })
+                                });
+                                faces2.push(f);
+                            }
+                            rp::SharedShape::trimesh(verts2, faces2)
                         })
-                    });
-                    faces.push(f);
-                }
-                let n = faces.len();
-                // Fixing internal edges stops balls catching on triangle
-                // seams; fall back to a plain mesh if the topology is odd.
-                let flags = rapier3d::parry::shape::TriMeshFlags::FIX_INTERNAL_EDGES
-                    | rapier3d::parry::shape::TriMeshFlags::DELETE_DEGENERATE_TRIANGLES;
-                let b =
-                    rp::ColliderBuilder::trimesh_with_flags(verts.clone(), faces.clone(), flags)
-                        .or_else(|_| rp::ColliderBuilder::trimesh(verts, faces))
                         .ok()?;
-                Some((b, n))
-            })
-            .collect() };
-        let built = match par_pool() {
-            Some(pool) => pool.install(build),
-            None => build(),
+                    Some((shape, n))
+                })
+                .collect() };
+            let built = match par_pool() {
+                Some(pool) => pool.install(build),
+                None => build(),
+            };
+            if let Some(key) = terrain_cache_key {
+                if let Ok(mut g) = TERRAIN_SHAPE_CACHE.lock() {
+                    *g = Some((key, built.clone()));
+                }
+            }
+            built
         };
-        for (b, n) in built {
-            let b = b
+        for (shape, n) in shapes {
+            let b = rp::ColliderBuilder::new(shape)
                 .friction(mech::TERRAIN_FRICTION)
                 .restitution(mech::TERRAIN_ELASTICITY)
                 .active_events(rp::ActiveEvents::COLLISION_EVENTS);
@@ -3782,12 +3859,16 @@ impl Physics {
             Some(a) => {
                 let body_pose = target * pb.local.inverse();
                 let body = a.body;
+                let asm_id = pb.asm;
                 if let Some(b) = self.world.bodies.get(body) {
                     let cur = xform(b.position());
                     let want = xform(&body_pose);
                     if (cur.pos - want.pos).length() > 1e-4 || !cur.rot.abs_diff_eq(want.rot, 1e-4)
                     {
                         self.world.bodies.get_mut(body).unwrap().set_position(body_pose, true);
+                        if let Some(a) = asm_id.and_then(|id| self.asms.get_mut(&id)) {
+                            a.last_published = None;
+                        }
                     }
                 }
             }
@@ -3974,7 +4055,13 @@ impl Physics {
             let Some(b) = self.world.bodies.get(a.body) else {
                 continue;
             };
+            if b.is_sleeping() {
+                continue;
+            }
             let v = gv(b.linvel());
+            if v == Vec3::ZERO {
+                continue;
+            }
             for r in &a.parts {
                 out.insert(*r, v);
             }
@@ -3984,6 +4071,9 @@ impl Physics {
                 continue;
             };
             let v = gv(b.linvel());
+            if v == Vec3::ZERO {
+                continue;
+            }
             for p in &h.parts {
                 out.insert(p.part, v);
             }
@@ -4134,7 +4224,7 @@ impl Physics {
         let frame = self.prepare_frame(doc, dt);
         if frame.stepped {
             if let Some(pool) = self.step_pool() {
-                let start = std::time::Instant::now();
+                let start = rustudio_core::time::Instant::now();
                 let sections = pool.install(|| self.measure_batch(Some(doc), &frame));
                 rustudio_core::bench::add("physics_join_wall", start.elapsed().as_secs_f64() * 1000.0, 1);
                 for (name, work, calls) in sections {
@@ -4158,6 +4248,13 @@ impl Physics {
         doc: &mut Document,
         dt: f32,
     ) -> Result<PhysicsJob, Box<Self>> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (doc, dt);
+            return Err(self);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
         static PIPELINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let enabled = *PIPELINE.get_or_init(|| std::env::var("RUSTUDIO_PHYSICS_PIPELINE").as_deref() != Ok("0"));
         if !enabled || self.studio.is_none() || !self.hums.foreign.is_empty() || tick_dump_on() {
@@ -4195,10 +4292,11 @@ impl Physics {
             let _ = send.send(result);
         });
         Ok(PhysicsJob { result, hurry, progress, planned: planned as u32, full_ms, hurried_ms })
+        }
     }
 
     fn measure_batch(&mut self, doc: Option<&Document>, frame: &PhysicsFrame) -> Vec<(&'static str, f64, u64)> {
-        let start = std::time::Instant::now();
+        let start = rustudio_core::time::Instant::now();
         let before = self.steps;
         {
             let _worker = rustudio_core::bench::scope("physics_solve_worker");
@@ -4348,11 +4446,15 @@ impl Physics {
         };
         drop(touched);
         let mut same = 0u64;
-        for a in self.asms.values() {
+        for a in self.asms.values_mut() {
             let Some(b) = self.world.bodies.get(a.body) else {
                 continue;
             };
-            if b.is_sleeping() || skip.contains(&a.body) {
+            if b.is_sleeping() {
+                continue;
+            }
+            if skip.contains(&a.body) {
+                a.last_published = None;
                 continue;
             }
             let body_pose = *b.position();
@@ -4367,6 +4469,33 @@ impl Physics {
                 Some((pos, rot)) => Some((Mat3::from_quat(rot), pos)),
                 None => self.studio.as_ref().and_then(|sv| sv.body_matrix(a.body, gv(body_pose.translation), body_rot)).map(|m| (m, gv(body_pose.translation))),
             };
+            let (pub_t, pub_r, pub_m) = match kept {
+                Some((m, origin)) => (
+                    [origin.x.to_bits(), origin.y.to_bits(), origin.z.to_bits()],
+                    [0u32; 4],
+                    Some(m.to_cols_array().map(f32::to_bits)),
+                ),
+                None => (
+                    [
+                        body_pose.translation.x.to_bits(),
+                        body_pose.translation.y.to_bits(),
+                        body_pose.translation.z.to_bits(),
+                    ],
+                    [
+                        body_pose.rotation.x.to_bits(),
+                        body_pose.rotation.y.to_bits(),
+                        body_pose.rotation.z.to_bits(),
+                        body_pose.rotation.w.to_bits(),
+                    ],
+                    None,
+                ),
+            };
+            let pose_key: PublishedPose = (pub_t, pub_r, pub_m);
+            if a.last_published == Some(pose_key) {
+                same += a.parts.len() as u64;
+                continue;
+            }
+            let mut any_fallen = false;
             for r in &a.parts {
                 let Some(pb) = self.parts.get(r) else {
                     continue;
@@ -4380,11 +4509,11 @@ impl Physics {
                 };
                 if xf.pos.y < self.fallen_height {
                     out.fallen.push(*r);
+                    any_fallen = true;
                 }
                 // An awake assembly between its solve ticks (or held by the
                 // throttle) publishes the CFrame its parts already have: the
-                // value and the journal stay as they are (a large test place: ~45% of
-                // ~700 parts a frame, each a mark every reader went through).
+                // value, the journal, and replication stay as they are.
                 let changed = match doc.dom.get_by_ref_mut(*r) {
                     Some(inst) => {
                         let cf = xf.to_cframe();
@@ -4399,10 +4528,13 @@ impl Physics {
                 };
                 if changed {
                     doc.mark_prop(*r, cframe);
+                    out.moved.push((*r, xf));
                 } else {
                     same += 1;
                 }
-                out.moved.push((*r, xf));
+            }
+            if !any_fallen {
+                a.last_published = Some(pose_key);
             }
         }
         rustudio_core::bench::add("ph_publish_unchanged", 0.0, same);
@@ -4462,7 +4594,7 @@ impl Physics {
             if self.accum <= due {
                 break;
             }
-            let tick_start = std::time::Instant::now();
+            let tick_start = rustudio_core::time::Instant::now();
             if let Some(sv) = self.studio.as_mut() {
                 let hurried = can_hurry && self.hurry.load(std::sync::atomic::Ordering::Relaxed);
                 let was_throttled = sv.throttled;
@@ -5087,11 +5219,13 @@ impl Physics {
             if !b.is_sleeping() {
                 st.awake_assemblies += 1;
                 st.awake_parts += a.parts.len();
-            }
-            let w = gv(b.angvel());
-            let com = gv(b.center_of_mass());
-            for r in &a.parts {
-                st.spin.insert(*r, (w, com));
+                let w = gv(b.angvel());
+                if w != Vec3::ZERO {
+                    let com = gv(b.center_of_mass());
+                    for r in &a.parts {
+                        st.spin.insert(*r, (w, com));
+                    }
+                }
             }
         }
         // A character's assembly (physics_humanoid.rs): every part reads
@@ -5104,9 +5238,11 @@ impl Physics {
             st.awake_assemblies += 1;
             st.awake_parts += h.parts.len();
             let w = gv(b.angvel());
-            let com = gv(b.center_of_mass());
-            for p in &h.parts {
-                st.spin.insert(p.part, (w, com));
+            if w != Vec3::ZERO {
+                let com = gv(b.center_of_mass());
+                for p in &h.parts {
+                    st.spin.insert(p.part, (w, com));
+                }
             }
         }
         if self.root.is_some() {
@@ -5383,19 +5519,32 @@ impl Physics {
             + sh.hip * if had_floor { mech::FLOOR_RAY_HIP_HELD } else { mech::FLOOR_RAY_HIP_FREE };
         let groups = self.interaction(&self.char_group);
         let by_collider = &self.by_collider;
+        let base_keep = |h: rp::ColliderHandle, _: &rp::Collider| {
+            by_collider.get(&h).is_none_or(|r| !own.contains(r)) && !self.link.hides_from(h, by_collider, own)
+        };
+        let base_qp = self.world.query_pipeline_with_filter(
+            rp::QueryFilter::default().exclude_sensors().groups(groups).predicate(&base_keep),
+        );
         let cast = |o: Vec3| -> Option<(f32, Vec3, rp::ColliderHandle)> {
-            let mut inside: Vec<rp::ColliderHandle> = Vec::new();
-            for _ in 0..4 {
+            let ray = rp::Ray::new(rv(o), rp::Vector::new(0.0, -1.0, 0.0));
+            let (h0, hit0) = base_qp.cast_ray_and_get_normal(&ray, len, true)?;
+            if hit0.time_of_impact > 1e-5 {
+                return Some((hit0.time_of_impact, gv(hit0.normal), h0));
+            }
+            let mut inside = [h0; 4];
+            let mut inside_len = 1usize;
+            for _ in 1..4 {
+                let slice = &inside[..inside_len];
                 let keep = |h: rp::ColliderHandle, _: &rp::Collider| {
-                    by_collider.get(&h).is_none_or(|r| !own.contains(r)) && !inside.contains(&h) && !self.link.hides_from(h, by_collider, own)
+                    by_collider.get(&h).is_none_or(|r| !own.contains(r)) && !slice.contains(&h) && !self.link.hides_from(h, by_collider, own)
                 };
                 let qp = self.world.query_pipeline_with_filter(
                     rp::QueryFilter::default().exclude_sensors().groups(groups).predicate(&keep),
                 );
-                let ray = rp::Ray::new(rv(o), rp::Vector::new(0.0, -1.0, 0.0));
                 let (h, hit) = qp.cast_ray_and_get_normal(&ray, len, true)?;
                 if hit.time_of_impact <= 1e-5 {
-                    inside.push(h);
+                    inside[inside_len] = h;
+                    inside_len += 1;
                     continue;
                 }
                 return Some((hit.time_of_impact, gv(hit.normal), h));
@@ -5408,23 +5557,29 @@ impl Physics {
         // +2, −2 or both don't (it falls at once); with an inner hit the
         // outer hits are in the average (standing height across a 0.5 step
         // changes 0.1 at each of ±0.8, ±0.4, 0 × size.z).
-        let mut hits = Vec::new();
+        let mut hits: [(Vec3, (f32, Vec3, rp::ColliderHandle)); 5] =
+            [(Vec3::ZERO, (0.0, Vec3::ZERO, rp::ColliderHandle::invalid())); 5];
+        let mut hits_len = 0usize;
         for k in mech::FLOOR_RAYS_ALONG {
-            if k.abs() > 1.0 && hits.is_empty() {
+            if k.abs() > 1.0 && hits_len == 0 {
                 break;
             }
-            if let Some(h) = cast(root + rot * Vec3::new(0.0, -s.y, k * s.z)) {
-                hits.push((root + rot * Vec3::new(0.0, -s.y, k * s.z), h));
+            let o = root + rot * Vec3::new(0.0, -s.y, k * s.z);
+            if let Some(h) = cast(o) {
+                hits[hits_len] = (o, h);
+                hits_len += 1;
             }
         }
-        if hits.is_empty() {
+        if hits_len == 0 {
             for (cx, cz) in mech::FLOOR_RAYS_CORNERS {
                 let o = root + rot * Vec3::new(cx * s.x, -s.y, cz * s.z);
                 if let Some(h) = cast(o) {
-                    hits.push((o, h));
+                    hits[hits_len] = (o, h);
+                    hits_len += 1;
                 }
             }
         }
+        let hits = &hits[..hits_len];
         if crate::physics::hum_debug() {
             eprintln!(
                 "HUMFLOOR root={:.3},{:.3},{:.3} len={len:.3} held={had_floor} s={:?} hits {:?}",
@@ -5440,7 +5595,7 @@ impl Physics {
         let mut y = 0.0;
         let mut normal = Vec3::ZERO;
         let mut point = Vec3::ZERO;
-        for (o, (t, nrm, _)) in &hits {
+        for (o, (t, nrm, _)) in hits {
             y += o.y - t;
             normal += *nrm;
             point += *o - Vec3::Y * *t;
@@ -5460,16 +5615,23 @@ impl Physics {
                 return (gv(b.linvel()) + w.cross(at - c), w);
             }
         }
+        let inst = doc.dom.get_by_ref(part);
+        let get_v3 = |key: rbx_dom_weak::Ustr| -> Option<Vec3> {
+            vec3_of(inst.and_then(|i| i.properties.get(&key)).cloned())
+        };
         let lin = self
             .anchored_vel
             .get(&part)
             .copied()
-            .or_else(|| vec3_of(doc.prop(part, "AssemblyLinearVelocity")))
-            .or_else(|| vec3_of(doc.prop(part, "Velocity")))
+            .or_else(|| get_v3(rustudio_core::ukey!("AssemblyLinearVelocity")))
+            .or_else(|| get_v3(rustudio_core::ukey!("Velocity")))
             .unwrap_or(Vec3::ZERO);
-        let ang = vec3_of(doc.prop(part, "AssemblyAngularVelocity"))
-            .or_else(|| vec3_of(doc.prop(part, "RotVelocity")))
+        let ang = get_v3(rustudio_core::ukey!("AssemblyAngularVelocity"))
+            .or_else(|| get_v3(rustudio_core::ukey!("RotVelocity")))
             .unwrap_or(Vec3::ZERO);
+        if ang == Vec3::ZERO {
+            return (lin, Vec3::ZERO);
+        }
         let c = xform_of(doc, part).map(|x| x.pos).unwrap_or(at);
         (lin + ang.cross(at - c), ang)
     }
@@ -7327,7 +7489,7 @@ mod tests {
         }
         let mut doc = Document::new_place();
         set_smooth_grid(&mut doc, rbx_dom_weak::types::BinaryString::from(b));
-        let t = std::time::Instant::now();
+        let t = rustudio_core::time::Instant::now();
         let p = Physics::new(&mut doc);
         println!(
             "{} terrain triangles in {} colliders: {:?}",
@@ -8064,6 +8226,12 @@ fn with_inline_pool<R>(f: impl FnOnce(Option<&rapier3d::rayon::ThreadPool>) -> R
 
 /// The pool for physics work worth spreading over the machine's threads.
 fn par_pool() -> Option<&'static rapier3d::rayon::ThreadPool> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        return None;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
     static POOL: std::sync::OnceLock<Option<rapier3d::rayon::ThreadPool>> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
         let available = std::thread::available_parallelism().map_or(1, |n| n.get());
@@ -8078,6 +8246,7 @@ fn par_pool() -> Option<&'static rapier3d::rayon::ThreadPool> {
             .build()
             .ok()
     }).as_ref()
+    }
 }
 
 /// One thread a world's frame steps on beside the gameplay thread when the

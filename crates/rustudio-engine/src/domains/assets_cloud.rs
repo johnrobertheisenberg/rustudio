@@ -346,6 +346,59 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         "__rs_preload_deadline",
         lua.create_function(|_, ()| Ok(rustudio_core::assets::preload_deadline()))?,
     )?;
+    #[cfg(target_arch = "wasm32")]
+    {
+        lua.globals().set(
+            "__rs_mesh_prefetch_pending",
+            lua.create_function(|_, content: Value| {
+                let uri = match &content {
+                    Value::String(s) => s.to_str().ok().map(|s| s.to_string()),
+                    Value::Number(n) if n.is_finite() && *n > 0.0 => Some(format!("rbxassetid://{}", *n as u64)),
+                    Value::Integer(n) if *n > 0 => Some(format!("rbxassetid://{}", *n as u64)),
+                    v => opt_ud::<crate::runtime::editable::LContent>(v)
+                        .and_then(|c| c.0.as_uri().map(str::to_string)),
+                };
+                let Some(uri) = uri else {
+                    return Ok(false);
+                };
+                if rustudio_core::assets::generated(&uri).is_some()
+                    || rustudio_core::studio_vfs::read_uri(&uri).is_some()
+                {
+                    return Ok(false);
+                }
+                let Some(a) = rustudio_core::assets::asset_ref(&uri) else {
+                    return Ok(false);
+                };
+                Ok(matches!(
+                    rustudio_core::assets::public_prefetch(a.id),
+                    rustudio_core::assets::Fetch::Pending
+                ))
+            })?,
+        )?;
+        lua.globals().set(
+            "__rs_create_mesh_part_sync",
+            lua.create_function(|lua, args: mlua::MultiValue| {
+                let this = args
+                    .front()
+                    .and_then(opt_inst)
+                    .ok_or_else(|| rt_err("CreateMeshPartAsync: service instance expected"))?;
+                crate::runtime::ext::call_routed(lua, "CreateMeshPartAsync", this, &args, 0)
+            })?,
+        )?;
+        lua.load(
+            r#"
+local M = __rs_lua_methods
+function M.CreateMeshPartAsync(self, content, ...)
+    local deadline = os.clock() + 30
+    while __rs_mesh_prefetch_pending(content) and os.clock() < deadline do
+        task.wait()
+    end
+    return __rs_create_mesh_part_sync(self, content, ...)
+end
+"#,
+        )
+        .exec()?;
+    }
     lua.load(r#"
 local M = __rs_lua_methods
 -- Roblox's PreloadAsync yields until each asset was fetched or timed out

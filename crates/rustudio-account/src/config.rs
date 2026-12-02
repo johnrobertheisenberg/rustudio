@@ -40,6 +40,7 @@ pub struct AccountConfig {
 }
 
 impl AccountConfig {
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn path() -> PathBuf {
         if let Ok(p) = std::env::var("RUSTUDIO_ACCOUNT_CONFIG") {
             return PathBuf::from(p);
@@ -50,21 +51,40 @@ impl AccountConfig {
             .join("account.toml")
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub fn path() -> PathBuf {
+        PathBuf::from("account.toml")
+    }
+
     /// Loads the config. A file from before the cookie session (with an
     /// `[oauth]` table: client id, scopes) is rewritten without it.
     pub fn load() -> Result<Self> {
-        let path = Self::path();
-        if !path.exists() {
-            let cfg = AccountConfig::default();
-            cfg.save()?;
-            return Ok(cfg);
+        #[cfg(target_arch = "wasm32")]
+        {
+            if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
+                if let Ok(Some(text)) = storage.get_item("rustudio_account_config_v1") {
+                    if let Ok(cfg) = toml::from_str::<AccountConfig>(&text) {
+                        return Ok(cfg);
+                    }
+                }
+            }
+            return Ok(AccountConfig::default());
         }
-        let text = std::fs::read_to_string(&path)?;
-        let cfg: AccountConfig = toml::from_str(&text)?;
-        if text.contains("[oauth]") || text.contains("avatar_username") {
-            cfg.save()?;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let path = Self::path();
+            if !path.exists() {
+                let cfg = AccountConfig::default();
+                cfg.save()?;
+                return Ok(cfg);
+            }
+            let text = std::fs::read_to_string(&path)?;
+            let cfg: AccountConfig = toml::from_str(&text)?;
+            if text.contains("[oauth]") || text.contains("avatar_username") {
+                cfg.save()?;
+            }
+            Ok(cfg)
         }
-        Ok(cfg)
     }
 
     /// Puts the profile first in the account list.
@@ -81,17 +101,27 @@ impl AccountConfig {
     }
 
     pub fn save(&self) -> Result<()> {
-        let path = Self::path();
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
         let body = toml::to_string_pretty(self)?;
-        let text = format!(
-            "# rustudio account settings. See AUTH.md. The Roblox session itself is\n\
-             # in the login keyring (service rustudio, user roblox-cookie), never here.\n\n{body}"
-        );
-        std::fs::write(path, text)?;
-        Ok(())
+        #[cfg(target_arch = "wasm32")]
+        {
+            if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
+                let _ = storage.set_item("rustudio_account_config_v1", &body);
+            }
+            return Ok(());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let path = Self::path();
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            let text = format!(
+                "# rustudio account settings. See AUTH.md. The Roblox session itself is\n\
+                 # in the login keyring (service rustudio, user roblox-cookie), never here.\n\n{body}"
+            );
+            std::fs::write(path, text)?;
+            Ok(())
+        }
     }
 }
 

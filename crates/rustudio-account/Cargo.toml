@@ -6,14 +6,22 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-keyring = "4"
-ureq = { version = "3", features = ["json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.9"
 sha2 = "0.10"
 md-5 = "0.10"
 base64 = "0.23"
-dirs = "6"
 flate2 = "1"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+keyring = "4"
+ureq = { version = "3", features = ["json"] }
+dirs = "6"
 tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["Storage", "Window"] }

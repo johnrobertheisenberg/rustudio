@@ -4,7 +4,7 @@
 //! `Util/RigUtils`, and `Util/RigValidation`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::time::{SystemTime, UNIX_EPOCH};
+use rustudio_core::time::{SystemTime, UNIX_EPOCH};
 
 use glam::{Mat3, Vec3};
 use rbx_dom_weak::types::{CFrame, Ref, Tags, Variant};

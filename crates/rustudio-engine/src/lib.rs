@@ -17,9 +17,13 @@ pub mod env_probe;
 pub mod game_avatar;
 pub mod cmeta;
 pub mod dtmeta;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod audio;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod audio_dsp;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod audio_scene;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod audio_capture;
 pub mod avatar;
 pub mod gui;
@@ -40,9 +44,14 @@ pub mod sharedtable;
 pub mod theme;
 pub mod ti;
 
-#[cfg(test)]
+#[cfg(target_arch = "wasm32")]
+mod wasm_stubs;
+#[cfg(target_arch = "wasm32")]
+pub use wasm_stubs::{audio, audio_dsp, audio_scene, luau_smoke_test};
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "selftest/attachment_runtime.rs"]
 mod attachment_runtime;
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "selftest/bridge.rs"]
 mod bridge;

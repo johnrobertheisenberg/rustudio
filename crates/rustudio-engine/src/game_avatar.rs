@@ -57,7 +57,10 @@ fn published(universe: u64) -> Option<serde_json::Value> {
     if let Some(v) = web_cache().lock().ok()?.get(&universe) {
         return v.clone();
     }
+    #[cfg(not(target_arch = "wasm32"))]
     let v = rustudio_account::characters::game_start_info(universe).ok();
+    #[cfg(target_arch = "wasm32")]
+    let v = None;
     web_cache().lock().ok()?.insert(universe, v.clone());
     v
 }
@@ -154,10 +157,17 @@ pub fn package(client: Option<&SharedClient>, id: u64) -> Option<Vec<u8>> {
     if let Some(v) = package_cache().lock().ok()?.get(&id) {
         return v.clone();
     }
+    #[cfg(not(target_arch = "wasm32"))]
     let bytes = client.and_then(|c| {
         let guard = c.lock().ok()?;
         guard.as_ref()?.download_asset(id, None).ok()
     });
+    #[cfg(target_arch = "wasm32")]
+    let bytes: Option<Vec<u8>> = {
+        let _ = client;
+        rustudio_core::assets::remote_cached(id).ok().map(|b| (*b).clone())
+    };
+    #[cfg(not(target_arch = "wasm32"))]
     let bytes = bytes.or_else(|| rustudio_account::public_asset(id).ok());
     package_cache().lock().ok()?.insert(id, bytes.clone());
     bytes

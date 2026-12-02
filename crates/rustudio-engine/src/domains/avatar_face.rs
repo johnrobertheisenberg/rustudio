@@ -49,6 +49,17 @@ fn rig_for(id: u64) -> Option<Arc<Facs>> {
         None => {}
     }
     g.insert(id, None);
+    #[cfg(target_arch = "wasm32")]
+    {
+        let r = rustudio_core::assets::public_cached(id)
+            .ok()
+            .and_then(|b| parse_mesh_facs(&b))
+            .map(Arc::new);
+        g.insert(id, Some(r.clone()));
+        return r;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
     std::thread::spawn(move || {
         let r = rustudio_core::assets::public_cached(id)
             .ok()
@@ -59,6 +70,7 @@ fn rig_for(id: u64) -> Option<Arc<Facs>> {
         }
     });
     None
+    }
 }
 
 /// FaceControls whose values changed (or that wait for their mesh).

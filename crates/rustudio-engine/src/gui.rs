@@ -163,6 +163,10 @@ pub struct GuiShare {
     pub microprofiler_req: Option<bool>,
     /// Client `UserGameSettings.SavedQualityLevel` (0 = Automatic, 1..=10 = Manual).
     pub saved_quality: Option<u8>,
+    /// Fallback TopBar Roblox logo clicked: toggle the in-game pause menu.
+    pub toggle_pause_menu_req: bool,
+    /// Fallback TopBar Emotes item clicked: toggle the emote wheel.
+    pub toggle_emotes_req: bool,
 }
 
 /// What the inspect menu shows: "<name>'s Avatar", the Robux total of
@@ -231,6 +235,24 @@ pub enum GuiEvent {
     GuiStateChanged(Ref),
     /// ScrollingFrame.CanvasPosition moved by the wheel (pixels).
     Scroll(Ref, [f32; 2]),
+    /// ScrollingFrame.CanvasPosition dragged directly by a touch finger (pixels).
+    TouchScroll(Ref, [f32; 2]),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum TouchScrollMode {
+    Content,
+    ThumbY(f32),
+    ThumbX(f32),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TouchScroll {
+    pub sf: Ref,
+    pub start: Pos2,
+    pub last: Pos2,
+    pub dragging: bool,
+    pub mode: TouchScrollMode,
 }
 
 #[derive(Debug, Clone)]
@@ -351,9 +373,15 @@ fn downscale_rgba(mut img: rustudio_core::texture::Rgba, max_dim: u32) -> rustud
 }
 
 fn decode_gui_image(bytes: &[u8], max_dim: u32, max_mips: usize) -> Option<(egui::ColorImage, Vec<egui::ColorImage>)> {
-    let img = downscale_rgba(rustudio_core::texture::decode(bytes).ok()?, max_dim);
+    // Keep GUI spritesheets crisp up to 512px on mobile AND preserve the
+    // original image dimensions in `source_size` so `ImageRectOffset`,
+    // `ImageRectSize`, and 9-slice `SliceCenter` stay aligned even when
+    // downsampled or compacted.
+    let (decoded, [orig_w, orig_h]) = rustudio_core::texture::decode_with_orig_size(bytes, 512).ok()?;
+    let img = downscale_rgba(decoded, max_dim);
     let size = [img.width as usize, img.height as usize];
-    let base = egui::ColorImage::from_rgba_unmultiplied(size, &img.pixels);
+    let mut base = egui::ColorImage::from_rgba_unmultiplied(size, &img.pixels);
+    base.source_size = egui::vec2(orig_w as f32, orig_h as f32);
     let mut levels = Vec::new();
     let mut cur = base.clone();
     while levels.len() < max_mips && (cur.size[0] >= 8 || cur.size[1] >= 8) {
@@ -385,6 +413,7 @@ fn decode_fx_image(bytes: &[u8], max_dim: u32) -> Option<egui::ColorImage> {
 }
 
 /// Runs `job` on the GUI image decode threads (two, started on first use).
+#[cfg(not(target_arch = "wasm32"))]
 fn decode_off_thread(job: Box<dyn FnOnce() + Send>) {
     use std::sync::{mpsc, Mutex, OnceLock};
     type Job = Box<dyn FnOnce() + Send>;
@@ -406,6 +435,11 @@ fn decode_off_thread(job: Box<dyn FnOnce() + Send>) {
     if let Ok(tx) = pool.lock() {
         let _ = tx.send(job);
     }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn decode_off_thread(job: Box<dyn FnOnce() + Send>) {
+    job();
 }
 
 /// GUI state kept between frames (textures, fonts, hover, focus).
@@ -436,6 +470,10 @@ pub struct Gui {
     /// Mouse-as-touch: the finger the pointer is (its touch id). The GUI
     /// then gets Touch InputObjects, no hover, and no right button or wheel.
     pub touch_id: Option<u32>,
+    /// Per-finger pressed GUI target `(ref, is_button)` for real multi-touch input (`Gui::input_touches`).
+    pub(crate) touch_pressed: HashMap<u32, (Ref, bool)>,
+    /// Per-finger active touch-scroll state on a `ScrollingFrame` (`Gui::input_touches`).
+    pub(crate) touch_scroll: HashMap<u32, TouchScroll>,
     /// The inset input positions are measured below (InputObject.Position,
     /// MouseEnter's x, y): None, the game's top bar (GUI_TOP_INSET); a
     /// plugin widget's or the edit viewport's CoreGui: 0.
@@ -453,6 +491,9 @@ pub struct Gui {
     /// SurfaceGui / BillboardGui triangles (AlwaysOnTop false) for the
     /// renderer's depth-tested pass, by egui texture (round 23).
     pub world_batches: Vec<rustudio_render::world_gui::GuiBatch>,
+    /// Cache key `(hash, n_in, n_out)` for reusing `world_batches` when the
+    /// camera and all SurfaceGui jobs are unchanged since the previous frame.
+    pub(crate) world_batches_key: Option<(u64, u64, u64)>,
     /// ViewportFrames (drawn by the renderer, vf_render.rs): each one's
     /// render size from its last walk, the texture the renderer drew it
     /// into (`set_vf_textures`), the one that walk composited, and the
@@ -518,7 +559,7 @@ pub struct Gui {
     dragging: Option<Ref>,
     /// ParticleEmitter2D particles (gui_fx.rs).
     p2d: HashMap<Ref, fx::Emitter>,
-    p2d_clock: Option<std::time::Instant>,
+    p2d_clock: Option<rustudio_core::time::Instant>,
     p2d_dt: f32,
     pub focus: Option<Ref>,
     /// Live editing cursor (1-based UTF-8 byte offset, or -1 unfocused) & selection anchor.
@@ -543,9 +584,9 @@ pub struct Gui {
     /// The character of the last key pressed and when (gui_input.rs
     /// `keyboard`): a script's CaptureFocus from that key's InputBegan must
     /// not receive its text, which can arrive a frame or two later (IME).
-    last_key_char: Option<(String, std::time::Instant)>,
+    last_key_char: Option<(String, rustudio_core::time::Instant)>,
     /// That character, to drop once if it arrives right after the focus.
-    swallow: Option<(String, std::time::Instant)>,
+    swallow: Option<(String, rustudio_core::time::Instant)>,
     pub events: Vec<GuiEvent>,
     /// The last button clicked (the self-test reads it).
     pub last_click: Option<Ref>,
@@ -568,7 +609,7 @@ pub struct Gui {
     adorn_pg_order: Option<Vec<Ref>>,
     roots_doc: u64,
     /// face_file per (family, weight, italic), with when it was looked up.
-    faces: HashMap<(String, u32, bool), (Option<String>, std::time::Instant)>,
+    faces: HashMap<(String, u32, bool), (Option<String>, rustudio_core::time::Instant)>,
     /// Each GUI root's layout from its last walk (for frames it is skipped).
     root_boxes: rustc_hash::FxHashMap<Ref, Vec<(Ref, GuiBox)>>,
     /// ScreenGuis drawn as they were last frame (gui_input.rs `RootCache`).
@@ -1783,7 +1824,8 @@ fn face_file(
         if failed.contains(id) {
             false
         } else if id.starts_with("rbxasset://") {
-            rustudio_core::assets::resolve(id, None).is_some_and(|p| p.is_file())
+            rustudio_core::studio_vfs::read_uri(id).is_some()
+                || rustudio_core::assets::resolve(id, None).is_some_and(|p| p.is_file())
         } else {
             // here, or fetched by `family` (Pending until it arrives)
             rustudio_core::assets::asset_ref(id).is_some()
@@ -1878,7 +1920,7 @@ impl Gui {
         for key in due {
             let p = face_file(store, &key.0, key.1, key.2, &self.fonts_failed);
             found |= p.is_some();
-            self.faces.insert(key, (p, std::time::Instant::now()));
+            self.faces.insert(key, (p, rustudio_core::time::Instant::now()));
         }
         found
     }
@@ -1928,7 +1970,7 @@ impl Gui {
             Some((p, at)) if p.is_some() || at.elapsed().as_secs_f32() < 1.0 => p.clone(),
             _ => {
                 let p = face_file(store, &font.0, font.1, font.2, &self.fonts_failed);
-                self.faces.insert(key, (p.clone(), std::time::Instant::now()));
+                self.faces.insert(key, (p.clone(), rustudio_core::time::Instant::now()));
                 p
             }
         };
@@ -2259,8 +2301,12 @@ impl Gui {
     }
 
     fn compact_color_image(mut img: egui::ColorImage, max_dim: usize) -> egui::ColorImage {
+        let orig_source_size = img.source_size;
         while (img.size[0] > max_dim || img.size[1] > max_dim) && (img.size[0] > 1 || img.size[1] > 1) {
             img = half_image(&img);
+        }
+        if orig_source_size.x >= 1.0 && orig_source_size.y >= 1.0 {
+            img.source_size = orig_source_size;
         }
         img
     }
@@ -2522,7 +2568,17 @@ impl Gui {
         if !levels.is_empty() {
             self.mips.insert(id.to_string(), levels);
         }
-        let size = base.size;
+        // Report the original pre-downscale source dimensions so ImageRectOffset,
+        // ImageRectSize, and 9-slice SliceCenter divide by the texture's authored
+        // pixel coordinates even when downsampled on mobile or low-VRAM GPUs.
+        let size = if base.source_size.x >= 1.0 && base.source_size.y >= 1.0 {
+            [
+                base.source_size.x.round() as usize,
+                base.source_size.y.round() as usize,
+            ]
+        } else {
+            base.size
+        };
         let handle = ctx.load_texture(format!("gui:{id}"), base, egui::TextureOptions::LINEAR);
         let added_bytes = base_bytes.saturating_add(mip_bytes);
         self.gui_vram_bytes = self.gui_vram_bytes.saturating_add(added_bytes);
@@ -3632,26 +3688,26 @@ struct StandaloneFonts {
 
 static STANDALONE_FONTS: std::sync::Mutex<Option<StandaloneFonts>> = std::sync::Mutex::new(None);
 
-fn local_face_path(family_json: &str, weight: u32, italic: bool) -> Option<std::path::PathBuf> {
-    let p = rustudio_core::assets::resolve(family_json, None)?;
-    let j: serde_json::Value = serde_json::from_slice(&std::fs::read(p).ok()?).ok()?;
-    let mut best: Option<(u32, std::path::PathBuf)> = None;
+fn local_face_bytes(family_json: &str, weight: u32, italic: bool) -> Option<(String, Vec<u8>)> {
+    let raw = rustudio_core::assets::read_local_bytes(family_json, None)?;
+    let j: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+    let mut best: Option<(u32, String, Vec<u8>)> = None;
     for f in j.get("faces")?.as_array()? {
         let id = f.get("assetId")?.as_str()?;
         if !id.starts_with("rbxasset://") {
             continue;
         }
-        let Some(file) = rustudio_core::assets::resolve(id, None).filter(|p| p.is_file()) else {
+        let Some(bytes) = rustudio_core::assets::read_local_bytes(id, None) else {
             continue;
         };
         let w = f.get("weight")?.as_u64()? as u32;
         let it = f.get("style")?.as_str()? == "italic";
         let cost = w.abs_diff(weight) + if it != italic { 1000 } else { 0 };
-        if best.as_ref().is_none_or(|(c, _)| cost < *c) {
-            best = Some((cost, file));
+        if best.as_ref().is_none_or(|(c, _, _)| cost < *c) {
+            best = Some((cost, id.to_string(), bytes.as_ref().clone()));
         }
     }
-    best.map(|(_, f)| f)
+    best.map(|(_, id, b)| (id, b))
 }
 
 impl StandaloneFonts {
@@ -3669,13 +3725,13 @@ impl StandaloneFonts {
     }
 
     fn ensure_face(&mut self, font: &FaceKey) -> Option<FontFamily> {
-        let path = local_face_path(&font.0, font.1, font.2)
-            .or_else(|| local_face_path("rbxasset://fonts/families/SourceSansPro.json", 400, false))?;
-        if let Some(fam) = self.faces.get(&path) {
+        let (id, bytes) = local_face_bytes(&font.0, font.1, font.2)
+            .or_else(|| local_face_bytes("rbxasset://fonts/families/SourceSansPro.json", 400, false))?;
+        let key = std::path::PathBuf::from(&id);
+        if let Some(fam) = self.faces.get(&key) {
             return Some(fam.clone());
         }
-        let bytes = std::fs::read(&path).ok()?;
-        let name = format!("rbx:local:{}", path.display());
+        let name = format!("rbx:local:{id}");
         register_font_ligatures(&name, &bytes);
         let fam = FontFamily::Name(name.clone().into());
         self.defs.font_data.insert(name.clone(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
@@ -3685,7 +3741,7 @@ impl StandaloneFonts {
         self.defs.families.insert(fam.clone(), chain);
         self.fonts = egui::epaint::text::Fonts::new(egui::epaint::text::TextOptions::default(), self.defs.clone());
         self.fonts.set_measure_only(true);
-        self.faces.insert(path, fam.clone());
+        self.faces.insert(key, fam.clone());
         Some(fam)
     }
 }

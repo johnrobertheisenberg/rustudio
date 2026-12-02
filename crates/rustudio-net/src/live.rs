@@ -9,19 +9,31 @@
 //! callers must continue draining `events`.
 
 use crate::error::{NetError, Result};
-use crate::handshake::{self, ProtocolSyncTemplate, TicketTemplate};
+use crate::handshake::{ProtocolSyncTemplate, TicketTemplate};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::handshake;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::matchmaker::{LiveJoinConsent, Matchmaker, PollBudget};
-use crate::replicator::{packet_id, Decoder, PropValue, RepOp, Schema};
+use crate::replicator::{PropValue, RepOp, Schema};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::replicator::{packet_id, Decoder};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::rtcio::{self, lane_tag, CH_CONTROL0, CH_PING, CH_REPLICATION, TAG_CTRL};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::sessioncrypto::Hello;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::transport::{connect_quic, QuicTarget};
+use rustudio_core::time::{Duration, Instant};
+#[cfg(not(target_arch = "wasm32"))]
+use rustudio_core::time::{SystemTime, UNIX_EPOCH};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
-    mpsc, Arc, Mutex,
+    mpsc, Arc,
 };
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Mutex;
 
-const REP_CONTROL: [u8; 7] = [0x83, 0x23, 0, 0, 0, 0, 0];
+pub(crate) const REP_CONTROL: [u8; 7] = [0x83, 0x23, 0, 0, 0, 0, 0];
 // Studio grants an initial instance quota when the streaming join completes.
 // A smaller radius on later quota reports limits the incremental stream.
 const INITIAL_STREAM_QUOTA: i32 = 10_000;
@@ -34,7 +46,7 @@ fn stream_credit(instances: i32, radius: i16) -> [u8; 10] {
     frame
 }
 
-fn initial_stream_request(schema: &Schema, player: u64) -> std::result::Result<Vec<u8>, String> {
+pub(crate) fn initial_stream_request(schema: &Schema, player: u64) -> std::result::Result<Vec<u8>, String> {
     let mut frame = crate::writer::property(
         schema, player, "Player", "ChararacterRegionId", &PropValue::Vector3([0.0; 3]),
     )?;
@@ -48,16 +60,16 @@ fn initial_stream_request(schema: &Schema, player: u64) -> std::result::Result<V
     Ok(frame)
 }
 
-const BATCH_SIZE: usize = 512;
-const MAX_FRAME_SIZE: usize = 64 << 20;
-const QUIET_PERIOD: Duration = Duration::from_millis(1500);
+pub(crate) const BATCH_SIZE: usize = 512;
+pub(crate) const MAX_FRAME_SIZE: usize = 64 << 20;
+pub(crate) const QUIET_PERIOD: Duration = Duration::from_millis(1500);
 /// Edits written to the replication stream per 20 ms tick, at most: a
 /// plugin's burst (hundreds of creates, megabytes of Source) goes out over
 /// several ticks, so pings and replication control keep their turn.
-const EDITS_PER_TICK: usize = 64;
-const BYTES_PER_TICK: usize = 1 << 20;
+pub(crate) const EDITS_PER_TICK: usize = 64;
+pub(crate) const BYTES_PER_TICK: usize = 1 << 20;
 /// Written edits kept for the log line a server-ended session prints.
-const RECENT_EDITS: usize = 32;
+pub(crate) const RECENT_EDITS: usize = 32;
 
 #[derive(Debug)]
 pub enum LiveEvent {
@@ -115,7 +127,7 @@ impl JoinStage {
 /// worker; drop never joins a network thread or blocks the UI. An already
 /// running synchronous account/matchmaker request can finish before noticing
 /// cancellation, but cancellation prevents subsequent connection work.
-enum LiveEdit {
+pub(crate) enum LiveEdit {
     Event {id: u64, class: String, name: String, args: Vec<PropValue>},
     Property {
         id: u64,
@@ -138,7 +150,7 @@ enum LiveEdit {
 
 impl LiveEdit {
     /// One line for the log: kind, class, referent and property names.
-    fn describe(&self) -> String {
+    pub(crate) fn describe(&self) -> String {
         match self {
             LiveEdit::Event { id, class, name, .. } => format!("event {class}.{name} on {id:#x}"),
             LiveEdit::Property { id, class, name, .. } => format!("set {class}.{name} on {id:#x}"),
@@ -154,9 +166,9 @@ impl LiveEdit {
 
 pub struct LiveSession {
     pub events: mpsc::Receiver<LiveEvent>,
-    cancel: Arc<AtomicBool>,
-    commands: mpsc::Sender<LiveEdit>,
-    next_id: Arc<AtomicU64>,
+    pub(crate) cancel: Arc<AtomicBool>,
+    pub(crate) commands: mpsc::Sender<LiveEdit>,
+    pub(crate) next_id: Arc<AtomicU64>,
 }
 
 impl LiveSession {
@@ -166,6 +178,7 @@ impl LiveSession {
 
     /// [`LiveSession::connect`] as a saved account (account switching's
     /// `roblox-account-<id>` keyring entry) instead of the active session.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn connect_as(universe: u64, place: u64, account: Option<u64>) -> Result<Self> {
         if universe == 0 || place == 0 {
             return Err(NetError::Other("A universe and place are required".into()));
@@ -209,6 +222,11 @@ impl LiveSession {
             commands,
             next_id,
         })
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn connect_as(universe: u64, place: u64, account: Option<u64>) -> Result<Self> {
+        crate::live_web::connect_web(universe, place, account)
     }
     pub fn send_property(
         &self,
@@ -267,7 +285,7 @@ impl Drop for LiveSession {
     }
 }
 
-fn templates() -> (ProtocolSyncTemplate, TicketTemplate) {
+pub(crate) fn templates() -> (ProtocolSyncTemplate, TicketTemplate) {
     (
         ProtocolSyncTemplate {
             head: include_bytes!("templates/studio_0746_sync_head.bin").to_vec(),
@@ -280,6 +298,7 @@ fn templates() -> (ProtocolSyncTemplate, TicketTemplate) {
     )
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn prepare_and_run(
     universe: u64,
     place: u64,
@@ -370,20 +389,20 @@ fn prepare_and_run(
 }
 
 #[derive(Default)]
-struct InitialState {
-    streaming: bool,
-    local_user: u64,
-    local_player: Option<u64>,
-    schema: bool,
-    marker: bool,
-    instances: bool,
-    initial_data_complete: bool,
-    last_batch: Option<Instant>,
-    delivering: bool,
+pub(crate) struct InitialState {
+    pub(crate) streaming: bool,
+    pub(crate) local_user: u64,
+    pub(crate) local_player: Option<u64>,
+    pub(crate) schema: bool,
+    pub(crate) marker: bool,
+    pub(crate) instances: bool,
+    pub(crate) initial_data_complete: bool,
+    pub(crate) last_batch: Option<Instant>,
+    pub(crate) delivering: bool,
 }
 
 impl InitialState {
-    fn can_finish(&self, now: Instant) -> bool {
+    pub(crate) fn can_finish(&self, now: Instant) -> bool {
         self.schema
             && self.marker
             && self.instances
@@ -393,6 +412,7 @@ impl InitialState {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 async fn emit(tx: &mpsc::SyncSender<LiveEvent>, cancel: &AtomicBool, mut event: LiveEvent) -> bool {
     loop {
         if cancel.load(Ordering::Acquire) {
@@ -408,6 +428,7 @@ async fn emit(tx: &mpsc::SyncSender<LiveEvent>, cancel: &AtomicBool, mut event: 
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 async fn read_frame(stream: &mut quinn::RecvStream) -> Result<Vec<u8>> {
     let mut length = [0; 4];
     stream
@@ -429,6 +450,7 @@ async fn read_frame(stream: &mut quinn::RecvStream) -> Result<Vec<u8>> {
     Ok(frame)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 async fn receive_lane(
     place: u64,
     mut stream: quinn::RecvStream,
@@ -710,7 +732,7 @@ async fn receive_lane(
 /// A later server run can hand the same scope out again; allocating from
 /// index 1 then reused a saved instance's referent, so a new script took
 /// LocalMapAssets' referent and its Destroy() was never sent.
-fn reserve_seen_ids(next_id: &AtomicU64, ops: &[RepOp]) {
+pub(crate) fn reserve_seen_ids(next_id: &AtomicU64, ops: &[RepOp]) {
     let scope = next_id.load(Ordering::Acquire) >> 32;
     if scope <= 1 {
         return;
@@ -728,12 +750,14 @@ fn reserve_seen_ids(next_id: &AtomicU64, ops: &[RepOp]) {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 async fn wait_cancelled(cancel: &AtomicBool) {
     while !cancel.load(Ordering::Acquire) {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 async fn run(
     place: u64,
     targets: Vec<QuicTarget>,
@@ -938,7 +962,7 @@ async fn run(
 
 /// What one queued edit turns into on the wire.
 #[derive(Debug)]
-enum Outcome {
+pub(crate) enum Outcome {
     Frame(Vec<u8>),
     /// A document edit that was not sent.
     Failed { id: u64, error: String },
@@ -954,14 +978,14 @@ enum Outcome {
 /// reference to it written, since the server drops the whole session on an
 /// item naming an instance it doesn't have ("Error while receiving data").
 #[derive(Default)]
-struct EditGate {
+pub(crate) struct EditGate {
     failed: std::collections::HashSet<u64>,
     /// Shared strings (script Source) already sent on this connection.
     shared: crate::writer::SharedSent,
 }
 
 impl EditGate {
-    fn encode(&mut self, schema: Option<&Schema>, edit: LiveEdit) -> Vec<Outcome> {
+    pub(crate) fn encode(&mut self, schema: Option<&Schema>, edit: LiveEdit) -> Vec<Outcome> {
         let Some(schema) = schema else {
             let error = "The live schema is not ready".to_string();
             return vec![match edit {
@@ -1178,6 +1202,7 @@ mod tests {
 /// Writes a message with an unknown item (after its schema message, in the
 /// `RUSTUDIO_TC_BAD_FRAME` format) to `<cache>/rustudio/tc-unknown/` so the
 /// item can be decoded later. Keeps the newest 20.
+#[cfg(not(target_arch = "wasm32"))]
 fn save_unknown_frame(schema: &[u8], frame: &[u8], kinds: &str) -> Option<std::path::PathBuf> {
     use std::io::Write;
     let dir = std::env::var("RUSTUDIO_CACHE_DIR")

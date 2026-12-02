@@ -1,6 +1,12 @@
 target/
+dist/
 shots/
 __pycache__/
+web/studio-boot.pack.gz
+web/studio-extra.pack.gz
+web/studio-coreui.pack.gz
+web/DataModelPatch.rbxm
+web/rbx-assets/
 
 # Generated probes and editor lock files
 tools/parity_probe/*/runs/

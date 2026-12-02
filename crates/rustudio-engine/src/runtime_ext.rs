@@ -384,6 +384,10 @@ pub const METHODS: &[(&str, &str)] = &[
 /// Methods written in Lua (library.luau).
 pub const LUA_METHODS: &[(&str, &str)] = &[
     ("PreloadAsync", "ContentProvider"),
+    #[cfg(target_arch = "wasm32")]
+    ("CreateMeshPartAsync", "AssetService"),
+    #[cfg(target_arch = "wasm32")]
+    ("CreateMeshPartAsync", "InsertService"),
     ("AdvanceToNextPageAsync", "Pages"),
     ("RegisterCollisionGroup", "WorldRoot"),
     ("UnregisterCollisionGroup", "WorldRoot"),
@@ -1241,6 +1245,9 @@ struct QueryCache {
     terrain_index: HashMap<[i32; 3], std::rc::Rc<TriIndex>>,
     /// Snapshots for WorldRoot:CacheCurrentTerrain / RaycastCachedTerrain.
     cached_terrain: HashMap<String, CachedTerrain>,
+    /// Reusable scratch buffers for incremental journal sync in `query_parts`.
+    scratch_touched: rustc_hash::FxHashSet<Ref>,
+    scratch_props: rustc_hash::FxHashMap<Ref, u8>,
     cached_terrain_seq: u64,
     /// Whether a class is a BasePart (a query part when under Workspace):
     /// property marks of other instances (a rig's Bones, Attachments) are
@@ -1558,11 +1565,10 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
             c.terrain_valid = false;
         }
         doc::Marks::Some(m) if !m.is_empty() => {
-            let mut touched: rustc_hash::FxHashSet<Ref> = Default::default();
-            // Property changes of parts already listed: class and place in
-            // the tree are as they were, only these values are read again.
-            // Which of CFrame 1, Size 2, CanCollide 4, CanQuery 8 changed.
-            let mut props: rustc_hash::FxHashMap<Ref, u8> = Default::default();
+            let mut touched = std::mem::take(&mut c.scratch_touched);
+            let mut props = std::mem::take(&mut c.scratch_props);
+            touched.clear();
+            props.clear();
             // (Names compared as interned pointers: a frame of animation
             // writes is thousands of marks, most of other properties.)
             thread_local!(static NAMES: [rbx_dom_weak::Ustr; 6] =
@@ -1584,10 +1590,10 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
                         };
                         // Parts only (a rig's Bones and Attachments are most
                         // of a frame's marks: qpart answers None for them).
-                        if bit != 0 && c.is_part(d, r) {
+                        if bit != 0 {
                             if c.index.contains_key(&r) {
                                 *props.entry(r).or_default() |= bit;
-                            } else {
+                            } else if c.is_part(d, r) {
                                 // Not a query part yet: checked in full.
                                 touched.insert(r);
                             }
@@ -1608,79 +1614,83 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
                     }
                 }
             }
-            let QueryCache {
-                parts, index, grid, ..
-            } = &mut *c;
-            let parts = std::rc::Rc::make_mut(parts);
-            for (r, bits) in props {
-                if touched.contains(&r) {
-                    continue;
-                }
-                let Some(&i) = index.get(&r) else {
-                    touched.insert(r);
-                    continue;
-                };
-                // The instance once, names interned once (stored values;
-                // Document::prop for defaults).
+            if !props.is_empty() || !touched.is_empty() {
+                let QueryCache {
+                    parts, index, grid, ..
+                } = &mut *c;
+                let parts = std::rc::Rc::make_mut(parts);
                 thread_local!(static KEYS: [rbx_dom_weak::Ustr; 4] =
                     ["CFrame", "Size", "CanCollide", "CanQuery"].map(rbx_dom_weak::ustr));
                 let [k_cf, k_size, k_collide, k_query] = KEYS.with(|k| *k);
-                let Some(inst) = d.dom.get_by_ref(r) else {
-                    touched.insert(r);
-                    continue;
-                };
-                let get = |k: rbx_dom_weak::Ustr| {
-                    inst.properties.get(&k).cloned().or_else(|| d.prop(r, k.as_str()))
-                };
-                let p = &mut parts[i];
-                if bits & 1 != 0 {
-                    let Some(Variant::CFrame(cf)) = get(k_cf) else {
+                for (r, bits) in props.drain() {
+                    if touched.contains(&r) {
+                        continue;
+                    }
+                    let Some(&i) = index.get(&r) else {
                         touched.insert(r);
                         continue;
                     };
-                    p.xf = rustudio_core::math::Xform::from_cframe(&cf).orthonormalized();
-                }
-                if bits & 2 != 0 {
-                    p.size = rustudio_render::scene::vec3_of(get(k_size)).unwrap_or(Vec3::ONE);
-                }
-                if bits & 4 != 0 {
-                    p.collide = !matches!(get(k_collide), Some(Variant::Bool(false)));
-                }
-                if bits & 8 != 0 {
-                    p.query = !matches!(get(k_query), Some(Variant::Bool(false)));
-                }
-                let p = *p;
-                grid.update(&p);
-            }
-            // Out of the grid all at once, then back in (re-read) one by one.
-            if touched.len() > 64 {
-                grid.remove_many(&touched);
-            }
-            let bulk = touched.len() > 64;
-            for r in touched {
-                if !bulk {
-                    grid.remove(r);
-                }
-                match (qpart(d, r), index.get(&r).copied()) {
-                    (Some(p), Some(i)) => {
-                        grid.insert(&p);
-                        parts[i] = p;
+                    // The instance once, names interned once (stored values;
+                    // Document::prop_key for defaults).
+                    let Some(inst) = d.dom.get_by_ref(r) else {
+                        touched.insert(r);
+                        continue;
+                    };
+                    let get = |k: rbx_dom_weak::Ustr| {
+                        inst.properties.get(&k).cloned().or_else(|| d.prop_key(r, k))
+                    };
+                    let p = &mut parts[i];
+                    if bits & 1 != 0 {
+                        let Some(Variant::CFrame(cf)) = get(k_cf) else {
+                            touched.insert(r);
+                            continue;
+                        };
+                        p.xf = rustudio_core::math::Xform::from_cframe(&cf).orthonormalized();
                     }
-                    (Some(p), None) => {
-                        grid.insert(&p);
-                        index.insert(r, parts.len());
-                        parts.push(p);
+                    if bits & 2 != 0 {
+                        p.size = rustudio_render::scene::vec3_of(get(k_size)).unwrap_or(Vec3::ONE);
                     }
-                    (None, Some(i)) => {
-                        parts.swap_remove(i);
-                        index.remove(&r);
-                        if let Some(moved) = parts.get(i) {
-                            index.insert(moved.r, i);
+                    if bits & 4 != 0 {
+                        p.collide = !matches!(get(k_collide), Some(Variant::Bool(false)));
+                    }
+                    if bits & 8 != 0 {
+                        p.query = !matches!(get(k_query), Some(Variant::Bool(false)));
+                    }
+                    let p = *p;
+                    grid.update(&p);
+                }
+                // Out of the grid all at once, then back in (re-read) one by one.
+                if touched.len() > 64 {
+                    grid.remove_many(&touched);
+                }
+                let bulk = touched.len() > 64;
+                for r in touched.drain() {
+                    if !bulk {
+                        grid.remove(r);
+                    }
+                    match (qpart(d, r), index.get(&r).copied()) {
+                        (Some(p), Some(i)) => {
+                            grid.insert(&p);
+                            parts[i] = p;
                         }
+                        (Some(p), None) => {
+                            grid.insert(&p);
+                            index.insert(r, parts.len());
+                            parts.push(p);
+                        }
+                        (None, Some(i)) => {
+                            parts.swap_remove(i);
+                            index.remove(&r);
+                            if let Some(moved) = parts.get(i) {
+                                index.insert(moved.r, i);
+                            }
+                        }
+                        (None, None) => {}
                     }
-                    (None, None) => {}
                 }
             }
+            c.scratch_touched = touched;
+            c.scratch_props = props;
         }
         _ => {}
     }
@@ -3304,8 +3314,8 @@ fn guid() -> String {
         let mut h = std::collections::hash_map::RandomState::new().build_hasher();
         h.write_usize(i);
         h.write_u128(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
+            rustudio_core::time::SystemTime::now()
+                .duration_since(rustudio_core::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos())
                 .unwrap_or(0),
         );
@@ -3736,12 +3746,20 @@ fn description_from_user_id(lua: &Lua, uid: f64) -> mlua::Result<Ref> {
     let worn = match own {
         Some(look) => Some(WornDescription::from_look(&look)),
         None if uid >= 1.0 => {
-            let uid = uid as u64;
-            crate::runtime::outside_budget(lua, || {
-                let s = crate::runtime::domains::avatar::web::session()?;
-                let json = rustudio_account::characters::user_avatar(&s, uid).ok()?;
-                Some(WornDescription::from_info(&crate::avatar::info_from_json(uid, &json)))
-            })
+            #[cfg(target_arch = "wasm32")]
+            {
+                let _ = uid;
+                None
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let uid = uid as u64;
+                crate::runtime::outside_budget(lua, || {
+                    let s = crate::runtime::domains::avatar::web::session()?;
+                    let json = rustudio_account::characters::user_avatar(&s, uid).ok()?;
+                    Some(WornDescription::from_info(&crate::avatar::info_from_json(uid, &json)))
+                })
+            }
         }
         None => None,
     };
@@ -7048,6 +7066,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             let content = match arg(args, 1) {
                 Value::String(s) => s.to_str()?.to_string(),
                 Value::Number(n) => format!("rbxassetid://{}", n as u64),
+                Value::Integer(n) => format!("rbxassetid://{}", n as u64),
                 v => match opt_ud::<super::editable::LContent>(&v) {
                     Some(c) => match super::editable::mesh_part_source(&c.0) {
                         Some(r) => {
@@ -7093,9 +7112,20 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             let physical_config = if coll_fid == rustudio_physics::physics_mesh::FIDELITY_BOX {
                 Some(rustudio_physics::physics_mesh::build_box_physical_config(size))
             } else {
-                parsed_mesh
-                    .as_ref()
-                    .map(|m| rustudio_physics::physics_mesh::build_physical_config(&m.positions, size, coll_fid))
+                // On single-threaded wasm32, bake fast single-hull PhysicalConfigData
+                // inline, but skip slow V-HACD for Default/Precise so anchored parts
+                // use instant, triangle-exact `col::trimesh` in physics.rs.
+                #[cfg(target_arch = "wasm32")]
+                let compute_cfg = coll_fid == rustudio_physics::physics_mesh::FIDELITY_HULL;
+                #[cfg(not(target_arch = "wasm32"))]
+                let compute_cfg = true;
+                compute_cfg
+                    .then(|| {
+                        parsed_mesh
+                            .as_ref()
+                            .map(|m| rustudio_physics::physics_mesh::build_physical_config(&m.positions, size, coll_fid))
+                    })
+                    .flatten()
             };
             let skinned = match &editable_src {
                 Some(c) => super::editable::content_skinned(c),

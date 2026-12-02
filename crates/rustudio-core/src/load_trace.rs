@@ -7,7 +7,18 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use crate::time::{Instant, SystemTime, UNIX_EPOCH};
+
+static WEB_PERF: AtomicBool = AtomicBool::new(false);
+
+/// Enables periodic `[perf]` average-ms/frame summaries on `wasm32` (via `?perf=1`).
+pub fn set_web_perf(on: bool) {
+    WEB_PERF.store(on, Ordering::Relaxed);
+}
+
+pub fn web_perf() -> bool {
+    WEB_PERF.load(Ordering::Relaxed)
+}
 
 pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -52,7 +63,7 @@ pub fn mark(what: &str) {
 /// Play's start below) without the full trace.
 pub fn startup_trace() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| cfg!(target_os = "android") || std::env::var_os("RUSTUDIO_STARTUP_TRACE").is_some())
+    *ON.get_or_init(|| cfg!(target_os = "android") || cfg!(target_arch = "wasm32") || std::env::var_os("RUSTUDIO_STARTUP_TRACE").is_some())
 }
 
 /// Play's start under way: when it was asked, when the last step ended,
@@ -122,7 +133,11 @@ fn play_step(what: &str) {
     if step == "DataModels running" {
         let total = now.duration_since(*t0).as_millis();
         let list: Vec<String> = steps.iter().map(|(s, ms)| format!("{s} {ms}")).collect();
-        eprintln!("[startup] Play started in {total} ms: {}{}", list.join(", "), compile_summary());
+        let msg = format!("[startup] Play started in {total} ms: {}{}", list.join(", "), compile_summary());
+        #[cfg(target_arch = "wasm32")]
+        log::info!("{msg}");
+        #[cfg(not(target_arch = "wasm32"))]
+        eprintln!("{msg}");
         *g = None;
     }
 }
@@ -150,6 +165,37 @@ pub fn play_frame() {
 /// between the two starts): one over 100 ms is printed with the bench
 /// sections that grew most during it.
 pub fn frame(frame_no: u64, ms: f64) {
+    #[cfg(target_arch = "wasm32")]
+    if WEB_PERF.load(Ordering::Relaxed) {
+        struct Win {
+            t0: Instant,
+            frames: u32,
+            snap: Vec<(&'static str, f64)>,
+        }
+        static WIN: Mutex<Option<Win>> = Mutex::new(None);
+        let mut g = WIN.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let w = g.get_or_insert_with(|| Win { t0: now, frames: 0, snap: crate::bench::totals() });
+        w.frames += 1;
+        let elapsed = now.duration_since(w.t0).as_secs_f64();
+        if elapsed >= 2.0 {
+            let after = crate::bench::totals();
+            let f = w.frames.max(1) as f64;
+            let fps = f / elapsed;
+            let avg_ms = (elapsed * 1000.0) / f;
+            let mut grew: Vec<(&str, f64)> = after
+                .iter()
+                .map(|(k, v)| (*k, (v - w.snap.iter().find(|(b, _)| b == k).map(|b| b.1).unwrap_or(0.0)) / f))
+                .filter(|(k, d)| *d > 0.5 && !k.starts_with("count:"))
+                .collect();
+            grew.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let top: Vec<String> = grew.iter().take(18).map(|(k, d)| format!("{k}={d:.1}")).collect();
+            log::info!("[perf] f={frame_no} {fps:.1} fps ({avg_ms:.1} ms/f) | {}", top.join(" "));
+            w.t0 = now;
+            w.frames = 0;
+            w.snap = after;
+        }
+    }
     if !on() {
         return;
     }

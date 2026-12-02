@@ -39,7 +39,7 @@ struct Thread {
 }
 
 static THREAD: LazyLock<Option<Thread>> = LazyLock::new(|| {
-    if std::env::var("RUSTUDIO_RENDER_THREAD").is_ok_and(|v| v == "0") {
+    if cfg!(target_arch = "wasm32") || std::env::var("RUSTUDIO_RENDER_THREAD").is_ok_and(|v| v == "0") {
         return None;
     }
     // (the window's painter joins this thread before egui's paint)
@@ -49,7 +49,7 @@ static THREAD: LazyLock<Option<Thread>> = LazyLock::new(|| {
         // (waits for this initializer to finish)
         let Some(me) = THREAD.as_ref() else { return };
         for job in rx {
-            let t0 = std::time::Instant::now();
+            let t0 = rustudio_core::time::Instant::now();
             let span = rustudio_core::profiler::scope("render_perform", rustudio_core::profiler::Cat::Render);
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
             drop(span);
@@ -221,9 +221,9 @@ impl Workers {
     fn quiesce(&self, limit: std::time::Duration) -> bool {
         let mut w = self.state.lock().unwrap_or_else(|e| e.into_inner());
         w.1 = true;
-        let until = std::time::Instant::now() + limit;
+        let until = rustudio_core::time::Instant::now() + limit;
         while w.0 > 0 {
-            let left = until.saturating_duration_since(std::time::Instant::now());
+            let left = until.saturating_duration_since(rustudio_core::time::Instant::now());
             if left.is_zero() {
                 return false;
             }

@@ -386,16 +386,23 @@ impl Editor {
     }
 
     fn handle_at(&self, handles: &[(Handle, Vec<Pos2>)], p: Pos2) -> Option<Handle> {
+        let touch = cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_ui();
+        let hit_px = if touch {
+            mech::GIZMO_HIT_PX.max(32.0)
+        } else {
+            mech::GIZMO_HIT_PX
+        };
+        let scale_bonus = if touch { 8.0 } else { 4.0 };
         let mut best: Option<(f32, Handle)> = None;
         for (h, pts) in handles {
             let d = match h.tool {
-                Tool::Scale => (pts[1] - p).length() - 4.0,
+                Tool::Scale => (pts[1] - p).length() - scale_bonus,
                 _ => pts
                     .windows(2)
                     .map(|w| dist_to_segment(p, w[0], w[1]))
                     .fold(f32::MAX, f32::min),
             };
-            if d < mech::GIZMO_HIT_PX && best.is_none_or(|(bd, _)| d < bd) {
+            if d < hit_px && best.is_none_or(|(bd, _)| d < bd) {
                 best = Some((d, *h));
             }
         }
@@ -406,6 +413,7 @@ impl Editor {
         let Some((origin, axes, _)) = self.gizmo_frame() else {
             return;
         };
+        crate::android_bridge::haptic(crate::android_bridge::HapticKind::Click);
         let parts: Vec<(Ref, Xform, Vec3)> = self
             .selected_parts()
             .into_iter()
@@ -492,7 +500,16 @@ impl Editor {
             }
             Tool::Select | Tool::None | Tool::Transform => return,
         };
+        let prev_amount = drag.amount;
         drag.amount = wanted;
+        let snapped = match h.tool {
+            Tool::Move | Tool::Scale => self.game.snap_move && self.game.move_inc > 0.0,
+            Tool::Rotate => self.game.snap_rotate && self.game.rotate_inc > 0.0,
+            _ => false,
+        };
+        if snapped && (wanted - prev_amount).abs() > 1e-3 {
+            crate::android_bridge::haptic(crate::android_bridge::HapticKind::Tick);
+        }
         let drag = drag.clone();
         let make = |d: f32| gizmo_updates(&drag, dir, d, symmetric, uniform);
         // Collisions: stop short of overlapping (TransformHandlesImplementation
@@ -656,15 +673,74 @@ impl Editor {
         };
         self.game.viewport_rect = rect;
         rustudio_render::grass_temporal::tick(&mut self.game.cam, ui.ctx());
-        let selector = Self::view_selector_rect(rect);
+        let selector = self.view_selector_rect(ui.ctx(), rect);
         let native_view_selector = self.native_tool_loaded(crate::plugin_host::builtin_suite::VIEW_SELECTOR_ID)
             && self.ui.show_view_selector;
         let driving_play = self.game.play_game_input();
+        let ctx = ui.ctx().clone();
+        let vp_layer = ui.layer_id();
+        let modal_open = ctx.memory(|m| m.top_modal_layer()).is_some();
+        let game_settings_open = {
+            #[cfg(target_arch = "wasm32")]
+            {
+                self.game_settings.open
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                false
+            }
+        };
+        let ui_popup_open = modal_open
+            || self.mobile_ui.menu_open
+            || self.mobile_ui.insert_open
+            || self.mobile_ui.open_dropdown.is_some()
+            || self.mobile_ui.context_popover.is_some()
+            || self.ui.insert_popup.is_some()
+            || self.ui.studio_settings.open
+            || game_settings_open
+            || self.game.account.open
+            || self.cloud.settings_open
+            || self.plugin_store.ui.open
+            || (self.mobile_ui.open_drawer == Some(crate::mobile_ui::MobileDrawer::Scripts)
+                && self.mobile_ui.scripts_fullscreen);
+        let is_viewport_layer = |p: Pos2| -> bool {
+            if modal_open {
+                return false;
+            }
+            match ctx.layer_id_at(p) {
+                None => true,
+                Some(l) => l == vp_layer || l.order == egui::Order::Background,
+            }
+        };
+        let (ptr_hover, ptr_interact, ptr_press_origin) = ctx.input(|i| {
+            (
+                i.pointer.hover_pos(),
+                i.pointer.interact_pos(),
+                i.pointer.press_origin(),
+            )
+        });
+        let vp_drag_active = self.drag.is_some()
+            || self.part_drag.is_some()
+            || self.marquee.is_some()
+            || self.mobile_ui.look_touch.is_some();
+        let over_ui_layer = ui_popup_open
+            || ptr_press_origin.is_some_and(|p| !is_viewport_layer(p))
+            || (!vp_drag_active && ptr_hover.or(ptr_interact).is_some_and(|p| !is_viewport_layer(p)));
         let over_selector = native_view_selector
             && !driving_play
-            && ui.input(|i| i.pointer.hover_pos().is_some_and(|p| selector.contains(p)));
-        let resp = ui.allocate_rect(rect, if over_selector { Sense::hover() } else { Sense::click_and_drag() });
-        let ctx = ui.ctx().clone();
+            && !over_ui_layer
+            && ptr_hover
+                .or(ptr_interact)
+                .or(ptr_press_origin)
+                .is_some_and(|p| selector.contains(p));
+        let resp = ui.allocate_rect(
+            rect,
+            if over_selector || over_ui_layer {
+                Sense::hover()
+            } else {
+                Sense::click_and_drag()
+            },
+        );
         let context_menu_open = resp.context_menu_opened();
         let dt = ctx.input(|i| i.stable_dt).min(0.1);
 
@@ -690,7 +766,7 @@ impl Editor {
         }
         if driving {
             self.game.update_game_mouse(&ctx, &resp, delta, notches);
-        } else if !context_menu_open && !over_selector && resp.hovered() && notches != 0.0 {
+        } else if !context_menu_open && !over_selector && !over_ui_layer && resp.hovered() && notches != 0.0 {
             if let Some(p) = resp.hover_pos() {
                 let ray = self.game.cam.ray(rect, p);
                 let hit = self.ray_distance(&ray);
@@ -698,7 +774,7 @@ impl Editor {
                 self.last_zoom = Some((ray.dir, hit));
             }
         }
-        if !driving && !over_selector {
+        if !driving && !over_selector && !over_ui_layer {
             let prefs = crate::studio_settings::camera_prefs();
             let look = self.game.update_look_grab(&ctx, &resp, delta);
             if let Some(d) = look {
@@ -724,38 +800,54 @@ impl Editor {
             && !ctrl;
         let dt = self.game.fixed_dt.unwrap_or(dt);
         let mut moving = false;
-        if keyboard_ok {
-            let mut dir = Vec3::ZERO;
-            use egui::Key;
-            if self.game.phys.down(Key::W) {
-                dir.z += 1.0;
+        let mut ramp_mag = 0.0_f32;
+        if !driving && !context_menu_open {
+            let mut kb_dir = Vec3::ZERO;
+            if keyboard_ok {
+                use egui::Key;
+                if self.game.phys.down(Key::W) {
+                    kb_dir.z += 1.0;
+                }
+                if self.game.phys.down(Key::S) {
+                    kb_dir.z -= 1.0;
+                }
+                if self.game.phys.down(Key::D) {
+                    kb_dir.x += 1.0;
+                }
+                if self.game.phys.down(Key::A) {
+                    kb_dir.x -= 1.0;
+                }
+                if self.game.phys.down(Key::E) {
+                    kb_dir.y += 1.0;
+                }
+                if self.game.phys.down(Key::Q) {
+                    kb_dir.y -= 1.0;
+                }
             }
-            if self.game.phys.down(Key::S) {
-                dir.z -= 1.0;
-            }
-            if self.game.phys.down(Key::D) {
-                dir.x += 1.0;
-            }
-            if self.game.phys.down(Key::A) {
-                dir.x -= 1.0;
-            }
-            if self.game.phys.down(Key::E) {
-                dir.y += 1.0;
-            }
-            if self.game.phys.down(Key::Q) {
-                dir.y -= 1.0;
-            }
-            if dir != Vec3::ZERO {
+            let move_vec = kb_dir.normalize_or_zero() + self.mobile_ui.fly_vec;
+            let mag = move_vec.length();
+            if mag > 1e-4 {
                 moving = true;
-                self.game.cam.fly(dir, dt, shift, self.fly_boost(), &crate::studio_settings::camera_prefs());
+                ramp_mag = mag;
+                self.game.cam.fly(
+                    move_vec,
+                    dt,
+                    shift,
+                    self.fly_boost() * mag,
+                    &crate::studio_settings::camera_prefs(),
+                );
                 ctx.request_repaint();
             }
         }
         // Holding movement keys ramps the speed up. Studio clears its hold
-        // counter as soon as no movement key is down, and while Shift is held
-        //.
-        if moving && !shift {
+        // counter as soon as no movement key is down, and while Shift is held.
+        // For analog touch joystick creeping (< 0.75x), don't ramp up speed so
+        // fine positioning stays slow and controllable.
+        if moving && !shift && ramp_mag >= 0.75 {
             self.fly_held += dt;
+            self.fly_idle = 0.0;
+        } else if moving {
+            self.fly_held = (self.fly_held - dt * 4.0).max(0.0);
             self.fly_idle = 0.0;
         } else {
             self.fly_idle += dt;
@@ -784,9 +876,21 @@ impl Editor {
             self.game.vf_scene.set_viewport_frames(&self.game.doc, &roots);
             self.game.vf_scene.sync(&mut self.game.doc);
         }
-        let pointer = resp.hover_pos();
+        // On touchscreens `hover_pos()` is `None` on touch-down and touch-release,
+        // so fall back to `interact_pointer_pos()` and always compute gizmo handles
+        // while any touch is active so tap-to-select and gizmo drags never miss.
+        let pointer = if over_ui_layer {
+            None
+        } else {
+            resp.hover_pos()
+                .or_else(|| resp.interact_pointer_pos())
+                .filter(|&p| is_viewport_layer(p))
+        };
+        let has_touch = !over_ui_layer && ctx.input(|i| i.any_touches() || i.pointer.any_down());
         let plugin_owns_viewport = self.native_plugins_own_viewport();
-        let handles = if !plugin_owns_viewport && (pointer.is_some() || resp.drag_started_by(PointerButton::Primary)) {
+        let handles = if !plugin_owns_viewport
+            && (pointer.is_some() || has_touch || resp.drag_started_by(PointerButton::Primary))
+        {
             self.handles(rect)
         } else {
             Vec::new()
@@ -796,15 +900,18 @@ impl Editor {
         } else {
             None
         };
-        // (No hover outline while driving the live client game view, as in Studio;
-        // Server view and Run mode keep full 3D selection/hover.)
+        // (No hover outline while driving the live client game view, as in Studio,
+        // nor on touchscreens where fingers don't hover and dragging the camera
+        // would otherwise flash hover highlights over every part under the thumb.)
         let in_play = driving;
+        let touch_ui = cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_ui();
         let roblox_dragger_idle = !self.native_tool_loaded(crate::plugin_host::builtin_suite::DRAGGERS_ID)
             && self.tool == Tool::None;
         self.hover = if hover_handle.is_none()
             && self.drag.is_none()
             && self.marquee.is_none()
             && !in_play
+            && !touch_ui
             && !self.clean_view
             && !roblox_dragger_idle
             && !plugin_owns_viewport
@@ -970,19 +1077,40 @@ impl Editor {
             }
         }
         // -------------------------------------------------- select & gizmo
+        let touch_look_mode =
+            cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_ui();
+        let customizing = self.mobile_ui.customize_mode;
+        let box_select_active = touch_look_mode && self.mobile_ui.box_select_mode;
         let primary_drag = resp.dragged_by(PointerButton::Primary)
+            && !customizing
             && (!alt || self.drag.is_some() || self.part_drag.is_some())
             && (!in_game || self.drag.is_some())
             && !brushing
             && !picking_ref;
-        if resp.drag_started_by(PointerButton::Primary) && self.tool != Tool::None && !press_taken && !brushing && !picking_ref {
+        if resp.drag_started_by(PointerButton::Primary) && !customizing && self.tool != Tool::None && !press_taken && !brushing && !picking_ref {
             let start = ctx.input(|i| i.pointer.press_origin()).or(pointer);
             if let Some(p) = start {
+                let on_pad = self.mobile_ui.joystick_zone_rect.contains(p)
+                    || self.mobile_ui.altitude_zone_rect.contains(p);
                 // A handle takes the press even with Alt held (Alt = scale all axes),
                 // and even during Client Play view when a part is selected.
-                if let Some(h) = self.handle_at(&handles, p) {
+                if on_pad && touch_look_mode && !in_game {
+                    // Yield to the Edit fly joystick / altitude buttons.
+                } else if let Some(h) = self.handle_at(&handles, p) {
+                    self.mobile_ui.context_popover = None;
                     self.start_drag(rect, h, p);
                 } else if in_game || alt {
+                } else if box_select_active {
+                    self.mobile_ui.context_popover = None;
+                    self.marquee = Some(p);
+                    self.marquee_base = if ctrl || shift || self.mobile_ui.multi_select_add {
+                        self.game.doc.selection.clone()
+                    } else {
+                        Vec::new()
+                    };
+                } else if touch_look_mode {
+                    // On touchscreens / Mobile UI, dragging the viewport outside gizmo
+                    // handles rotates the camera instead of box-selecting or dragging parts.
                 } else if self.screen_gui_at(p).is_some() {
                     // A ScreenGui object under the pointer blocks 3D part drag /
                     // 3D marquee (UIEditor handles GUI dragging when active).
@@ -1017,6 +1145,210 @@ impl Editor {
                 }
             }
         }
+        let mut suppress_click_after_long_press = false;
+        // Touch / Mobile UI Edit camera look-around, pinch-zoom, 2-finger pan,
+        // and stationary long-press Quick Context Popover.
+        if ui_popup_open {
+            self.mobile_ui.look_touch = None;
+            self.mobile_ui.long_press = None;
+        }
+        if touch_look_mode && !customizing && !driving && !over_selector && !ui_popup_open && !context_menu_open && !brushing {
+            let stick_zone = self.mobile_ui.joystick_zone_rect;
+            let alt_zone = self.mobile_ui.altitude_zone_rect;
+            let in_pad_zone = |p: Pos2| stick_zone.contains(p) || alt_zone.contains(p);
+            let pad_ids = [
+                self.mobile_ui.joystick_touch.map(|(id, _, _)| id),
+                self.mobile_ui.altitude_touch.map(|(id, _)| id),
+            ];
+
+            // Stationary long-press (~420ms, <12dp drift from initial touch-down) opens the
+            // quick action / insert popover. Once a touch drifts, pinches, drags, or uses
+            // the fly joystick, it stays Cancelled until lifted so pausing mid-camera-move
+            // never opens the menu.
+            use crate::mobile_ui::LongPressPhase;
+            if self.mobile_ui.layout.long_press_menu && !box_select_active {
+                let (primary_down, primary_pressed, cur_pos, multi_touch) = ctx.input(|i| (
+                    i.pointer.primary_down(),
+                    i.pointer.primary_pressed(),
+                    i.pointer.interact_pos(),
+                    i.multi_touch().is_some(),
+                ));
+                let multi_active = multi_touch || self.mobile_ui.joystick_active || self.mobile_ui.look_touch.is_some();
+                let gesture_busy = multi_active || self.drag.is_some() || self.marquee.is_some() || press_taken;
+                if primary_down {
+                    if let Some((_, origin, phase)) = &mut self.mobile_ui.long_press {
+                        if gesture_busy || cur_pos.is_some_and(|p| (p - *origin).length() > 12.0) {
+                            if *phase == LongPressPhase::Pending {
+                                *phase = LongPressPhase::Cancelled;
+                            }
+                        } else if *phase == LongPressPhase::Pending {
+                            if let Some((started_at, _, phase)) = &mut self.mobile_ui.long_press {
+                                if started_at.elapsed().as_millis() >= 420 {
+                                    *phase = LongPressPhase::Fired;
+                                    if let Some(pos) = cur_pos {
+                                        crate::android_bridge::haptic(crate::android_bridge::HapticKind::Heavy);
+                                        let hit = self.pick(rect, pos, false);
+                                        if let Some(r) = hit {
+                                            if !self.game.doc.selection.contains(&r) {
+                                                self.game.doc.selection = vec![r];
+                                            }
+                                        }
+                                        let ray = self.game.cam.ray(rect, pos);
+                                        let dist = self.ray_distance(&ray).unwrap_or_else(|| {
+                                            if ray.dir.y.abs() > 1e-3 && (0.0 - ray.origin.y) / ray.dir.y > 0.0 {
+                                                ((0.0 - ray.origin.y) / ray.dir.y).min(80.0)
+                                            } else {
+                                                18.0
+                                            }
+                                        });
+                                        let world_pos = ray.origin + ray.dir * dist.clamp(4.0, 80.0);
+                                        self.mobile_ui.context_popover = Some(crate::mobile_ui::TouchContextPopover {
+                                            screen_pos: pos,
+                                            hit_part: hit,
+                                            world_pos,
+                                        });
+                                        log::info!("mobile_ctx: popover opened (hit={})", hit.is_some());
+                                    }
+                                } else {
+                                    ctx.request_repaint_after(std::time::Duration::from_millis(40));
+                                }
+                            }
+                        }
+                    } else if primary_pressed && !gesture_busy && resp.is_pointer_button_down_on() {
+                        if let Some(pos) = cur_pos {
+                            if rect.contains(pos)
+                                && is_viewport_layer(pos)
+                                && !in_pad_zone(pos)
+                                && self.handle_at(&handles, pos).is_none()
+                            {
+                                self.mobile_ui.long_press = Some((
+                                    rustudio_core::time::Instant::now(),
+                                    pos,
+                                    LongPressPhase::Pending,
+                                ));
+                                ctx.request_repaint_after(std::time::Duration::from_millis(60));
+                            }
+                        }
+                    }
+                } else {
+                    if self.mobile_ui.long_press.is_some_and(|(_, _, phase)| phase == LongPressPhase::Fired) {
+                        suppress_click_after_long_press = true;
+                    }
+                    self.mobile_ui.long_press = None;
+                }
+            } else {
+                self.mobile_ui.long_press = None;
+            }
+
+            let long_press_fired = suppress_click_after_long_press
+                || self.mobile_ui.long_press.is_some_and(|(_, _, phase)| phase == LongPressPhase::Fired);
+            let mut secondary_look_delta = Vec2::ZERO;
+            let mut secondary_look_active = false;
+            // Copy touch events out of `ctx.input` first — calling `ctx.layer_id_at`
+            // inside `ctx.input` deadlocks egui's RwLock.
+            let touch_events: Vec<(egui::TouchId, egui::TouchPhase, Pos2)> = ctx.input(|i| {
+                i.events
+                    .iter()
+                    .filter_map(|ev| match *ev {
+                        egui::Event::Touch { id, phase, pos, .. } => Some((id, phase, pos)),
+                        _ => None,
+                    })
+                    .collect()
+            });
+            for (id, phase, pos) in touch_events {
+                if pad_ids.contains(&Some(id)) {
+                    continue;
+                }
+                match phase {
+                    egui::TouchPhase::Start => {
+                        if self.mobile_ui.look_touch.is_none()
+                            && rect.contains(pos)
+                            && is_viewport_layer(pos)
+                            && !in_pad_zone(pos)
+                            && self.drag.is_none()
+                            && self.handle_at(&handles, pos).is_none()
+                        {
+                            self.mobile_ui.look_touch = Some((id, pos));
+                        }
+                    }
+                    egui::TouchPhase::Move => {
+                        if let Some((lid, prev)) = &mut self.mobile_ui.look_touch {
+                            if *lid == id {
+                                secondary_look_delta += pos - *prev;
+                                *prev = pos;
+                                secondary_look_active = true;
+                            }
+                        }
+                    }
+                    egui::TouchPhase::End | egui::TouchPhase::Cancel => {
+                        if self.mobile_ui.look_touch.is_some_and(|(lid, _)| lid == id) {
+                            self.mobile_ui.look_touch = None;
+                        }
+                    }
+                }
+            }
+            if self.mobile_ui.look_touch.is_some()
+                && ctx.input(|i| !i.any_touches() && !i.pointer.any_down())
+            {
+                self.mobile_ui.look_touch = None;
+            }
+            let multi_touch = ctx.input(|i| i.multi_touch());
+            let two_finger_viewport_gesture = !self.mobile_ui.joystick_active
+                && self.mobile_ui.altitude_touch.is_none()
+                && multi_touch.is_some_and(|mt| is_viewport_layer(mt.center_pos));
+            if two_finger_viewport_gesture {
+                // Two non-pad fingers on the viewport: pan & pinch-zoom.
+                if let Some(mt) = multi_touch {
+                    if mt.translation_delta != Vec2::ZERO {
+                        self.game.cam.pan(
+                            mt.translation_delta.x,
+                            mt.translation_delta.y,
+                            &crate::studio_settings::camera_prefs(),
+                        );
+                    }
+                    if (mt.zoom_delta - 1.0).abs() > 1e-3 {
+                        let notches = (mt.zoom_delta - 1.0) * 14.0;
+                        let ray = self.game.cam.ray(rect, rect.center());
+                        self.game.cam.zoom_toward(ray.dir, notches, false, &crate::studio_settings::camera_prefs());
+                    }
+                }
+            } else if self.mobile_ui.look_touch.is_some() {
+                // Dedicated touch look finger: keep rotating smoothly whether the
+                // fly joystick is held, just released, or never touched (releasing
+                // the joystick drops egui's primary pointer, so relying on
+                // `resp.dragged_by(Primary)` would stall camera look mid-drag).
+                if secondary_look_active
+                    && secondary_look_delta != Vec2::ZERO
+                    && !long_press_fired
+                    && self.drag.is_none()
+                    && self.part_drag.is_none()
+                    && self.marquee.is_none()
+                    && !box_select_active
+                {
+                    self.mobile_ui.context_popover = None;
+                    let prefs = crate::studio_settings::camera_prefs();
+                    self.game.cam.rotate(secondary_look_delta.x, secondary_look_delta.y, &prefs);
+                }
+            } else if !self.mobile_ui.joystick_active
+                && !over_ui_layer
+                && !box_select_active
+                && !long_press_fired
+                && resp.dragged_by(PointerButton::Primary)
+                && !press_taken
+                && self.drag.is_none()
+                && self.part_drag.is_none()
+                && self.marquee.is_none()
+                && delta != Vec2::ZERO
+            {
+                let press_on_pad = ptr_press_origin.is_some_and(in_pad_zone);
+                let press_on_ui = ptr_press_origin.is_some_and(|p| !is_viewport_layer(p));
+                if !press_on_pad && !press_on_ui {
+                    self.mobile_ui.context_popover = None;
+                    let prefs = crate::studio_settings::camera_prefs();
+                    self.game.cam.rotate(delta.x, delta.y, &prefs);
+                }
+            }
+        }
         if resp.drag_stopped_by(PointerButton::Primary)
             || (!ctx.input(|i| i.pointer.primary_down())
                 && (self.drag.is_some() || self.marquee.is_some() || self.part_drag.is_some()))
@@ -1033,7 +1365,7 @@ impl Editor {
                 }
             }
         }
-        if resp.clicked_by(PointerButton::Primary) && !in_game && !press_taken && !brushing && picking_ref {
+        if resp.clicked_by(PointerButton::Primary) && !suppress_click_after_long_press && !customizing && !in_game && !press_taken && !brushing && picking_ref {
             if let Some(p) = pointer {
                 let raw = self.pick(rect, p, true);
                 let top = self.pick(rect, p, false);
@@ -1050,8 +1382,17 @@ impl Editor {
                     self.warn(format!("Cannot assign to {}: expected {}", pk.prop, pk.expected_class));
                 }
             }
-        } else if resp.clicked_by(PointerButton::Primary) && self.tool != Tool::None && !in_game && !press_taken && !brushing {
+        } else if resp.clicked_by(PointerButton::Primary)
+            && !suppress_click_after_long_press
+            && !customizing
+            && self.tool != Tool::None
+            && !in_game
+            && !press_taken
+            && !brushing
+        {
             if let Some(p) = pointer {
+                self.mobile_ui.context_popover = None;
+                self.mobile_ui.open_dropdown = None;
                 // A GUI object under the cursor is picked first, as in Studio.
                 let hit = self
                     .ui
@@ -1059,22 +1400,48 @@ impl Editor {
                     .then(|| self.game.gui.object_at(p))
                     .flatten()
                     .or_else(|| self.pick(rect, p, ctx.input(|i| i.modifiers.alt)));
-                match (hit, ctrl || shift) {
+                let add_mode = ctrl || shift || (touch_look_mode && self.mobile_ui.multi_select_add);
+                let is_double_tap = touch_look_mode
+                    && self.mobile_ui.layout.double_tap_focus
+                    && hit.is_some()
+                    && self.mobile_ui.last_tap.is_some_and(|(t, prev_p, prev_hit)| {
+                        t.elapsed().as_millis() <= 340
+                            && (p - prev_p).length() <= 28.0
+                            && prev_hit == hit
+                    });
+                if touch_look_mode {
+                    self.mobile_ui.last_tap = Some((rustudio_core::time::Instant::now(), p, hit));
+                }
+                match (hit, add_mode) {
                     (Some(r), true) => {
                         if let Some(pos) = self.game.doc.selection.iter().position(|s| *s == r) {
                             self.game.doc.selection.remove(pos);
                         } else {
                             self.game.doc.selection.push(r);
                         }
+                        crate::android_bridge::haptic(crate::android_bridge::HapticKind::Tick);
                     }
-                    (Some(r), false) => self.select(vec![r]),
+                    (Some(r), false) => {
+                        self.select(vec![r]);
+                        if is_double_tap {
+                            self.focus_selection();
+                            self.mobile_ui.last_tap = None;
+                            crate::android_bridge::haptic(crate::android_bridge::HapticKind::Click);
+                        } else {
+                            crate::android_bridge::haptic(crate::android_bridge::HapticKind::Tick);
+                        }
+                    }
                     (None, false) => self.game.doc.selection.clear(),
                     (None, true) => {}
                 }
             }
         }
 
-        self.viewport_context_menu(ui, &resp);
+        // In touch / Mobile UI mode, long-press opens our touch Quick Context Popover
+        // instead of egui's desktop right-click context_menu (which also triggers on touch long-press).
+        if !touch_look_mode {
+            self.viewport_context_menu(ui, &resp);
+        }
 
         // ------------------------------------------------------- overlays
         self.game.scene.sync(&mut self.game.doc);
@@ -1569,12 +1936,39 @@ impl Editor {
         }).collect()
     }
 
-    fn view_selector_rect(rect: Rect) -> Rect {
+    pub(crate) fn view_selector_rect(&self, ctx: &egui::Context, rect: Rect) -> Rect {
+        if rustudio_core::rustudio_settings::mobile_ui() {
+            let screen = ctx.content_rect();
+            let portrait = screen.height() > screen.width();
+            let insets = crate::android_bridge::safe_insets_dp(ctx.pixels_per_point());
+            let slide = if !portrait { self.mobile_ui.drawer_slide() } else { 0.0 };
+            let drawer_w = if slide > 0.005 {
+                ((screen.width() * 0.38).clamp(250.0, 360.0) + 8.0) * slide
+            } else {
+                0.0
+            };
+            let bounds = [
+                screen.min.x + insets[0].max(4.0),
+                screen.min.y + insets[1].max(4.0),
+                (screen.max.x - insets[2].max(4.0) - drawer_w).max(screen.min.x + 160.0),
+                screen.max.y - insets[3].max(4.0),
+            ];
+            if let Some(w) = self.mobile_ui.layout.widget("view_cube") {
+                let pl = w.placement(portrait);
+                let base_sz = match w.kind {
+                    rustudio_core::mobile_layout::WidgetKind::ViewCube { size } => size,
+                    _ => 84.0,
+                };
+                let sz = (base_sz * pl.scale * if portrait { 0.90 } else { 1.0 }).clamp(52.0, 128.0);
+                let [x, y] = pl.resolve_top_left(bounds, [sz, sz]);
+                return Rect::from_min_size(egui::pos2(x, y), Vec2::splat(sz));
+            }
+        }
         Rect::from_min_size(egui::pos2(rect.right() - 100.0, rect.top() + 8.0), Vec2::splat(92.0))
     }
 
     fn draw_viewport_hud(&mut self, ui: &mut egui::Ui, rect: Rect) {
-        let area = Self::view_selector_rect(rect);
+        let area = self.view_selector_rect(ui.ctx(), rect);
         let p = ui.painter().clone();
         if let Some(drag) = &self.drag {
             let unit = if drag.handle.tool == Tool::Rotate { "°" } else { " studs" };
@@ -1587,9 +1981,18 @@ impl Editor {
         {
             return;
         }
+        if rustudio_core::rustudio_settings::mobile_ui() {
+            let portrait = ui.ctx().content_rect().height() > ui.ctx().content_rect().width();
+            if let Some(w) = self.mobile_ui.layout.widget("view_cube") {
+                if !w.placement(portrait).visible && !self.mobile_ui.customize_mode {
+                    return;
+                }
+            }
+        }
         let view = self.game.cam.view();
-        let center = area.center() - Vec2::new(0.0, 5.0);
-        let project = |v: Vec3| { let v = view.transform_vector3(v); center + Vec2::new(v.x, -v.y) * 29.0 };
+        let center = area.center() - Vec2::new(0.0, 5.0 * (area.width() / 92.0));
+        let cube_scale = 29.0 * (area.width() / 92.0);
+        let project = |v: Vec3| { let v = view.transform_vector3(v); center + Vec2::new(v.x, -v.y) * cube_scale };
         // The selector's meshes depend only on the view's rotation and where
         // it sits: kept until either changes (SelectorCache).
         let rot = glam::Mat3::from_mat4(view);
@@ -1601,13 +2004,14 @@ impl Editor {
             k[10] = center.y.to_bits();
             k
         };
-        let pointer = ui.input(|i| i.pointer.hover_pos());
-        let selector_resource = |id: &str| {
-            rustudio_core::assets::resolve(id, None).filter(|p| p.is_file()).or_else(|| {
-                let root = rustudio_core::assets::content_dir().canonicalize().ok()?;
-                let p = root.parent()?.join("StudioContent").join(id.strip_prefix("rbxasset://")?);
-                p.is_file().then_some(p)
-            })
+        let pointer = ui.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()));
+        let selector_bytes = |id: &str| -> Option<Vec<u8>> {
+            if let Some(b) = rustudio_core::assets::read_local_bytes(id, None) {
+                return Some(b.as_ref().clone());
+            }
+            let root = rustudio_core::assets::content_dir().canonicalize().ok()?;
+            let p = root.parent()?.join("StudioContent").join(id.strip_prefix("rbxasset://")?);
+            std::fs::read(p).ok()
         };
         // Axis.mesh is a 1.06-unit bar scaled by 0.9, centered at the
         // model-relative positions recorded in ViewSelector.rbxm.
@@ -1625,8 +2029,7 @@ impl Editor {
         // An existing content download can gain the selector while this
         // editor is running. Only cache a mesh after a successful read.
         if SELECTOR.get().is_none() {
-            if let Some(geometry) = selector_resource("rbxasset://models/ViewSelector/Basic.mesh")
-                .and_then(|path| std::fs::read(path).ok())
+            if let Some(geometry) = selector_bytes("rbxasset://models/ViewSelector/Basic.mesh")
                 .and_then(|bytes| rustudio_core::mesh::parse(&bytes).ok())
             {
                 let _ = SELECTOR.set(geometry);
@@ -1669,7 +2072,8 @@ impl Editor {
             let bounds = Rect::from_points(&points);
             self.ui_rects.insert(key, bounds);
             let response = ui.interact(bounds, egui::Id::new(key), Sense::click());
-            let inside = pointer.is_some_and(|q| {
+            let hit_pt = pointer.or_else(|| response.interact_pointer_pos());
+            let inside = hit_pt.is_some_and(|q| {
                 let mut sign = 0.0_f32;
                 for i in 0..points.len() {
                     let a=points[i]; let b=points[(i+1)%points.len()];
@@ -1684,7 +2088,7 @@ impl Editor {
             let texture = ui.ctx().data_mut(|d| d.get_temp::<egui::TextureHandle>(texture_key));
             let texture = texture.or_else(|| {
                 let id = format!("rbxasset://textures/ViewSelector/{}{}.png", label.to_lowercase(), if inside { "_hover" } else { "" });
-                let bytes = std::fs::read(selector_resource(&id)?).ok()?;
+                let bytes = selector_bytes(&id)?;
                 let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
                 let image = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize,img.height() as usize], img.as_raw());
                 let t = ui.ctx().load_texture(id, image, egui::TextureOptions::LINEAR);
@@ -1736,7 +2140,8 @@ impl Editor {
                 (Vec2::new(0.0,40.0), -self.game.cam.up())] {
                 let c=center+offset;
                 let d=offset.normalized(); let t=Vec2::new(-d.y,d.x);
-                let r=Rect::from_center_size(c, Vec2::splat(15.0));
+                let hit_sz = if rustudio_core::rustudio_settings::mobile_ui() { 24.0 } else { 15.0 };
+                let r=Rect::from_center_size(c, Vec2::splat(hit_sz));
                 let response=ui.interact(r, egui::Id::new(("view-turn",offset.x as i32,offset.y as i32)),Sense::click());
                 p.add(egui::Shape::convex_polygon(vec![c+d*5.0,c-d*4.0+t*4.0,c-d*4.0-t*4.0],
                     if response.hovered() {Color32::from_rgb(95,162,218)} else {Color32::from_gray(190)},Stroke::NONE));
@@ -1842,7 +2247,7 @@ fn gizmo_updates(drag: &GizmoDrag, dir: Vec3, d: f32, symmetric: bool, uniform: 
 const SELECTOR_FACES: [(&str, &str, Vec3, Vec3, Vec3); 6] = [
     ("Right", "view.right", Vec3::X, Vec3::NEG_Z, Vec3::Y),
     ("Left", "view.left", Vec3::NEG_X, Vec3::Z, Vec3::Y),
-    ("Top", "view.top", Vec3::Y, Vec3::NEG_X, Vec3::NEG_Z),
+    ("Top", "view.top", Vec3::Y, Vec3::X, Vec3::NEG_Z),
     ("Bottom", "view.bottom", Vec3::NEG_Y, Vec3::NEG_X, Vec3::NEG_Z),
     ("Back", "view.back", Vec3::Z, Vec3::X, Vec3::Y),
     ("Front", "view.front", Vec3::NEG_Z, Vec3::NEG_X, Vec3::Y),
@@ -2006,7 +2411,7 @@ fn sort_outline_jobs(eye: Vec3, jobs: &mut [OutlineJob]) {
 }
 
 fn outline_thread_count(triangles: usize) -> usize {
-    if triangles < OUTLINE_PARALLEL_TRIANGLES {
+    if cfg!(target_arch = "wasm32") || triangles < OUTLINE_PARALLEL_TRIANGLES {
         1
     } else {
         std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, outline_threads())

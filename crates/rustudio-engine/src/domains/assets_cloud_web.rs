@@ -3,6 +3,7 @@ use super::*;
 #[path = "assets_cloud_load.rs"]
 pub(crate) mod load;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+#[cfg(not(target_arch = "wasm32"))]
 use rustudio_account::assets_cloud::Read;
 enum Reply { Json(String), Asset(Vec<u8>,u64) }
 #[derive(Default)]
@@ -43,7 +44,138 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     lua.set_app_data(Jobs::default());
     // Raised as strings, as Roblox's are: a script's pcall gets the message
     // (CoreScripts' avatar code warns with `"…: " .. err`).
-    let begin = lua.create_function(|lua,(name,a):(String,mlua::Table)| {
+    let begin = lua.create_function(|lua,(name,a):(String,mlua::Table)| -> mlua::Result<u64> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let asset = matches!(name.as_str(), "LoadAsset"|"LoadAssetAsync"|"LoadAssetVersion");
+            if asset && world(lua)?.side == Side::Client {
+                return Err(rt_err(if name == "LoadAssetAsync" {
+                    "LoadAssetAsync cannot be used to load assets from the client"
+                } else {
+                    "InsertService cannot be used to load assets from the client"
+                }));
+            }
+            enum WebRead {
+                Asset { id: u64, version: bool, place: u64 },
+                JsonUrl(String, bool),
+            }
+            let job = match name.as_str() {
+                "LoadAsset" | "LoadAssetAsync" => WebRead::Asset {
+                    id: a.get::<u64>(1)?,
+                    version: false,
+                    place: a.get::<u64>(2).unwrap_or(0),
+                },
+                "LoadAssetVersion" => WebRead::Asset {
+                    id: a.get::<u64>(1)?,
+                    version: true,
+                    place: a.get::<u64>(2).unwrap_or(0),
+                },
+                "GetLatestAssetVersionAsync" => {
+                    let id = a.get::<u64>(1)?;
+                    WebRead::JsonUrl(
+                        format!("https://assetdelivery.roblox.com/v2/assetId/{id}"),
+                        true,
+                    )
+                }
+                "GetBundleDetailsAsync" => {
+                    let id = a.get::<u64>(1)?;
+                    WebRead::JsonUrl(
+                        format!("https://catalog.roblox.com/v1/bundles/{id}/details"),
+                        false,
+                    )
+                }
+                "GetAssetIdsForPackage" | "GetAssetIdsForPackageAsync" => {
+                    let id = a.get::<u64>(1)?;
+                    WebRead::JsonUrl(
+                        format!("https://catalog.roblox.com/v1/bundles/{id}/details"),
+                        false,
+                    )
+                }
+                "GetGamePlacesAsync" => {
+                    let universe = a.get::<u64>(1)?;
+                    let cursor = a.get::<Option<String>>(2).unwrap_or_default().unwrap_or_default();
+                    let mut url = format!("https://develop.roblox.com/v1/universes/{universe}/places?limit=50");
+                    if !cursor.is_empty() {
+                        url.push_str(&format!("&cursor={cursor}"));
+                    }
+                    WebRead::JsonUrl(url, true)
+                }
+                _ => return Err(rt_err(format!("{name} is not supported on web yet"))),
+            };
+            let (tx, rx) = mpsc::channel();
+            let mut jobs = lua.app_data_mut::<Jobs>().unwrap();
+            jobs.next += 1;
+            let token = jobs.next;
+            jobs.pending.insert(token, rx);
+            drop(jobs);
+            let client = rustudio_core::assets::session_client();
+            wasm_bindgen_futures::spawn_local(async move {
+                let downloader = client
+                    .as_ref()
+                    .and_then(|c| c.lock().ok())
+                    .and_then(|g| g.as_ref().map(|c| c.session.downloader()));
+                let response = match job {
+                    WebRead::Asset { id, version, place } => {
+                        let res = if version {
+                            if let Some(d) = downloader {
+                                let url = format!(
+                                    "https://assetdelivery.roblox.com/v1/asset/?assetversionid={id}&serverplaceid={place}&scriptinsert=1&clientinsert=0"
+                                );
+                                let cookie = d.cookie_value();
+                                match rustudio_account::web::web_http::rbx_fetch("GET", &url, Some(&cookie), None, None, None).await {
+                                    Ok(r) if (200..300).contains(&r.status) => Ok(r.bytes),
+                                    Ok(r) => Err(format!("HTTP {}", r.status)),
+                                    Err(e) => Err(e.to_string()),
+                                }
+                            } else {
+                                Err("HTTP 401 (Unauthorized)".to_string())
+                            }
+                        } else if let Some(b) = rustudio_core::studio_vfs::read_rbx_asset(id) {
+                            Ok(b.as_ref().clone())
+                        } else if let Some(d) = downloader {
+                            match d.download_asset_async(id, None).await {
+                                Ok(b) => {
+                                    rustudio_core::studio_vfs::insert_rbx_asset(id, std::sync::Arc::new(b.clone()));
+                                    Ok(b)
+                                }
+                                Err(_) => match rustudio_account::api::public_asset_async(id).await {
+                                    Ok(b) => {
+                                        rustudio_core::studio_vfs::insert_rbx_asset(id, std::sync::Arc::new(b.clone()));
+                                        Ok(b)
+                                    }
+                                    Err(e) => Err(studio_asset_error(id, &e.to_string())),
+                                },
+                            }
+                        } else {
+                            match rustudio_account::api::public_asset_async(id).await {
+                                Ok(b) => {
+                                    rustudio_core::studio_vfs::insert_rbx_asset(id, std::sync::Arc::new(b.clone()));
+                                    Ok(b)
+                                }
+                                Err(e) => Err(studio_asset_error(id, &e.to_string())),
+                            }
+                        };
+                        res.map(|bytes| Reply::Asset(bytes, id))
+                    }
+                    WebRead::JsonUrl(url, authed) => {
+                        let cookie = if authed {
+                            downloader.as_ref().map(|d| d.cookie_value())
+                        } else {
+                            None
+                        };
+                        match rustudio_account::web::web_http::rbx_fetch("GET", &url, cookie.as_deref(), None, None, None).await {
+                            Ok(r) if (200..300).contains(&r.status) => Ok(Reply::Json(r.text())),
+                            Ok(r) => Err(format!("HTTP {}", r.status)),
+                            Err(e) => Err(e.to_string()),
+                        }
+                    }
+                };
+                let _ = tx.send(response);
+            });
+            Ok(token)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
         let asset = matches!(name.as_str(), "LoadAsset"|"LoadAssetAsync"|"LoadAssetVersion");
         if asset && world(lua).is_ok_and(|w| w.side == Side::Client) { return Err(rt_err(if name=="LoadAssetAsync" {"LoadAssetAsync cannot be used to load assets from the client"} else {"InsertService cannot be used to load assets from the client"})); }
         let id = if asset { Some(a.get::<u64>(1)?) } else { None };
@@ -96,6 +228,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             let _=tx.send(response);
         });
         Ok(token)
+        }
     })?;
     lua.globals().set("__ac_web_begin",crate::cmeta::wrap(lua,begin,false)?)?;
     let poll = lua.create_function(|lua,id:u64| {

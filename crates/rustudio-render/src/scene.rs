@@ -472,13 +472,13 @@ pub struct Scene {
     pub index: rustc_hash::FxHashMap<Ref, usize>,
     /// Bounding sphere per part (centre, radius), parallel to `parts`.
     pub bounds: Vec<Vec4>,
-    is_part: HashMap<Ustr, bool>,
+    is_part: rustc_hash::FxHashMap<Ustr, bool>,
     /// Instance → parts whose look depends on it.
-    owners: HashMap<Ref, Vec<Ref>>,
+    owners: rustc_hash::FxHashMap<Ref, Vec<Ref>>,
     /// Instance → parts whose drawing also follows its CFrame (a subset
     /// of `owners`, `ScenePart::motion_deps`): only these are re-read when
     /// it moves.
-    motion_owners: HashMap<Ref, Vec<Ref>>,
+    motion_owners: rustc_hash::FxHashMap<Ref, Vec<Ref>>,
     changes: SceneChanges,
     /// The voxel terrain needs re-meshing.
     pub terrain_dirty: bool,
@@ -488,6 +488,11 @@ pub struct Scene {
     /// ViewportFrame's parts only in the frame, wherever it is (a SurfaceGui
     /// on a Workspace part too).
     vf_roots: Option<HashSet<Ref>>,
+    /// Reusable scratch sets for `Scene::apply`.
+    scratch_full: rustc_hash::FxHashSet<Ref>,
+    scratch_moved: rustc_hash::FxHashSet<Ref>,
+    scratch_restyled: rustc_hash::FxHashSet<Ref>,
+    scratch_retinted: rustc_hash::FxHashSet<Ref>,
 }
 
 /// A colour channel in linear light the way Studio's shaders take it:
@@ -707,21 +712,101 @@ impl Scene {
         true
     }
 
-    /// Applies journal marks: re-reads only the parts they touch.
+/// BasePart properties that never affect rendering (`part_draw` does not read
+/// them): skipping them avoids rebuilding draws on physics velocity/seat writes.
+fn non_visual_part_prop(name: &str) -> bool {
+    matches!(
+        name,
+        "AssemblyLinearVelocity"
+            | "AssemblyAngularVelocity"
+            | "Velocity"
+            | "RotVelocity"
+            | "Anchored"
+            | "CanCollide"
+            | "CanTouch"
+            | "CanQuery"
+            | "CollisionGroup"
+            | "CollisionGroupId"
+            | "Massless"
+            | "CustomPhysicalProperties"
+            | "RootPriority"
+            | "AudioCanCollide"
+            | "EnableFluidForces"
+            | "Locked"
+            | "Archivable"
+            | "Tags"
+            | "Attributes"
+            | "AttributesSerialize"
+            | "Throttle"
+            | "Steer"
+            | "ThrottleFloat"
+            | "SteerFloat"
+            | "MaxSpeed"
+            | "Torque"
+            | "TurnSpeed"
+            | "Disabled"
+            | "Occupant"
+            | "HeadsUpDisplay"
+            | "NetworkOwner"
+            | "Transform"
+            | "Text"
+            | "Value"
+            | "Health"
+            | "MaxHealth"
+            | "WalkSpeed"
+            | "JumpPower"
+            | "MoveDirection"
+            | "TimePosition"
+    )
+}
+
+/// Child classes whose addition/reparenting can change how their parent BasePart
+/// is drawn (`part_draw`).
+fn affects_parent_draw(class: &str) -> bool {
+    matches!(
+        class,
+        "Decal"
+            | "Texture"
+            | "SurfaceAppearance"
+            | "SpecialMesh"
+            | "BlockMesh"
+            | "CylinderMesh"
+            | "FileMesh"
+            | "DataModelMesh"
+            | "CharacterMesh"
+            | "WrapLayer"
+            | "WrapTarget"
+            | "Shirt"
+            | "Pants"
+            | "ShirtGraphic"
+            | "BodyColors"
+            | "Bone"
+            | "FaceControls"
+            | "Humanoid"
+            | "Highlight"
+    )
+}
+
+/// Applies journal marks: re-reads only the parts they touch.
     fn apply(&mut self, doc: &Document, marks: &[doc::Mark]) {
         let root = Self::root(doc);
         if root.is_none() && self.vf_roots.is_none() {
             return;
         }
-        let mut full: std::collections::HashSet<Ref> = Default::default();
-        let mut moved: std::collections::HashSet<Ref> = Default::default();
-        let mut restyled: std::collections::HashSet<Ref> = Default::default();
+        let mut full = std::mem::take(&mut self.scratch_full);
+        let mut moved = std::mem::take(&mut self.scratch_moved);
+        let mut restyled = std::mem::take(&mut self.scratch_restyled);
         // Parts whose SurfaceAppearance Color changed: only the tint is re-read.
-        let mut retinted: std::collections::HashSet<Ref> = Default::default();
+        let mut retinted = std::mem::take(&mut self.scratch_retinted);
+        full.clear();
+        moved.clear();
+        restyled.clear();
+        retinted.clear();
         // Parts skinned to (or wearing garments fitted over) something that
         // moved: only their skinned copies are posed again (`reposed`).
         let mut reposed: std::collections::HashSet<Ref> = Default::default();
-        let cframe = rbx_dom_weak::ustr("CFrame");
+        static CFRAME_KEY: std::sync::OnceLock<rbx_dom_weak::Ustr> = std::sync::OnceLock::new();
+        let cframe = *CFRAME_KEY.get_or_init(|| rbx_dom_weak::ustr("CFrame"));
         // A Bone / joint / FaceControls added, removed, renamed or re-pointed
         // in a rigged model: skinned parts look their Bones up again and are
         // redrawn (`rigged`: models found rigged or not, this call).
@@ -751,10 +836,11 @@ impl Scene {
                     self.terrain_dirty = true;
                 }
                 doc::Mark::Prop(r, name) => {
-                    if matches!(name.as_str(), "Name" | "Part0" | "Part1" | "Enabled" | "C0" | "C1" | "Attachment0" | "Attachment1")
+                    let ns = name.as_str();
+                    if matches!(ns, "Name" | "Part0" | "Part1" | "Enabled" | "C0" | "C1" | "Attachment0" | "Attachment1")
                         && doc.class_of(r).is_some_and(|c| crate::skin::rig_class(&c))
                     {
-                        if matches!(name.as_str(), "C0" | "C1") {
+                        if matches!(ns, "C0" | "C1") {
                             if let Some(model) = doc.dom.get_by_ref(r).and_then(|j| doc.dom.get_by_ref(j.parent())).map(|p| p.parent()) {
                                 rig_posed.insert(model);
                             }
@@ -762,19 +848,22 @@ impl Scene {
                             rig = self.rig_relevant(doc, r, &mut rigged);
                         }
                     }
-                    if inert_prop(name.as_str()) {
+                    if inert_prop(ns) {
                         continue;
                     }
                     if self.index.contains_key(&r) {
                         if name == cframe {
                             moved.insert(r);
-                        } else if style_prop(name.as_str()) {
+                        } else if style_prop(ns) {
                             restyled.insert(r);
-                        } else {
+                        } else if !Self::non_visual_part_prop(ns) {
                             why[0] += 1;
                             full.insert(r);
                         }
-                    } else if doc.class_of(r).is_some_and(|c| self.is_part_class(c)) {
+                    } else if name != cframe
+                        && !Self::non_visual_part_prop(ns)
+                        && doc.class_of(r).is_some_and(|c| self.is_part_class(c))
+                    {
                         why[0] += 1;
                         full.insert(r);
                     }
@@ -795,7 +884,7 @@ impl Scene {
                     if let Some(o) = self.owners.get(&r).filter(|_| name != cframe) {
                         // A SurfaceAppearance's Color is instance data in Studio
                         // (a per-frame tint re-reads no textures or meshes).
-                        if name.as_str() == "Color" && doc.class_of(r).is_some_and(|c| c == "SurfaceAppearance") {
+                        if ns == "Color" && doc.class_of(r).is_some_and(|c| c == "SurfaceAppearance") {
                             retinted.extend(o.iter().copied());
                         } else {
                             why[1] += o.len() as u64;
@@ -821,13 +910,13 @@ impl Scene {
                     }
                     // A new decal / mesh / clothing item changes its parent part
                     // or the body parts beside it.
-                    if let Some(parent) = doc.dom.get_by_ref(r).map(|i| i.parent()) {
-                        if self.index.contains_key(&parent) {
+                    if let Some(inst) = doc.dom.get_by_ref(r) {
+                        let parent = inst.parent();
+                        let cls = inst.class.as_str();
+                        if self.index.contains_key(&parent) && Self::affects_parent_draw(cls) {
                             full.insert(parent);
                         }
-                        let clothing = doc.class_of(r).is_some_and(|c| {
-                            matches!(c.as_str(), "Shirt" | "Pants" | "ShirtGraphic")
-                        });
+                        let clothing = matches!(cls, "Shirt" | "Pants" | "ShirtGraphic");
                         if clothing {
                             for c in doc
                                 .dom
@@ -910,7 +999,7 @@ impl Scene {
                 }
             }
         }
-        for r in retinted {
+        for r in retinted.drain() {
             if full.contains(&r) || restyled.contains(&r) {
                 continue;
             }
@@ -922,7 +1011,7 @@ impl Scene {
                 self.changes.restyled.push(r);
             }
         }
-        for r in moved {
+        for r in moved.drain() {
             if full.contains(&r) {
                 continue;
             }
@@ -943,6 +1032,12 @@ impl Scene {
                 self.changes.reposed.push(r);
             }
         }
+        full.clear();
+        restyled.clear();
+        self.scratch_full = full;
+        self.scratch_moved = moved;
+        self.scratch_restyled = restyled;
+        self.scratch_retinted = retinted;
     }
 
     /// Whether a change to rig-class instance `x` can change any skinned
@@ -1834,7 +1929,7 @@ fn studio_avatar_mesh(rel: &str) -> Option<String> {
     g.get_or_insert_with(Default::default)
         .entry(rel.to_string())
         .or_insert_with(|| {
-            let bytes = std::fs::read(rustudio_core::default_scripts::studio_dir()?.join("content/avatar").join(rel)).ok()?;
+            let bytes = rustudio_core::assets::read_studio_file(&format!("content/avatar/{rel}"))?.as_ref().clone();
             let id = format!("rbxtemp://rustudio/avatar/{rel}");
             rustudio_core::assets::register_generated(&id, bytes);
             Some(id)

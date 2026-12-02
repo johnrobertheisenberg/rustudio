@@ -9,8 +9,12 @@
 use std::collections::HashMap;
 use std::sync::mpsc::Sender;
 
-use rustudio_account::cloud::{AssetUploadRequest, UploadedAsset};
-use rustudio_account::{AccountConfig, Client, CloudApi, Endpoints, Session};
+#[cfg(not(target_arch = "wasm32"))]
+use rustudio_account::cloud::AssetUploadRequest;
+use rustudio_account::cloud::UploadedAsset;
+#[cfg(not(target_arch = "wasm32"))]
+use rustudio_account::{AccountConfig, Client};
+use rustudio_account::{CloudApi, Endpoints, Session};
 use rustudio_core::assets::AssetRef;
 
 /// A creator entry in the Publish to Roblox dialog (`Me` or a Roblox Group).
@@ -103,13 +107,20 @@ fn open_session() -> Result<Session, String> {
             }
         }
     }
-    if std::env::var_os("RUSTUDIO_NO_SESSION").is_some() {
+    #[cfg(target_arch = "wasm32")]
+    {
         return Err("Sign in to your Roblox account to publish animations.".into());
     }
-    let config = AccountConfig::load().map_err(|e| e.0)?;
-    Client::open(config)
-        .map(|c| c.session.downloader())
-        .map_err(|why| why.describe())
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if std::env::var_os("RUSTUDIO_NO_SESSION").is_some() {
+            return Err("Sign in to your Roblox account to publish animations.".into());
+        }
+        let config = AccountConfig::load().map_err(|e| e.0)?;
+        Client::open(config)
+            .map(|c| c.session.downloader())
+            .map_err(|why| why.describe())
+    }
 }
 
 /// Builds the creator dropdown list: `Me (<username>)` followed by the user's groups.
@@ -119,6 +130,7 @@ pub fn fetch_creators_with(api: &CloudApi) -> Vec<PublishCreator> {
         group_id: None,
         label: format_me_label(&p.display_name, &p.name),
     }];
+    #[cfg(not(target_arch = "wasm32"))]
     if let Ok(mut groups) = api.groups() {
         groups.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
         for g in groups {
@@ -134,6 +146,16 @@ pub fn fetch_creators_with(api: &CloudApi) -> Vec<PublishCreator> {
 }
 
 /// Fetches up to 50 existing Roblox Animation assets for the signed-in user or a group.
+#[cfg(target_arch = "wasm32")]
+pub fn fetch_existing_animations_with(
+    _api: &CloudApi,
+    _group_id: Option<u64>,
+) -> Result<Vec<ExistingAnimation>, String> {
+    Err("Publishing animations is not supported on web yet.".into())
+}
+
+/// Fetches up to 50 existing Roblox Animation assets for the signed-in user or a group.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn fetch_existing_animations_with(
     api: &CloudApi,
     group_id: Option<u64>,
@@ -214,6 +236,17 @@ pub fn fetch_existing_animations_with(
 
 /// Uploads or overwrites a Roblox Animation asset and writes the uploaded
 /// `.rbxm` bytes to the local asset cache for immediate playback.
+#[cfg(target_arch = "wasm32")]
+pub fn upload_animation_with(
+    _api: &CloudApi,
+    _req: &PublishRequest,
+) -> Result<UploadedAsset, String> {
+    Err("Publishing animations is not supported on web yet.".into())
+}
+
+/// Uploads or overwrites a Roblox Animation asset and writes the uploaded
+/// `.rbxm` bytes to the local asset cache for immediate playback.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn upload_animation_with(
     api: &CloudApi,
     req: &PublishRequest,

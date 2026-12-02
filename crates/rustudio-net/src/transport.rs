@@ -131,6 +131,14 @@ impl QuicTarget {
             .next()
             .ok_or_else(|| NetError::JoinScript("no relay targets".into()))
     }
+
+    pub fn token(&self) -> [u8; 16] {
+        self.token
+    }
+
+    pub fn cert_hashes(&self) -> &[[u8; 32]] {
+        &self.cert_hashes
+    }
 }
 
 /// Accepts exactly the server certificates whose SHA-256 the join script
@@ -151,8 +159,8 @@ impl rustls::client::danger::ServerCertVerifier for PinnedCert {
         _ocsp: &[u8],
         _now: rustls::pki_types::UnixTime,
     ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        let h = ring::digest::digest(&ring::digest::SHA256, end_entity.as_ref());
-        if self.hashes.iter().any(|x| x.as_slice() == h.as_ref()) {
+        let h = crate::pure_crypto::sha256(end_entity.as_ref());
+        if self.hashes.iter().any(|x| x == &h) {
             Ok(rustls::client::danger::ServerCertVerified::assertion())
         } else {
             Err(rustls::Error::General("RCC certificate not pinned by the join script".into()))
@@ -182,38 +190,36 @@ impl rustls::client::danger::ServerCertVerifier for PinnedCert {
 /// The RbxTransport ALPN [verified: capture].
 pub const ALPN: &[u8] = b"rbx-rtcio";
 
-/// Dial the RCC through the UDMUX relay: QUIC v1, ALPN `rbx-rtcio`,
-/// TLS_AES_256_GCM_SHA384 preferred (Studio offers 0x1302 then 0x1303), the
-/// certificate pinned by `certHashes`, RUPP framing underneath. Must run in a
-/// tokio runtime. Returns the endpoint (keep it alive) and the connection.
-pub async fn connect_quic(
-    t: &QuicTarget,
-) -> Result<(quinn::Endpoint, quinn::Connection, std::sync::Arc<crate::rupp::RuppSocket>)> {
+/// Studio 0.746 ClientHello private capability extension value (`0xff00`).
+pub const RBX_TRANSPORT_CAPABILITIES: u64 = 0x000d_d3e7_50f3_0892;
+
+/// Build the TLS 1.3 `ClientConfig` for RbxTransport (certificate pinning,
+/// ALPN `rbx-rtcio`, private capability extension `0xff00`), parameterized over
+/// any `CryptoProvider` (`ring` on native, `pure_crypto::pure_provider()` on WASM).
+pub fn build_rbx_tls_config(
+    cert_hashes: Vec<[u8; 32]>,
+    provider: std::sync::Arc<rustls::crypto::CryptoProvider>,
+) -> Result<rustls::ClientConfig> {
     use std::sync::Arc;
-    let provider = rustls::crypto::ring::default_provider();
     let algs = provider.signature_verification_algorithms;
-    let mut provider = provider;
-    provider.cipher_suites = vec![
-        rustls::crypto::ring::cipher_suite::TLS13_AES_256_GCM_SHA384,
-        rustls::crypto::ring::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
-        rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256,
-    ];
-    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| NetError::Other(format!("tls: {e}")))?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(PinnedCert {
-            hashes: t.cert_hashes.clone(),
+            hashes: cert_hashes,
             algs,
         }))
         .with_no_client_auth();
     tls.alpn_protocols = vec![ALPN.to_vec()];
     // Studio 0.746 ClientHello private capability extension (capture j3).
-    tls.rbx_transport_capabilities = Some(0x000d_d3e7_50f3_0892);
-    let qc = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
-        .map_err(|e| NetError::Other(format!("quic tls: {e}")))?;
-    let mut cfg = quinn::ClientConfig::new(Arc::new(qc));
-    let mut tc = quinn::TransportConfig::default();
+    tls.rbx_transport_capabilities = Some(RBX_TRANSPORT_CAPABILITIES);
+    Ok(tls)
+}
+
+/// Build the QUIC transport parameters shared by native (`quinn`) and WASM (`quinn-proto`).
+pub fn build_transport_config() -> quinn_proto::TransportConfig {
+    let mut tc = quinn_proto::TransportConfig::default();
     // The RUPP header (31 bytes) rides inside the path MTU, so stay at the
     // QUIC minimum and don't probe for more.
     tc.initial_mtu(1200);
@@ -225,7 +231,29 @@ pub async fn connect_quic(
     tc.datagram_receive_buffer_size(Some(1 << 20));
     tc.stream_receive_window((64u32 << 20).into());
     tc.receive_window((128u32 << 20).into());
-    cfg.transport_config(Arc::new(tc));
+    tc
+}
+
+/// Dial the RCC through the UDMUX relay: QUIC v1, ALPN `rbx-rtcio`,
+/// TLS_AES_256_GCM_SHA384 preferred (Studio offers 0x1302 then 0x1303), the
+/// certificate pinned by `certHashes`, RUPP framing underneath. Must run in a
+/// tokio runtime. Returns the endpoint (keep it alive) and the connection.
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn connect_quic(
+    t: &QuicTarget,
+) -> Result<(quinn::Endpoint, quinn::Connection, std::sync::Arc<crate::rupp::RuppSocket>)> {
+    use std::sync::Arc;
+    let mut provider = rustls::crypto::ring::default_provider();
+    provider.cipher_suites = vec![
+        rustls::crypto::ring::cipher_suite::TLS13_AES_256_GCM_SHA384,
+        rustls::crypto::ring::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+        rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256,
+    ];
+    let tls = build_rbx_tls_config(t.cert_hashes.clone(), Arc::new(provider))?;
+    let qc = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
+        .map_err(|e| NetError::Other(format!("quic tls: {e}")))?;
+    let mut cfg = quinn::ClientConfig::new(Arc::new(qc));
+    cfg.transport_config(Arc::new(build_transport_config()));
 
     let sock = crate::rupp::RuppSocket::bind(t.relay, t.rcc, t.token)
         .map_err(|e| NetError::Other(format!("udp bind: {e}")))?;
@@ -251,6 +279,7 @@ pub async fn connect_quic(
 /// cert is checked against the ephemeral early public key, and the
 /// `RbxTransportSessionCrypto` layer) get filled in from the capture. It makes
 /// no network connection.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn quic_client_endpoint() -> std::io::Result<quinn::Endpoint> {
     // Install the ring provider for rustls once (idempotent; ignore "already set").
     let _ = rustls::crypto::ring::default_provider().install_default();

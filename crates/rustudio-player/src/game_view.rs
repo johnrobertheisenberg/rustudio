@@ -129,6 +129,10 @@ pub struct LookGrab {
     moving: u32,
 }
 
+#[cfg(target_arch = "wasm32")]
+static WEB_POINTER_LOCK_WANT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// Sum of raw (unaccelerated, unclamped) mouse motion this frame.
 fn raw_mouse_delta(ctx: &egui::Context) -> Option<Vec2> {
     ctx.input(|i| {
@@ -153,7 +157,31 @@ impl Game {
         if std::env::var_os("RUSTUDIO_CURSOR_LOG").is_some() {
             eprintln!("[cursor] {label} {cmd:?}");
         }
+        #[cfg(not(target_arch = "wasm32"))]
         ctx.send_viewport_cmd(cmd);
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = ctx;
+            match cmd {
+                egui::ViewportCommand::CursorGrab(egui::viewport::CursorGrab::None) => {
+                    WEB_POINTER_LOCK_WANT.store(false, std::sync::atomic::Ordering::Relaxed);
+                    rustudio_core::studio_vfs::set_pointer_lock(false);
+                }
+                egui::ViewportCommand::CursorGrab(_) => {
+                    let want = rustudio_core::rustudio_settings::pointer_lock();
+                    let prev = WEB_POINTER_LOCK_WANT.swap(want, std::sync::atomic::Ordering::Relaxed);
+                    if want != prev {
+                        rustudio_core::studio_vfs::set_pointer_lock(want);
+                    }
+                }
+                egui::ViewportCommand::CursorVisible(vis) => {
+                    if vis || rustudio_core::rustudio_settings::pointer_lock() || label.starts_with("game-cursor:") {
+                        rustudio_core::studio_vfs::set_cursor_visible(vis);
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     /// Lets a game grab go (mouse_lock::release): the cursor stays where it
@@ -361,6 +389,14 @@ impl Game {
             }
         }
         let grabbed = self.game_grab.is_some();
+        #[cfg(target_arch = "wasm32")]
+        {
+            let want_lock = grabbed && rustudio_core::rustudio_settings::pointer_lock();
+            let prev = WEB_POINTER_LOCK_WANT.swap(want_lock, std::sync::atomic::Ordering::Relaxed);
+            if want_lock != prev {
+                rustudio_core::studio_vfs::set_pointer_lock(want_lock);
+            }
+        }
         let mut fallback = false;
         if let Some(g) = self.game_grab.as_mut() {
             g.frames += 1;
@@ -618,7 +654,7 @@ impl Game {
             self.lighting.lightocc_dirty = true;
         }
         let regen = self.asset_gen != self.draws_asset_gen;
-        if regen && !layered {
+        if regen && !layered && !cfg!(target_arch = "wasm32") {
             self.lighting.lightgrid_dirty = true;
         }
         if !changes.full
@@ -800,7 +836,7 @@ impl Game {
         // Runs on the simulated clock (--fixed-dt captures) resolve all.
         let budget = (!changes.full && !rustudio_core::sim_clock::on())
             .then(|| std::time::Duration::from_secs_f32(rustudio_core::mech::DRAW_SYNC_BUDGET_MS / 1000.0));
-        let started = std::time::Instant::now();
+        let started = rustudio_core::time::Instant::now();
         let mut todo = todo.into_iter();
         while let Some(r) = todo.next() {
             if budget.is_some_and(|b| started.elapsed() >= b) {
@@ -1963,23 +1999,85 @@ impl Game {
             .doc
             .workspace()
             .and_then(|ws| self.doc.find_child(ws, "Terrain"));
+        let grid_sig = rustudio_core::terrain::Voxels::smooth_grid_bytes(&self.doc.dom)
+            .and_then(Result::ok)
+            .map(|bytes| {
+                let mut h: u64 = 0xcbf29ce484222325;
+                for &byte in bytes {
+                    h ^= byte as u64;
+                    h = h.wrapping_mul(0x100000001b3);
+                }
+                (bytes.len(), h)
+            });
         // A Terrain Editor stroke hands its voxels and touched chunks over
         // (no decode, no full compare).
         let brushed = self.terrain_brushed.take();
-        let (voxels, brushed) = match brushed {
-            Some((v, dirty, water)) => (Some(v), Some((dirty, water))),
-            None => match rustudio_core::terrain::Voxels::from_dom(&self.doc.dom) {
-                Some(Ok(v)) => (Some(v), None),
-                Some(Err(e)) => {
-                    self.warn(format!("Terrain couldn't be read: {e}"));
-                    return;
-                }
-                // A Terrain that was never drawn on has no SmoothGrid yet
-                // (every new place): it is empty terrain, which the Terrain
-                // Editor's brushes draw into. Without it they did nothing.
-                None if terrain.is_some() => (Some(rustudio_core::terrain::Voxels::empty()), None),
-                None => (None, None),
-            },
+        // Fast path across Edit ↔ Play document switches when Terrain.SmoothGrid
+        // is byte-for-byte identical to what's already decoded & uploaded to GPU:
+        // skip decoding 4.6M voxels (+40 MB WASM) and skip re-meshing chunks!
+        let reused_same_grid = brushed.is_none()
+            && terrain.is_some()
+            && self.terrain_drawn.is_some()
+            && grid_sig.is_some()
+            && self.terrain_grid_sig == grid_sig;
+        let (voxels, brushed) = if reused_same_grid {
+            let prev = self.terrain_drawn.take().unwrap();
+            let (Some(renderer), Some(_rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) else {
+                self.terrain_drawn = Some(prev);
+                return;
+            };
+            let terrain_ref = terrain.unwrap();
+            let prev_ref = prev.1;
+            let voxels = prev.2;
+            let num = |name: &str, d: f32| match self.doc.prop(terrain_ref, name) {
+                Some(Variant::Float32(f)) => f,
+                Some(Variant::Float64(f)) => f as f32,
+                _ => d,
+            };
+            let water_rgb = match self.doc.prop(terrain_ref, "WaterColor") {
+                Some(Variant::Color3(c)) => [c.r, c.g, c.b].map(|x| (x.clamp(0.0, 1.0) * 255.0).round() as u8),
+                Some(Variant::Color3uint8(c)) => [c.r, c.g, c.b],
+                _ => mech::WATER_COLOR_DEFAULT,
+            };
+            let transparency = num("WaterTransparency", mech::WATER_TRANSPARENCY_DEFAULT).clamp(0.0, 1.0);
+            let reflectance = num("WaterReflectance", mech::WATER_REFLECTANCE_DEFAULT).clamp(0.0, 1.0);
+            self.water_waves.wave_size = num("WaterWaveSize", mech::WATER_WAVE_SIZE_DEFAULT).max(0.0);
+            self.water_waves.wave_speed = num("WaterWaveSpeed", mech::WATER_WAVE_SPEED_DEFAULT).max(0.0);
+            self.water_waves.transparency = transparency;
+            let water_look_same = self.terrain_water_look == Some((water_rgb, transparency, reflectance));
+            if prev_ref == terrain_ref && water_look_same {
+                self.terrain_drawn = Some((self.doc.id, terrain_ref, voxels));
+                return;
+            }
+            if prev_ref != terrain_ref && water_look_same {
+                // Re-key the existing GPU water draw item to the new Terrain Ref
+                // (e.g. Edit <-> Play DataModel switch) without rebuilding water meshes.
+                renderer.rekey_item(prev_ref, terrain_ref);
+                self.terrain_drawn = Some((self.doc.id, terrain_ref, voxels));
+                return;
+            }
+            if prev_ref != terrain_ref {
+                renderer.remove_item(prev_ref);
+            }
+            // Fall through with empty dirty list so water mesh updates for the changed look.
+            self.terrain_drawn = Some((self.doc.id, prev_ref, rustudio_core::terrain::Voxels::empty()));
+            (Some(voxels), Some((Vec::new(), true)))
+        } else {
+            match brushed {
+                Some((v, dirty, water)) => (Some(v), Some((dirty, water))),
+                None => match rustudio_core::terrain::Voxels::from_dom(&self.doc.dom) {
+                    Some(Ok(v)) => (Some(v), None),
+                    Some(Err(e)) => {
+                        self.warn(format!("Terrain couldn't be read: {e}"));
+                        return;
+                    }
+                    // A Terrain that was never drawn on has no SmoothGrid yet
+                    // (every new place): it is empty terrain, which the Terrain
+                    // Editor's brushes draw into. Without it they did nothing.
+                    None if terrain.is_some() => (Some(rustudio_core::terrain::Voxels::empty()), None),
+                    None => (None, None),
+                },
+            }
         };
         let (Some(renderer), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref())
         else {
@@ -1991,34 +2089,38 @@ impl Game {
             if let Some((_, old, _)) = self.terrain_drawn.take() {
                 renderer.remove_item(old);
             }
+            self.terrain_grid_sig = None;
             self.terrain_tris = 0;
             return;
         };
+        self.terrain_grid_sig = grid_sig;
         let _p = rustudio_core::bench::scope("terrain_remesh");
-        // Another place (or Terrain): start over.
-        let same = self
-            .terrain_drawn
-            .as_ref()
-            .is_some_and(|(id, r, _)| *id == self.doc.id && *r == terrain);
-        if !same {
-            renderer.clear_terrain();
-            if let Some((_, old, _)) = self.terrain_drawn.take() {
-                renderer.remove_item(old);
-            }
-            self.terrain_grass_chunks.clear();
-            self.terrain_grass_built.clear();
-        }
-        let old = self.terrain_drawn.take().map(|(_, _, v)| v);
         let use2022 = scene::use_2022_materials(&self.doc);
         rustudio_core::terrain::set_use2022(use2022);
+        // Reuse unchanged GPU terrain chunks across Edit ↔ Play document switches
+        // (`dirty_chunks` diffs voxel chunks and removes missing ones); only
+        // replace the water draw item when the Terrain referent changed.
+        let prev = self.terrain_drawn.take();
+        let same = prev
+            .as_ref()
+            .is_some_and(|(id, r, _)| *id == self.doc.id && *r == terrain);
+        let prev_ref = prev.as_ref().map(|(_, r, _)| *r);
+        let ref_changed = prev_ref.is_some_and(|r| r != terrain);
+        if let Some(old_r) = prev_ref.filter(|r| *r != terrain) {
+            renderer.remove_item(old_r);
+        }
+        let old = prev.map(|(_, _, v)| v);
         let cube = |m: u8| rustudio_core::terrain_mat::material(m, use2022).is_some_and(|t| t.cube);
         let dirty = match &brushed {
             Some((d, _)) => d.clone(),
             None => rustudio_core::terrain::dirty_chunks(old.as_ref(), &voxels),
         };
         // Meshed a batch at a time on several threads, applied in order.
+        // On single-threaded wasm32, mesh 1 chunk at a time to avoid a huge
+        // 256-chunk vertex staging spike in WASM linear memory.
+        let batch_size = if cfg!(target_arch = "wasm32") { 1 } else { 256 };
         let meshed = dirty
-            .chunks(256)
+            .chunks(batch_size)
             .flat_map(|batch| batch.iter().zip(rustudio_core::terrain::chunk_triangles_many(&voxels, batch, &cube)));
         for (key, verts) in meshed {
             if rustudio_core::terrain::chunk_has_grass_top(&verts) {
@@ -2055,6 +2157,7 @@ impl Game {
         self.water_waves.wave_speed = num("WaterWaveSpeed", mech::WATER_WAVE_SPEED_DEFAULT).max(0.0);
         self.water_waves.transparency = transparency;
         let water_dirty = water_dirty
+            || ref_changed
             || self.terrain_water_look != Some((water_rgb, transparency, reflectance))
             || renderer.item_draws(terrain).is_none();
         self.terrain_water_look = Some((water_rgb, transparency, reflectance));
@@ -2362,22 +2465,43 @@ impl Game {
         }
         // Decoration sways in Edit mode too, even when input is idle.
         if !self.terrain_grass_built.is_empty() && (rustudio_core::rustudio_settings::performance_choice("idle") == 0 || self.is_playing()) {
+            #[cfg(target_arch = "wasm32")]
+            ctx.request_repaint();
+            #[cfg(not(target_arch = "wasm32"))]
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
     }
 
     fn quality_profile(&self) -> Option<rustudio_render::quality::Profile> {
-        if self.is_playing() {
+        let mut prof = if self.is_playing() {
             if let Some(level) = rustudio_engine::gui::share().saved_quality {
-                return match level {
-                    0 => Some(self.automatic_quality.profile()),
-                    1..=9 => Some(rustudio_render::quality::Profile::at(level * 2)),
-                    _ => Some(rustudio_render::quality::Profile::at(21)),
-                };
+                Some(match level {
+                    0 => self.automatic_quality.profile(),
+                    1..=9 => rustudio_render::quality::Profile::at(level * 2),
+                    _ => rustudio_render::quality::Profile::at(21),
+                })
+            } else {
+                (rustudio_core::rustudio_settings::performance_value("quality") == "automatic")
+                    .then(|| self.automatic_quality.profile())
             }
+        } else {
+            (rustudio_core::rustudio_settings::performance_value("quality") == "automatic")
+                .then(|| self.automatic_quality.profile())
+        };
+        // On WASM:
+        // - Mobile caps automatic quality at level 3 to stay under iOS Safari's
+        //   per-tab Jetsam memory limit.
+        // - Desktop web caps automatic quality at level 13 so Automatic never
+        //   oscillates across the MSAA (L17/18) or SSAO (L20) tiers, which
+        //   trigger full-screen target reallocations and shader recompiles on
+        //   WebGL2/WebGPU every ~10 seconds.
+        #[cfg(target_arch = "wasm32")]
+        {
+            let cap = if rustudio_core::rustudio_settings::mobile_ui() { 3 } else { 13 };
+            let lvl = prof.map_or(cap, |p| p.level().min(cap));
+            prof = Some(rustudio_render::quality::Profile::at(lvl));
         }
-        (rustudio_core::rustudio_settings::performance_value("quality") == "automatic")
-            .then(|| self.automatic_quality.profile())
+        prof
     }
 
     pub fn draw_world(
@@ -2387,10 +2511,10 @@ impl Game {
         rect: Rect,
         mut lines: Vec<LineVertex>,
         overlay: &[PartDraw],
-        started: std::time::Instant,
+        started: rustudio_core::time::Instant,
     ) {
         let playing = self.is_playing();
-        let quality_start = self.quality_profile().map(|_| std::time::Instant::now());
+        let quality_start = self.quality_profile().map(|_| rustudio_core::time::Instant::now());
         if let Some(now) = quality_start {
             let gpu_ms = rustudio_render::gpu_timing::last_scene_ms();
             if let Some((last, was_playing)) = self.quality_frame_at.replace((now, playing)) {
@@ -2407,7 +2531,16 @@ impl Game {
         // WireframeHandleAdornments (domains/world_misc.rs).
         let (wire_lines, wire_texts) = rustudio_engine::runtime::domains::world::misc::wire_geometry(&self.doc);
         lines.extend(wire_lines.into_iter().map(|(pos, color)| LineVertex { pos, color }));
-        let ppp = ctx.pixels_per_point();
+        let mut ppp = ctx.pixels_per_point();
+        // On high-DPI mobile browsers (e.g. iPhone 3x Retina = ~2778x1284),
+        // rendering 12+ HDR/depth/postfx targets at native 3x DPR consumes
+        // ~240 MB of unified GPU memory and triggers iOS Safari WebKit Jetsam
+        // OOM kills. Cap the 3D scene target at 1.5x DPR while keeping egui HUD
+        // text & icons crisp at full native DPR.
+        #[cfg(target_arch = "wasm32")]
+        if rustudio_core::rustudio_settings::mobile_ui() && ppp > 1.25 {
+            ppp = 1.25;
+        }
         let mut size = [
             (rect.width() * ppp).round().max(1.0) as u32,
             (rect.height() * ppp).round().max(1.0) as u32,
@@ -2430,8 +2563,13 @@ impl Game {
             self.frame_lighting(rrect)
         };
         // Studio's scene environment probe (env_probe.rs): the PBR
-        // technologies' 128 px indoor reflection cube.
-        let probe = (quality.is_none_or(|p| p.detail() >= 2.0) && globals.env_spec[2] > 0.5 && std::env::var_os("RUSTUDIO_NO_ENV_PROBE").is_none()).then(|| {
+        // technologies' 128 px indoor reflection cube. Skipped on wasm32 where
+        // 6-face probe rendering + CPU raycasts stall single-threaded Playtest.
+        let probe = (!cfg!(target_arch = "wasm32")
+            && quality.is_none_or(|p| p.detail() >= 2.0)
+            && globals.env_spec[2] > 0.5
+            && std::env::var_os("RUSTUDIO_NO_ENV_PROBE").is_none())
+        .then(|| {
             let _p = rustudio_core::bench::scope("env_probe");
             let revision = self.renderer.as_ref().map_or(0, |r| r.static_gen());
             let now = rustudio_core::sim_clock::since(started).as_secs_f64();
@@ -2627,21 +2765,134 @@ impl Game {
                     }
                 }
             }
-            // (The open legacy egui menu covers the game's GUIs: they get no input.
-            // CoreScripts' SettingsHub is drawn by `gui` itself, so `gui.input` must run.)
-            if playing && !play.as_ref().is_some_and(|s| s.game.menu_open) {
-                let took = gui.input(&ctx, &resp, gui_rect);
-                if gui.wheel_sunk() {
-                    if let Some(s) = play.as_mut() {
-                        s.wheel_processed = true;
+        }
+        let touch_mode = self.touch_mode();
+        let mut real_touches: Vec<(egui::TouchId, egui::TouchPhase, Pos2)> = if touch_mode {
+            ctx.input(|i| {
+                i.events
+                    .iter()
+                    .filter_map(|e| match e {
+                        egui::Event::Touch { id, phase, pos, .. } => Some((*id, *phase, *pos)),
+                        _ => None,
+                    })
+                    .collect()
+            })
+        } else {
+            Vec::new()
+        };
+        // Safety net: if a browser dropped `touchend` (e.g. system gesture /
+        // off-canvas lift) and egui reports zero active touches and no pointer
+        // held, cleanly end any orphaned fingers so inputs can never stick.
+        if touch_mode
+            && real_touches.is_empty()
+            && self.multi_touch.has_active()
+            && ctx.input(|i| !i.any_touches() && !i.pointer.any_down())
+        {
+            for (tid, _, gpos) in self.multi_touch.active_fingers() {
+                let win_pos = egui::pos2(
+                    self.viewport_rect.min.x + gpos.x,
+                    self.viewport_rect.min.y + gpos.y + mech::GUI_TOP_INSET,
+                );
+                real_touches.push((tid, egui::TouchPhase::Cancel, win_pos));
+            }
+        }
+        let menu_open = self.play.as_ref().is_some_and(|s| s.game.menu_open);
+        // On a real touchscreen (mobile web / Android), always stay on the
+        // real multi-touch path so synthetic `pointerdown` / `pointerup` events
+        // that browsers (and eframe) fire synchronously before `touchstart`
+        // never trigger mouse-emulated `TouchEmu` ghost fingers or double-fire
+        // GUI buttons.
+        let use_multi_touch = touch_mode
+            && !menu_open
+            && (self.native_touch_mode() || !real_touches.is_empty() || self.multi_touch.has_active());
+        self.multi_touch_active_frame = use_multi_touch;
+        self.multi_touch_frame_events.clear();
+        // (The open legacy egui menu covers the game's GUIs: they get no input.
+        // CoreScripts' SettingsHub is drawn by `gui` itself, so `gui.input` must run.)
+        if playing && !menu_open {
+            let vp_layer = resp.layer_id;
+            let modal_open = ctx.memory(|m| m.top_modal_layer()).is_some();
+            let is_game_layer = |pos: Pos2| -> bool {
+                if modal_open {
+                    return false;
+                }
+                match ctx.layer_id_at(pos) {
+                    None => true,
+                    Some(l) => l == vp_layer || l.order == egui::Order::Background,
+                }
+            };
+            let took = if use_multi_touch {
+                let t = ctx.input(|i| i.time);
+                let mut gui_touches = Vec::with_capacity(real_touches.len());
+                let mut resolved = Vec::with_capacity(real_touches.len());
+                for (tid, phase, pos) in &real_touches {
+                    if matches!(phase, egui::TouchPhase::Start) && !is_game_layer(*pos) {
+                        continue;
+                    }
+                    if let Some(id) = self.multi_touch.resolve_id(*tid, *phase) {
+                        let phase_u8 = match phase {
+                            egui::TouchPhase::Start => 0u8,
+                            egui::TouchPhase::Move => 1u8,
+                            egui::TouchPhase::End | egui::TouchPhase::Cancel => 2u8,
+                        };
+                        gui_touches.push((id, phase_u8, *pos));
+                        resolved.push((*tid, *phase, *pos, id));
                     }
                 }
-                gui.keyboard(&ctx, doc);
-                gui.navigate(&ctx, doc);
-                took
+                let gui_hits = self.gui.input_touches(&ctx, gui_rect, &gui_touches);
+                let mut hit_by_id: std::collections::HashMap<u32, bool> =
+                    std::collections::HashMap::with_capacity(gui_hits.len());
+                let mut any_took = false;
+                for (id, hit) in gui_hits {
+                    hit_by_id.insert(id, hit);
+                    any_took |= hit;
+                }
+                for (tid, phase, win_pos, id) in resolved {
+                    let xy = self.view_xy(win_pos);
+                    let gpos = egui::pos2(xy[0], xy[1] - mech::GUI_TOP_INSET);
+                    let events = self.multi_touch.feed(tid, phase, gpos, t);
+                    let mut ended_gpe: Option<bool> = None;
+                    for e in events {
+                        use crate::touch::TouchEvent as T;
+                        let gpe = match &e {
+                            T::Began { id: eid, .. } => {
+                                let hit = hit_by_id.get(eid).copied().unwrap_or(false);
+                                self.touch_gpe.insert(*eid, hit);
+                                self.input_flip = crate::game::InputFlip::None;
+                                hit
+                            }
+                            T::Moved { id: eid, .. } => {
+                                self.touch_gpe.get(eid).copied().unwrap_or(false)
+                            }
+                            T::Ended { id: eid, .. } => {
+                                let was = self.touch_gpe.remove(eid).unwrap_or(false);
+                                ended_gpe = Some(was);
+                                was
+                            }
+                            _ => ended_gpe
+                                .or_else(|| self.touch_gpe.get(&id).copied())
+                                .unwrap_or_else(|| hit_by_id.get(&id).copied().unwrap_or(false)),
+                        };
+                        self.multi_touch_frame_events.push((e, gpe));
+                    }
+                }
+                any_took
             } else {
-                false
+                self.gui.input(&ctx, &resp, gui_rect)
+            };
+            if self.gui.wheel_sunk() {
+                if let Some(s) = self.play.as_mut() {
+                    s.wheel_processed = true;
+                }
             }
+            self.gui.keyboard(&ctx, &self.doc);
+            self.gui.navigate(&ctx, &self.doc);
+            took
+        } else {
+            if menu_open {
+                self.multi_touch.clear();
+            }
+            false
         }
     }
 
@@ -2768,7 +3019,7 @@ pub struct LightingState {
     /// a ~0.3 s worker thread per frame and starved the whole process).
     sky_base: Option<std::sync::Arc<SkyFaces>>,
     sky_orient: Vec3,
-    sky_turned_at: Option<std::time::Instant>,
+    sky_turned_at: Option<rustudio_core::time::Instant>,
     /// Studio's studs.dds was looked for (loaded when found).
     studs_tried: bool,
     /// Light grid (lightgrid.rs): where it is (chunks, Studio's camera
@@ -2780,7 +3031,7 @@ pub struct LightingState {
     lightgrid_key: Option<([i32; 3], u64)>,
     lightgrid_sun: [i32; 3],
     lightgrid_shown: Option<[i32; 3]>,
-    lightgrid_at: Option<std::time::Instant>,
+    lightgrid_at: Option<rustudio_core::time::Instant>,
     lightgrid_dirty: bool,
     /// Only parts moved since (refreshed every LIGHTGRID_MOVES_REFRESH_S).
     lightgrid_moves: bool,
@@ -2810,6 +3061,7 @@ pub struct LightingState {
     lightgrid_occ: Option<std::sync::Arc<rustudio_render::lightgrid::Occupancy>>,
     lightgrid_locals: Option<rustudio_render::lightgrid::LocalLights>,
     lightgrid_local_dirty: bool,
+    lightgrid_local_at: Option<rustudio_core::time::Instant>,
     #[allow(clippy::type_complexity)]
     lightgrid_local_job: Option<std::sync::mpsc::Receiver<(rustudio_render::lightgrid::LocalLights, Option<rustudio_render::lightgrid_gpu::GridUpload>, f64)>>,
     /// Parts blocking local lights (lightocc.rs): the grid last asked for
@@ -2817,7 +3069,7 @@ pub struct LightingState {
     /// last rebuild, parts changed since, and the worker filling the next.
     lightocc_origin: Option<([i32; 3], f32, u64)>,
     lightocc_shown: Option<([i32; 3], f32)>,
-    lightocc_at: Option<std::time::Instant>,
+    lightocc_at: Option<rustudio_core::time::Instant>,
     lightocc_dirty: bool,
     lightocc_job: Option<std::sync::mpsc::Receiver<rustudio_render::lightocc::OccGrid>>,
     /// Lights drawn last frame (for the self-test and bench).
@@ -2849,15 +3101,15 @@ impl Game {
         let mut imgs = Vec::new();
         for f in ["bk", "dn", "ft", "lf", "rt", "up"] {
             let id = format!("{}{f}.tex", mech::ENV_INDOOR_FACES);
-            let Some(img) = rustudio_core::assets::resolve(&id, None)
-                .and_then(|p| std::fs::read(p).ok())
+            let Some(img) = rustudio_core::assets::read_local_bytes(&id, None)
                 .and_then(|b| rustudio_core::texture::decode(&b).ok())
             else {
                 return;
             };
             imgs.push(img);
         }
-        let size = imgs.iter().map(|i| i.width.min(i.height)).min().unwrap_or(1).clamp(1, 2048);
+        let max_indoor = if cfg!(target_arch = "wasm32") { 128 } else { 2048 };
+        let size = imgs.iter().map(|i| i.width.min(i.height)).min().unwrap_or(1).clamp(1, max_indoor);
         let fit = |img: &rustudio_core::texture::Rgba| -> Vec<u8> {
             if img.width == size && img.height == size {
                 return img.pixels.clone();
@@ -2926,7 +3178,7 @@ impl Game {
             }) {
                 st.sky_turned_at = Some(rustudio_core::sim_clock::now());
                 let (tx, rx) = std::sync::mpsc::channel();
-                std::thread::spawn(move || {
+                let _ = rustudio_core::task::spawn_named("sky-turn", move || {
                     let sky = turn_sky(&base, orient);
                     let _ = tx.send(Some((base, orient, sky)));
                 });
@@ -2965,7 +3217,7 @@ impl Game {
             return;
         }
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
+        let _ = rustudio_core::task::spawn_named("sky-prepare", move || {
             let _ = tx.send(prepare_sky(&bytes, orient));
         });
         self.lighting.sky_job = Some((key, rx));
@@ -3105,9 +3357,19 @@ impl Game {
         let key = (origin, self.doc.id);
         let moved = st.lightgrid_key != Some(key);
         let since = st.lightgrid_at.map(|t| rustudio_core::sim_clock::since(t).as_secs_f32());
-        let stale = (st.lightgrid_dirty && since.is_none_or(|t| t >= mech::LIGHTGRID_REFRESH_S))
-            || (st.lightgrid_moves && since.is_none_or(|t| t >= mech::LIGHTGRID_MOVES_REFRESH_S));
-        if (moved || stale) && st.lightgrid_job.is_none() && st.lightgrid_local_job.is_none() {
+        // On single-threaded wasm32, lightgrid rebuilds run synchronously on
+        // the main thread (~200ms); throttle ALL subsequent rebuilds (including
+        // camera chunk moves) once a grid is shown, and skip move-only rebuilds
+        // so flying/playing never suffers periodic 200-350ms lag spikes.
+        let run_grid = if cfg!(target_arch = "wasm32") && st.lightgrid_shown.is_some() {
+            let ready = since.is_none_or(|t| t >= 6.0);
+            ready && (moved || st.lightgrid_dirty)
+        } else {
+            let stale = (st.lightgrid_dirty && since.is_none_or(|t| t >= mech::LIGHTGRID_REFRESH_S))
+                || (st.lightgrid_moves && since.is_none_or(|t| t >= mech::LIGHTGRID_MOVES_REFRESH_S));
+            moved || stale
+        };
+        if run_grid && st.lightgrid_job.is_none() && st.lightgrid_local_job.is_none() {
             let _b = rustudio_core::bench::scope("lightgrid");
             // The terrain's share, read again only when the grid moved or
             // the terrain changed.
@@ -3150,7 +3412,7 @@ impl Game {
                 .filter_map(|(sp, _)| {
                     let p = sp.light?;
                     let mut boxes = None;
-                    if p.kind == rustudio_render::lightgrid::Kind::Mesh {
+                    if !cfg!(target_arch = "wasm32") && p.kind == rustudio_render::lightgrid::Kind::Mesh {
                         let fid = rustudio_render::scene::enum_u32(self.doc.prop(sp.r, "CollisionFidelity"))
                             .unwrap_or(rustudio_physics::collision::FIDELITY_DEFAULT);
                         if fid != rustudio_physics::collision::FIDELITY_BOX {
@@ -3245,11 +3507,11 @@ impl Game {
             let mut prims = prims;
             // (the GPU-ready bytes are written on the job's thread too)
             let device = self.render_state.as_ref().map(|rs| rs.device.clone());
-            std::thread::spawn(move || {
+            let _ = rustudio_core::task::spawn_named("lightgrid-build", move || {
                 // (no new GPU work once the process exits; render_thread::quiesce)
                 let Some(_gpu) = rustudio_render::render_thread::gpu_work() else { return };
                 let device = device;
-                let t0 = std::time::Instant::now();
+                let t0 = rustudio_core::time::Instant::now();
                 // The hull boxes the gather didn't know, as it worked them out.
                 let mut pending = false;
                 let mut learnt: Vec<((String, u32), Vec<(Vec3, Vec3)>)> = Vec::new();
@@ -3292,10 +3554,19 @@ impl Game {
         // Lights changed, voxels didn't: re-light the boxes of the lights
         // that changed now, or the whole channel on a worker when they're big.
         // Only one job can publish a grid at a time, including a full rebuild.
-        if st.lightgrid_local_dirty && st.lightgrid_local_job.is_none() && st.lightgrid_job.is_none() {
+        // On single-threaded wasm32, worker jobs run synchronously on the main
+        // thread, so throttle repeated local light updates to avoid per-frame
+        // hitches from moving/animated lights.
+        let local_ready = if cfg!(target_arch = "wasm32") {
+            st.lightgrid_local_at.is_none_or(|t| rustudio_core::sim_clock::since(t).as_secs_f32() >= 0.25)
+        } else {
+            true
+        };
+        if st.lightgrid_local_dirty && local_ready && st.lightgrid_local_job.is_none() && st.lightgrid_job.is_none() {
             if let (Some(occ), Some(locals)) = (st.lightgrid_occ.clone(), st.lightgrid_locals.as_mut()) {
                 if Some(locals.origin) == st.lightgrid_shown {
                     let _b = rustudio_core::bench::scope("lightgrid_local");
+                    st.lightgrid_local_at = Some(rustudio_core::sim_clock::now());
                     match locals.update(&occ, &st.lightgrid_lights, mech::LIGHTGRID_LOCAL_PATCH_MAX) {
                         Ok(patches) => {
                             if let (Some(renderer), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) {
@@ -3310,10 +3581,10 @@ impl Game {
                             let mut locals = st.lightgrid_locals.take().expect("locals");
                             let device = self.render_state.as_ref().map(|rs| rs.device.clone());
                             let (tx, rx) = std::sync::mpsc::channel();
-                            std::thread::spawn(move || {
+                            let _ = rustudio_core::task::spawn_named("lightgrid-build", move || {
                                 let Some(_gpu) = rustudio_render::render_thread::gpu_work() else { return };
                                 let device = device;
-                                let t0 = std::time::Instant::now();
+                                let t0 = rustudio_core::time::Instant::now();
                                 let patches = locals.update(&occ, &lights, usize::MAX).unwrap_or_default();
                                 let upload = device.map(|d| rustudio_render::lightgrid_gpu::GridUpload::of_patches(&d, &patches));
                                 let _ = tx.send((locals, upload, t0.elapsed().as_secs_f64() * 1e3));
@@ -3360,11 +3631,21 @@ impl Game {
         let origin = rustudio_render::lightocc::origin_for(self.cam.pos, self.cam.forward(), voxel);
         let key = (origin, voxel, self.doc.id);
         let moved = st.lightocc_origin != Some(key);
-        let stale = st.lightocc_dirty
-            && st
-                .lightocc_at
-                .is_none_or(|t| rustudio_core::sim_clock::since(t).as_secs_f32() >= mech::LIGHTOCC_REFRESH_S);
-        if (moved || stale) && st.lightocc_job.is_none() {
+        let occ_refresh_s = if cfg!(target_arch = "wasm32") {
+            4.0
+        } else {
+            mech::LIGHTOCC_REFRESH_S
+        };
+        let occ_ready = st
+            .lightocc_at
+            .is_none_or(|t| rustudio_core::sim_clock::since(t).as_secs_f32() >= occ_refresh_s);
+        let stale = st.lightocc_dirty && occ_ready;
+        let run_occ = if cfg!(target_arch = "wasm32") {
+            st.lightocc_shown.is_none() || ((moved || stale) && occ_ready)
+        } else {
+            moved || stale
+        };
+        if run_occ && st.lightocc_job.is_none() {
             let _b = rustudio_core::bench::scope("lightocc");
             let hosts = st.lights.hosts(&mut self.doc);
             let (lo, hi) = rustudio_render::lightocc::Gathered::bounds(origin, voxel);
@@ -3394,7 +3675,7 @@ impl Game {
             }
             let gathered = rustudio_render::lightocc::Gathered { origin, voxel, solids };
             let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
+            let _ = rustudio_core::task::spawn_named("lightgrid-build", move || {
                 let _ = tx.send(rustudio_render::lightocc::fill(gathered));
             });
             st.lightocc_job = Some(rx);
@@ -3415,19 +3696,14 @@ impl Game {
         if std::mem::replace(&mut self.lighting.studs_tried, true) {
             return;
         }
-        let Some(dir) = rustudio_core::default_scripts::studio_dir() else {
+        let Some(bytes) = rustudio_core::assets::read_studio_file("PlatformContent/pc/textures/studs.dds") else {
             return;
         };
-        let path = dir.join("PlatformContent/pc/textures/studs.dds");
-        let img = match std::fs::read(&path)
-            .map_err(|e| e.to_string())
-            .and_then(|b| rustudio_core::texture::decode(&b))
-        {
+        let img = match rustudio_core::texture::decode(&bytes) {
             Ok(img) => img,
             Err(e) => {
                 self.warn(format!(
-                    "Legacy surfaces drawn smooth: {}: {e}",
-                    path.display()
+                    "Legacy surfaces drawn smooth: PlatformContent/pc/textures/studs.dds: {e}"
                 ));
                 return;
             }
@@ -3783,12 +4059,18 @@ fn sky_faces_of(bytes: &[std::sync::Arc<Vec<u8>>]) -> Option<SkyFaces> {
         imgs.push(rustudio_core::texture::decode(b).ok()?);
     }
         // All faces square at the smallest face's size.
+        // Cap on wasm32 (256px mobile = 2 MB, 512px desktop = 8 MB vs 32 MB cubemap VRAM).
+        let max_sky = if cfg!(target_arch = "wasm32") {
+            if rustudio_core::rustudio_settings::mobile_ui() { 256 } else { 512 }
+        } else {
+            2048
+        };
         let size = imgs
             .iter()
             .map(|i| i.width.min(i.height))
             .min()
             .unwrap_or(1)
-            .clamp(1, 2048);
+            .clamp(1, max_sky);
         let fit = |img: &rustudio_core::texture::Rgba| -> Vec<u8> {
             if img.width == size && img.height == size {
                 return img.pixels.clone();
@@ -3947,7 +4229,7 @@ pub fn wheel_notches(ctx: &egui::Context) -> f32 {
 }
 
 impl Game {
-    pub fn player_viewport(&mut self, ui: &mut egui::Ui, started: std::time::Instant) {
+    pub fn player_viewport(&mut self, ui: &mut egui::Ui, started: rustudio_core::time::Instant) {
         let rect = ui.available_rect_before_wrap();
         self.viewport_rect = rect;
         let ctx = ui.ctx().clone();

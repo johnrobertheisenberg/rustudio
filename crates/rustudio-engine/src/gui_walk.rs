@@ -3,7 +3,7 @@
 use egui::epaint::TextShape;
 use egui::text::{Fonts, LayoutJob, TextFormat};
 use egui::{FontId, Shape, Stroke};
-use std::time::{Duration, Instant};
+use rustudio_core::time::{Duration, Instant};
 
 use super::*;
 use rustudio_core::mech;
@@ -193,7 +193,7 @@ impl TextFitCache {
                 if self.probe_fonts.is_some() {
                     self.probe_building = None;
                 }
-            } else if self.budgeted {
+            } else if self.budgeted && !cfg!(target_arch = "wasm32") {
                 // (made off the main thread; fitting waits for it like text
                 // over the frame's budget does)
                 let (options, definitions) = ctx.fonts(|f| (f.options().clone(), f.definitions().clone()));
@@ -2253,7 +2253,11 @@ impl Walk<'_, '_> {
             text_class && enum_u32(d.prop(s, "ApplyStrokeMode")).unwrap_or(0) == 0
         });
         let border_stroke = stroke.filter(|_| !stroke_on_text).and_then(|s| {
-            let th = num(d, s, "Thickness", 1.0) * me.scale;
+            let th = if enum_u32(d.prop(s, "StrokeSizingMode")).unwrap_or(0) == 1 {
+                num(d, s, "Thickness", 0.05) * rect.width().min(rect.height()).max(0.0)
+            } else {
+                num(d, s, "Thickness", 1.0) * me.scale
+            };
             let st = num(d, s, "Transparency", 0.0);
             (th > 0.0 && st < 1.0).then_some((s, th, st))
         });
@@ -3330,7 +3334,11 @@ impl Walk<'_, '_> {
             ));
         }
         if let Some(s) = ui_stroke {
-            let th = num(d, s, "Thickness", 1.0) * me.scale;
+            let th = if enum_u32(d.prop(s, "StrokeSizingMode")).unwrap_or(0) == 1 {
+                num(d, s, "Thickness", 0.05) * box_rect.width().min(box_rect.height()).max(0.0)
+            } else {
+                num(d, s, "Thickness", 1.0) * me.scale
+            };
             let st = num(d, s, "Transparency", 0.0);
             if th > 0.0 && st < 1.0 {
                 outline = Some((

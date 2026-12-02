@@ -982,8 +982,17 @@ fn joint_pose_moves(
         if posed.contains(&a) || posed.contains(&b) || anchored(d, a) && anchored(d, b) {
             continue;
         }
-        if let Some(seeds) = arrived.and_then(|t| arrival_seeds(d, g, edits, t, a)) {
-            pose_walk(d, g, edits, seeds, arrived, &mut posed, &mut writes);
+        if let Some(t) = arrived {
+            if let Some(seeds) = arrival_seeds(d, g, edits, t, a) {
+                pose_walk(d, g, edits, seeds, arrived, &mut posed, &mut writes);
+            } else if !g.grounded(d, a) {
+                // Replication already delivers server-posed CFrames for every
+                // part; grounded (anchored) assemblies don't move locally on
+                // the client, so avoid walking and re-sorting huge welded maps
+                // when an arriving part is anchored or has multiple boundaries.
+                let roots = vec![g.root(d, a)];
+                pose_walk(d, g, edits, roots, None, &mut posed, &mut writes);
+            }
             continue;
         }
         // The sender already posed what it replicated: when the arriving
@@ -1185,8 +1194,39 @@ pub(crate) fn joint_property_moves(
     name: &str,
     old: Option<&Variant>,
 ) -> Vec<(Ref, Xform)> {
+    joint_property_moves_opts(d, r, name, old, None)
+}
+
+pub(crate) fn joint_property_moves_opts(
+    d: &Document,
+    r: Ref,
+    name: &str,
+    old: Option<&Variant>,
+    arrived_part: Option<Ref>,
+) -> Vec<(Ref, Xform)> {
     if !in_workspace(d, r) || name == "Anchored" && anchored(d, r) {
         return Vec::new();
+    }
+    // Fast-path before updating the joint graph: when a single joint property
+    // changes (e.g. pending replication refs resolving Part0/Part1 on static
+    // welded map geometry), skip `with_graph` whenever the joint cannot pose
+    // anything (disabled, incomplete, outside Workspace, or both parts Anchored).
+    if name != "Anchored" {
+        if !boolp(d, r, "Enabled", true) {
+            return Vec::new();
+        }
+        let (Some(a), Some(b)) = (refp(d, r, "Part0"), refp(d, r, "Part1")) else {
+            return Vec::new();
+        };
+        if a == b
+            || !is_part(d, a)
+            || !is_part(d, b)
+            || (anchored(d, a) && anchored(d, b))
+            || !in_workspace(d, a)
+            || !in_workspace(d, b)
+        {
+            return Vec::new();
+        }
     }
     with_graph(d, |g| {
         let edits = if name == "Anchored" {
@@ -1204,7 +1244,8 @@ pub(crate) fn joint_property_moves(
             };
             HashMap::from([(r, edit)])
         };
-        joint_pose_moves(d, g, &edits, None)
+        let arrived: Option<HashSet<Ref>> = arrived_part.map(|p| HashSet::from([p]));
+        joint_pose_moves(d, g, &edits, arrived.as_ref())
     })
 }
 

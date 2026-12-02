@@ -77,21 +77,24 @@ impl Game {
                 items.push((n as u32 + 1, label, name.to_string(), None));
             }
         }
-        let want: Vec<u64> = items.iter().filter_map(|i| i.3).filter(|id| !w.asked.contains(id)).collect();
-        if !want.is_empty() {
-            w.asked.extend(want.iter().copied());
-            let tx = w.tx.clone();
-            std::thread::spawn(move || {
-                let got = rustudio_account::characters::thumbnails(rustudio_account::characters::Thumb::Asset, &want)
-                    .unwrap_or_default();
-                for (id, bytes) in got {
-                    if let Ok(img) = image::load_from_memory(&bytes) {
-                        let img = img.thumbnail(150, 150).to_rgba8();
-                        let size = [img.width() as usize, img.height() as usize];
-                        let _ = tx.send((id, egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw())));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let want: Vec<u64> = items.iter().filter_map(|i| i.3).filter(|id| !w.asked.contains(id)).collect();
+            if !want.is_empty() {
+                w.asked.extend(want.iter().copied());
+                let tx = w.tx.clone();
+                std::thread::spawn(move || {
+                    let got = rustudio_account::characters::thumbnails(rustudio_account::characters::Thumb::Asset, &want)
+                        .unwrap_or_default();
+                    for (id, bytes) in got {
+                        if let Ok(img) = image::load_from_memory(&bytes) {
+                            let img = img.thumbnail(150, 150).to_rgba8();
+                            let size = [img.width() as usize, img.height() as usize];
+                            let _ = tx.send((id, egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw())));
+                        }
                     }
-                }
-            });
+                });
+            }
         }
 
         let center = rect.center();

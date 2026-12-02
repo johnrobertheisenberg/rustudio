@@ -3,7 +3,7 @@
 //! batches, time since the last data) so a slow join is visibly alive and a
 //! stuck one is visibly stuck.
 
-use std::time::{Duration, Instant};
+use rustudio_core::time::{Duration, Instant};
 
 use egui::{Color32, RichText};
 use rustudio_net::live::JoinStage;

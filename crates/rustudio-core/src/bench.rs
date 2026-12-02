@@ -3,7 +3,7 @@
 
 use std::cell::RefCell;
 use std::path::PathBuf;
-use std::time::Instant;
+use crate::time::Instant;
 
 thread_local! {
     static SECTIONS: RefCell<Vec<(&'static str, f64, u64)>> = const { RefCell::new(Vec::new()) };
@@ -14,17 +14,23 @@ thread_local! {
 /// the profiler records.
 pub struct Scope {
     name: &'static str,
-    t0: Instant,
+    t0: Option<Instant>,
     i0: u64,
     _prof: crate::profiler::Guard,
 }
 
 #[track_caller]
 pub fn scope(name: &'static str) -> Scope {
+    // On wasm32, skip performance.now() FFI + section accumulation unless
+    // ?perf=1 or the MicroProfiler is actively recording.
+    #[cfg(target_arch = "wasm32")]
+    let measure = crate::load_trace::web_perf() || crate::profiler::active();
+    #[cfg(not(target_arch = "wasm32"))]
+    let measure = true;
     Scope {
         name,
-        t0: Instant::now(),
-        i0: if instr_on() { instructions() } else { 0 },
+        t0: measure.then(Instant::now),
+        i0: if measure && instr_on() { instructions() } else { 0 },
         _prof: crate::profiler::scope(name, crate::profiler::Cat::Auto),
     }
 }
@@ -95,10 +101,13 @@ fn instr_note() -> Option<&'static str> {
 
 impl Drop for Scope {
     fn drop(&mut self) {
+        let Some(t0) = self.t0 else {
+            return;
+        };
         let ms = if instr_on() {
             instructions().saturating_sub(self.i0) as f64 / 1e6
         } else {
-            self.t0.elapsed().as_secs_f64() * 1000.0
+            t0.elapsed().as_secs_f64() * 1000.0
         };
         SECTIONS.with(|s| {
             let mut s = s.borrow_mut();
@@ -359,6 +368,10 @@ pub fn now() -> f64 {
 /// milliseconds, or millions of instructions under RUSTUDIO_BENCH_INSTR
 /// (work done on a helper thread, credited to the caller's section by `add`).
 pub fn measure<R>(f: impl FnOnce() -> R) -> (R, f64) {
+    #[cfg(target_arch = "wasm32")]
+    if !crate::load_trace::web_perf() && !crate::profiler::active() {
+        return (f(), 0.0);
+    }
     let (t0, i0) = (Instant::now(), if instr_on() { instructions() } else { 0 });
     let r = f();
     let v = if instr_on() {
@@ -370,6 +383,10 @@ pub fn measure<R>(f: impl FnOnce() -> R) -> (R, f64) {
 }
 
 pub fn add(name: &'static str, ms: f64, calls: u64) {
+    #[cfg(target_arch = "wasm32")]
+    if !crate::load_trace::web_perf() && !crate::profiler::active() {
+        return;
+    }
     SECTIONS.with(|s| {
         let mut s = s.borrow_mut();
         match s.iter_mut().find(|e| std::ptr::eq(e.0, name) || e.0 == name) {

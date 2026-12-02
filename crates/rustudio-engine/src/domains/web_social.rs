@@ -4,44 +4,104 @@
 use crate::runtime::*;
 use mlua::{Lua, MultiValue, Table, Value};
 use rbx_dom_weak::types::Ref;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "web_social_bulk.rs"]
 mod bulk;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "web_social_shop.rs"]
 mod shop;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "web_social_details.rs"]
 mod details;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "web_social_feedback.rs"]
 mod feedback;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "web_social_rsvp.rs"]
 mod rsvp;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "web_social_recommendation_logs.rs"]
 mod recommendation_logs;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "web_social_moderation.rs"]
 mod moderation;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "web_social_group.rs"]
 mod group;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "web_social_user.rs"]
 mod user;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "web_social_cancel_subscription.rs"]
 mod cancel_subscription;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "web_social_ads.rs"]
 mod ads;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "web_social_http.rs"]
 mod http;
+#[cfg(target_arch = "wasm32")]
+#[path = "web_social_web.rs"]
+mod web_http;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "web_social_purchase.rs"]
 mod purchase;
+#[cfg(not(target_arch = "wasm32"))]
 pub use purchase::{engine_message, is_engine_msg};
+#[cfg(target_arch = "wasm32")]
+mod purchase {
+    use mlua::{AnyUserData, Function, Lua};
+    struct HandlerConnection {
+        connected: bool,
+        disconnect: Option<Function>,
+    }
+    impl mlua::UserData for HandlerConnection {
+        fn add_fields<F: mlua::UserDataFields<Self>>(fields: &mut F) {
+            fields.add_meta_field("__type", "RBXScriptConnection");
+            fields.add_field_method_get("Connected", |_, this| Ok(this.connected));
+        }
+        fn add_methods<M: mlua::UserDataMethods<Self>>(methods: &mut M) {
+            methods.add_meta_method(mlua::MetaMethod::ToString, |_, _, ()| Ok("Connection"));
+            for name in ["Disconnect", "disconnect"] {
+                methods.add_method_mut(name, |_, this, ()| {
+                    this.connected = false;
+                    if let Some(f) = this.disconnect.take() {
+                        f.call::<()>(())?;
+                    }
+                    Ok(())
+                });
+            }
+        }
+    }
+    pub(super) fn connection(lua: &Lua, disconnect: Function) -> mlua::Result<AnyUserData> {
+        lua.create_userdata(HandlerConnection {
+            connected: true,
+            disconnect: Some(disconnect),
+        })
+    }
+}
+#[cfg(target_arch = "wasm32")]
+pub fn is_engine_msg(_args: &[Xfer]) -> bool { false }
+#[cfg(target_arch = "wasm32")]
+pub fn engine_message(_rt: &Runtime, _inst: Ref, _player: Ref, _args: &[Xfer], _map: &dyn Fn(Ref) -> Option<Ref>) {}
 #[path = "web_social_studio.rs"]
 mod studio;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "web_social_prompts.rs"]
 mod prompts;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "web_social_recommendations.rs"]
 mod recommendations;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "web_social_social_prompts.rs"]
 mod social_prompts;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "web_social_teleport.rs"]
 mod teleport;
+#[cfg(not(target_arch = "wasm32"))]
 pub const LUA_METHODS: &[(&str, &str)] = http::LUA_METHODS;
+#[cfg(target_arch = "wasm32")]
+pub const LUA_METHODS: &[(&str, &str)] = web_http::LUA_METHODS;
 
 pub const METHODS: &[(&str, &str)] = &[
     ("HideSelfView", "SocialService"),
@@ -253,6 +313,12 @@ pub fn write_acts(class: &str, key: &str) -> bool {
     false
 }
 pub fn install(lua: &Lua) -> mlua::Result<()> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        return web_http::install(lua);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
     user::install(lua)?;
     http::install(lua)?;
     user::install_service(lua)?;
@@ -270,8 +336,10 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     recommendation_logs::install(lua)?;
     cancel_subscription::install(lua)?;
     teleport::install(lua)
+    }
 }
 pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
+    #[cfg(not(target_arch = "wasm32"))]
     shop::step(lua)?;
     studio::observe_captures(lua)
 }

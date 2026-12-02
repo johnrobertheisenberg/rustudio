@@ -65,6 +65,12 @@ fn guac_policy(lua: &Lua, bundle: &str) -> Option<String> {
     fetched
 }
 
+#[cfg(target_arch = "wasm32")]
+fn fetch_guac(_bundle: &str) -> Option<String> {
+    None
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn fetch_guac(bundle: &str) -> Option<String> {
     if !bundle.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
         return None;
@@ -462,9 +468,13 @@ pub(super) fn call(lua: &Lua, owner: &str, name: &str, args: &MultiValue) -> mlu
         }
         "LoadLocalAsset" => {
             let uri = name_arg(args, name)?;
-            let path = rustudio_core::assets::resolve(&uri, None)
-                .ok_or_else(|| rt_err(format!("LoadLocalAsset: could not resolve '{uri}'")))?;
-            let bytes = std::fs::read(&path).map_err(|e| rt_err(format!("LoadLocalAsset {uri}: {e}")))?;
+            let bytes = if let Some(b) = rustudio_core::studio_vfs::read_uri(&uri) {
+                b.as_ref().clone()
+            } else {
+                let path = rustudio_core::assets::resolve(&uri, None)
+                    .ok_or_else(|| rt_err(format!("LoadLocalAsset: could not resolve '{uri}'")))?;
+                std::fs::read(&path).map_err(|e| rt_err(format!("LoadLocalAsset {uri}: {e}")))?
+            };
             let mut dom = rustudio_core::doc::Document::decode(&bytes)
                 .map_err(|e| rt_err(format!("LoadLocalAsset {uri}: {e}")))?;
             let first = dom
@@ -488,9 +498,13 @@ pub(super) fn call(lua: &Lua, owner: &str, name: &str, args: &MultiValue) -> mlu
         }
         "GetLocalFileContents" => {
             let uri = name_arg(args, name)?;
-            let path = rustudio_core::assets::resolve(&uri, None)
-                .ok_or_else(|| rt_err(format!("GetLocalFileContents: could not resolve '{uri}'")))?;
-            let bytes = std::fs::read(&path).map_err(|e| rt_err(format!("GetLocalFileContents {uri}: {e}")))?;
+            let bytes = if let Some(b) = rustudio_core::studio_vfs::read_uri(&uri) {
+                b.as_ref().clone()
+            } else {
+                let path = rustudio_core::assets::resolve(&uri, None)
+                    .ok_or_else(|| rt_err(format!("GetLocalFileContents: could not resolve '{uri}'")))?;
+                std::fs::read(&path).map_err(|e| rt_err(format!("GetLocalFileContents {uri}: {e}")))?
+            };
             Ok(MultiValue::from_iter([Value::String(lua.create_string(bytes)?)]))
         }
         "DefineFastFlag" | "DefineFastInt" | "DefineFastString" => {

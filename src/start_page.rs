@@ -17,8 +17,11 @@ use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 
 use egui::{Color32, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, Vec2};
-use rustudio_account::cloud::{fan_out, GroupInfo};
+#[cfg(not(target_arch = "wasm32"))]
+use rustudio_account::cloud::fan_out;
+use rustudio_account::cloud::GroupInfo;
 use rustudio_account::{parse_place_ref, CloudApi, CreatorKind, Experience, ExperienceSource};
+use rustudio_core::time::Instant;
 
 use crate::app::{Editor, PendingAction};
 use crate::cloud_ui::Paged;
@@ -90,7 +93,7 @@ pub struct StartPage {
     opened_custom: Option<(String, String, Result<Vec<u8>, String>)>,
     /// A template just opened: its preview is taken from the 3D view once
     /// the place has loaded (key, document, when it opened).
-    tpl_capture: Option<(String, u64, std::time::Instant)>,
+    tpl_capture: Option<(String, u64, Instant)>,
     /// A preview being saved off the UI thread: (key, the picture or why not).
     tpl_preview_rx: Option<Receiver<(String, Result<Option<PathBuf>, String>)>>,
     /// Hidden templates, the person's own and the order (templates.json).
@@ -187,7 +190,6 @@ enum Do {
 
 const CARD_W: f32 = 176.0;
 const THUMB_H: f32 = 112.0;
-const CARD_H: f32 = THUMB_H + 50.0;
 const GAP: f32 = 16.0;
 
 impl StartPage {
@@ -199,6 +201,7 @@ impl StartPage {
         Some(CloudApi::new(session, ep, None))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn spawn(
         &mut self,
         client: Option<rustudio_core::assets::SharedClient>,
@@ -209,6 +212,19 @@ impl StartPage {
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             f(Self::api(client, ep), &tx);
+            let _ = tx.send(Msg::Done);
+        });
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn spawn_async<F>(&mut self, f: F)
+    where
+        F: std::future::Future<Output = ()> + 'static,
+    {
+        self.jobs += 1;
+        let tx = self.tx.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            f.await;
             let _ = tx.send(Msg::Done);
         });
     }
@@ -341,6 +357,7 @@ impl Editor {
             }
             sp.groups = Some(Ok(cached.into_iter().map(|g| g.info()).collect()));
         }
+        #[cfg(not(target_arch = "wasm32"))]
         sp.spawn(client, ep, move |a, tx| {
             let groups = match a.ok_or_else(signed_out).and_then(|a| a.groups().map(|g| (a, g)).map_err(|e| e.0)) {
                 Ok(v) => v,
@@ -361,6 +378,34 @@ impl Editor {
                 group_cache::save(uid, &groups, &pages);
             }
         });
+        #[cfg(target_arch = "wasm32")]
+        {
+            let tx = sp.tx.clone();
+            sp.spawn_async(async move {
+                let Some(a) = StartPage::api(client, ep) else {
+                    let _ = tx.send(Msg::Groups(gen, Err(signed_out())));
+                    return;
+                };
+                let groups = match a.groups_async().await {
+                    Ok(g) => g,
+                    Err(e) => {
+                        let _ = tx.send(Msg::Groups(gen, Err(e.0)));
+                        return;
+                    }
+                };
+                let _ = tx.send(Msg::Groups(gen, Ok(groups.clone())));
+                let mut pages = Vec::with_capacity(groups.len());
+                for g in &groups {
+                    let src = ExperienceSource::Group(g.id);
+                    let r = a.experiences_page_async(src, 0, 25).await.map_err(|e| e.0);
+                    let _ = tx.send(Msg::Page(gen, src, 0, r.clone()));
+                    pages.push(r);
+                }
+                if let Some(uid) = uid {
+                    group_cache::save(uid, &groups, &pages);
+                }
+            });
+        }
         self.start_reset_list(ExperienceSource::Mine);
         self.start_reset_list(ExperienceSource::Shared);
     }
@@ -374,10 +419,22 @@ impl Editor {
         let Some(page) = self.start.lists.get_mut(&src).and_then(Paged::next_page) else { return };
         let (client, ep) = self.start_client();
         let gen = self.start.gen;
+        #[cfg(not(target_arch = "wasm32"))]
         self.start.spawn(client, ep, move |a, tx| {
             let r = a.ok_or_else(signed_out).and_then(|a| a.experiences_page(src, page, 25).map_err(|e| e.0));
             let _ = tx.send(Msg::Page(gen, src, page, r));
         });
+        #[cfg(target_arch = "wasm32")]
+        {
+            let tx = self.start.tx.clone();
+            self.start.spawn_async(async move {
+                let r = match StartPage::api(client, ep) {
+                    Some(a) => a.experiences_page_async(src, page, 25).await.map_err(|e| e.0),
+                    None => Err(signed_out()),
+                };
+                let _ = tx.send(Msg::Page(gen, src, page, r));
+            });
+        }
     }
 
     fn start_icons(&mut self, ids: Vec<u64>) {
@@ -386,6 +443,7 @@ impl Editor {
             return;
         }
         let (client, ep) = self.start_client();
+        #[cfg(not(target_arch = "wasm32"))]
         self.start.spawn(client, ep, move |a, tx| {
             let Some(a) = a else { return };
             let Ok(urls) = a.icon_urls(&ids) else { return };
@@ -397,6 +455,21 @@ impl Editor {
                 let _ = tx.send(Msg::Icon(id, egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw())));
             }
         });
+        #[cfg(target_arch = "wasm32")]
+        {
+            let tx = self.start.tx.clone();
+            self.start.spawn_async(async move {
+                let Some(a) = StartPage::api(client, ep) else { return };
+                let Ok(urls) = a.icon_urls_async(&ids).await else { return };
+                for (id, url) in urls {
+                    let Ok(bytes) = a.image_async(&url).await else { continue };
+                    let Ok(img) = image::load_from_memory(&bytes) else { continue };
+                    let img = img.thumbnail(150, 150).to_rgba8();
+                    let size = [img.width() as usize, img.height() as usize];
+                    let _ = tx.send(Msg::Icon(id, egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw())));
+                }
+            });
+        }
     }
 
     /// Studio's template list and the templates' icons: both public, so
@@ -408,6 +481,7 @@ impl Editor {
         for u in &known {
             self.start.icons_asked.insert(*u);
         }
+        #[cfg(not(target_arch = "wasm32"))]
         self.start.spawn(None, ep.clone(), move |_, tx| {
             let list = templates::fetch_list(&ep.develop);
             let mut ids = known.clone();
@@ -422,6 +496,24 @@ impl Editor {
                 let _ = tx.send(Msg::Icon(id, egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw())));
             }
         });
+        #[cfg(target_arch = "wasm32")]
+        {
+            let tx = self.start.tx.clone();
+            self.start.spawn_async(async move {
+                let list = templates::fetch_list_async(&ep.develop).await;
+                let mut ids = known.clone();
+                if let Ok(l) = &list {
+                    ids.extend(l.iter().map(|t| t.universe_id).filter(|u| !known.contains(u)));
+                }
+                let _ = tx.send(Msg::Templates(list));
+                for (id, png) in templates::fetch_icons_async(&ep.thumbnails, &ids).await {
+                    let Ok(img) = image::load_from_memory(&png) else { continue };
+                    let img = img.thumbnail(256, 256).to_rgba8();
+                    let size = [img.width() as usize, img.height() as usize];
+                    let _ = tx.send(Msg::Icon(id, egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw())));
+                }
+            });
+        }
     }
 
     /// Opens a template as Studio does: its place file (downloaded with the
@@ -432,10 +524,20 @@ impl Editor {
         }
         self.start.opening = Some(t.name.clone());
         let (client, ep) = self.start_client();
+        #[cfg(not(target_arch = "wasm32"))]
         self.start.spawn(client, ep, move |a, tx| {
             let r = templates::fetch_place(a.as_ref(), t.place_id);
             let _ = tx.send(Msg::TemplatePlace(t, r));
         });
+        #[cfg(target_arch = "wasm32")]
+        {
+            let tx = self.start.tx.clone();
+            self.start.spawn_async(async move {
+                let api = StartPage::api(client, ep);
+                let r = templates::fetch_place_async(api.as_ref(), t.place_id).await;
+                let _ = tx.send(Msg::TemplatePlace(t, r));
+            });
+        }
     }
 
     /// A fetched template becomes the document.
@@ -468,11 +570,22 @@ impl Editor {
             return;
         }
         self.start.opening = Some(c.name.clone());
-        let (client, ep) = self.start_client();
-        self.start.spawn(client, ep, move |_, tx| {
-            let r = std::fs::read(&c.file).map_err(|e| format!("{}: {e}", c.file.display()));
-            let _ = tx.send(Msg::CustomPlace(format!("c:{}", c.id), c.name, r));
-        });
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (client, ep) = self.start_client();
+            self.start.spawn(client, ep, move |_, tx| {
+                let r = std::fs::read(&c.file).map_err(|e| format!("{}: {e}", c.file.display()));
+                let _ = tx.send(Msg::CustomPlace(format!("c:{}", c.id), c.name, r));
+            });
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = self.start.tx.send(Msg::CustomPlace(
+                format!("c:{}", c.id),
+                c.name,
+                Err("Custom local templates are not available in browser storage".into()),
+            ));
+        }
     }
 
     fn start_finish_custom(&mut self) {
@@ -480,7 +593,7 @@ impl Editor {
         match r.and_then(|b| rustudio_core::doc::Document::from_place_bytes(&b, name.clone())) {
             Ok(doc) => {
                 self.set_document(doc);
-                self.start.tpl_capture = Some((key, self.game.doc.id, std::time::Instant::now()));
+                self.start.tpl_capture = Some((key, self.game.doc.id, Instant::now()));
                 self.info(format!("New place from your {name} template"));
             }
             Err(e) => self.start.tpl_note = Some((format!("Couldn't open {name}: {e}"), true)),
@@ -492,43 +605,50 @@ impl Editor {
     /// place's saved camera, unless the person already moved it). One frame
     /// read back, nothing rendered for it.
     pub fn template_preview_tick(&mut self) {
-        if let Some(rx) = &self.start.tpl_preview_rx {
-            match rx.try_recv() {
-                Ok((key, Ok(Some(path)))) => {
-                    self.start.tpl.set_preview(&key, path);
-                    self.start_save_templates();
-                    self.start.tpl_preview_rx = None;
+        #[cfg(target_arch = "wasm32")]
+        {
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(rx) = &self.start.tpl_preview_rx {
+                match rx.try_recv() {
+                    Ok((key, Ok(Some(path)))) => {
+                        self.start.tpl.set_preview(&key, path);
+                        self.start_save_templates();
+                        self.start.tpl_preview_rx = None;
+                    }
+                    Ok(_) | Err(std::sync::mpsc::TryRecvError::Disconnected) => self.start.tpl_preview_rx = None,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 }
-                Ok(_) | Err(std::sync::mpsc::TryRecvError::Disconnected) => self.start.tpl_preview_rx = None,
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
-        }
-        let Some((key, doc, at)) = self.start.tpl_capture.clone() else { return };
-        if self.game.doc.id != doc || at.elapsed().as_secs() > 120 {
-            // Closed, or Play started, or it never settled.
+            let Some((key, doc, at)) = self.start.tpl_capture.clone() else { return };
+            if self.game.doc.id != doc || at.elapsed().as_secs() > 120 {
+                // Closed, or Play started, or it never settled.
+                self.start.tpl_capture = None;
+                return;
+            }
+            let settled = at.elapsed().as_secs_f32() >= 2.0
+                && self.game.play.is_none()
+                && self.game.viewport_rect.is_positive()
+                && !self.place_loading()
+                && self.game.draw_cache.waiting.is_empty()
+                && rustudio_core::assets::content_queue_size() == 0
+                && !self.game.assets.busy()
+                && !self.game.textures.decoding();
+            if !settled {
+                return;
+            }
             self.start.tpl_capture = None;
-            return;
+            let frame = self.game.renderer.as_ref().zip(self.game.render_state.as_ref()).and_then(|(r, rs)| r.read_frame(rs));
+            let Some((w, h, rgba)) = frame else { return };
+            let Some(id) = key.strip_prefix("c:").map(str::to_string) else { return };
+            let (tx, rx) = channel();
+            self.start.tpl_preview_rx = Some(rx);
+            std::thread::spawn(move || {
+                let _ = tx.send((key, template_prefs::save_preview(&id, w, h, rgba)));
+            });
         }
-        let settled = at.elapsed().as_secs_f32() >= 2.0
-            && self.game.play.is_none()
-            && self.game.viewport_rect.is_positive()
-            && !self.place_loading()
-            && self.game.draw_cache.waiting.is_empty()
-            && rustudio_core::assets::content_queue_size() == 0
-            && !self.game.assets.busy()
-            && !self.game.textures.decoding();
-        if !settled {
-            return;
-        }
-        self.start.tpl_capture = None;
-        let frame = self.game.renderer.as_ref().zip(self.game.render_state.as_ref()).and_then(|(r, rs)| r.read_frame(rs));
-        let Some((w, h, rgba)) = frame else { return };
-        let Some(id) = key.strip_prefix("c:").map(str::to_string) else { return };
-        let (tx, rx) = channel();
-        self.start.tpl_preview_rx = Some(rx);
-        std::thread::spawn(move || {
-            let _ = tx.send((key, template_prefs::save_preview(&id, w, h, rgba)));
-        });
     }
 
     /// A file dialog for the template editor closed with a file.
@@ -562,16 +682,24 @@ impl Editor {
     }
 
     fn start_template_dialog(&mut self, purpose: crate::file_dialog::Purpose) {
-        use crate::file_dialog::{Kind as DKind, Purpose};
-        let d = match purpose {
-            Purpose::TemplateThumb(_) => rfd::AsyncFileDialog::new().add_filter("Image", &["png", "jpg", "jpeg"]),
-            _ => rfd::AsyncFileDialog::new().add_filter("Roblox place", &["rbxl", "rbxlx"]),
-        };
-        let d = match self.ui.recent.iter().find(|p| p.is_file()).and_then(|p| p.parent()) {
-            Some(dir) => d.set_directory(dir),
-            None => d,
-        };
-        self.dialogs.start(purpose, d, DKind::PickFile);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use crate::file_dialog::{Kind as DKind, Purpose};
+            let d = match purpose {
+                Purpose::TemplateThumb(_) => rfd::AsyncFileDialog::new().add_filter("Image", &["png", "jpg", "jpeg"]),
+                _ => rfd::AsyncFileDialog::new().add_filter("Roblox place", &["rbxl", "rbxlx"]),
+            };
+            let d = match self.ui.recent.iter().find(|p| p.is_file()).and_then(|p| p.parent()) {
+                Some(dir) => d.set_directory(dir),
+                None => d,
+            };
+            self.dialogs.start(purpose, d, DKind::PickFile);
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = purpose;
+            self.start.tpl_note = Some(("Custom local templates are only available in the desktop/Android app.".into(), false));
+        }
     }
 
     /// Draws the Start Page over the whole window. False once it has gone
@@ -628,18 +756,56 @@ impl Editor {
             });
         }
 
+        let screen = ctx.content_rect();
+        let insets = crate::android_bridge::safe_insets_dp(ctx.pixels_per_point());
+        let ime_h = crate::android_bridge::ime_height_dp(ctx.pixels_per_point());
+        let touch = cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_ui();
+        let narrow = screen.width() < 680.0;
+
+        let clamp_i8 = |v: f32| v.clamp(0.0, 120.0).round() as i8;
+        let top_inset = insets[1].clamp(0.0, 120.0);
+        let top_h = if touch { 52.0 } else { 48.0 } + top_inset;
+        let top_side = if narrow { 12.0 } else { 16.0 };
+
         egui::Panel::top("start_top")
-            .exact_size(48.0)
-            .frame(egui::Frame::new().fill(theme::MENU_BAR).inner_margin(egui::Margin::symmetric(16, 0)))
-            .show(ui, |ui| self.start_top(ui, &mut todo));
-        egui::Panel::left("start_nav")
-            .exact_size(220.0)
-            .resizable(false)
-            .frame(egui::Frame::new().fill(theme::PANEL_DARK).inner_margin(egui::Margin::symmetric(10, 14)))
-            .show(ui, |ui| self.start_nav(ui, &mut todo));
+            .exact_size(top_h)
+            .frame(egui::Frame::new().fill(theme::MENU_BAR).inner_margin(egui::Margin {
+                left: clamp_i8(insets[0].max(top_side)),
+                right: clamp_i8(insets[2].max(top_side)),
+                top: clamp_i8(top_inset),
+                bottom: 0,
+            }))
+            .show(ui, |ui| self.start_top(ui, touch, narrow, &mut todo));
+        if !narrow {
+            let nav_left = insets[0].max(10.0);
+            let nav_w = if touch { 196.0 + insets[0] } else { 220.0 };
+            egui::Panel::left("start_nav")
+                .exact_size(nav_w)
+                .resizable(false)
+                .frame(egui::Frame::new().fill(theme::PANEL_DARK).inner_margin(egui::Margin {
+                    left: clamp_i8(nav_left),
+                    right: 10,
+                    top: if touch { 12 } else { 14 },
+                    bottom: clamp_i8(insets[3].max(14.0)),
+                }))
+                .show(ui, |ui| self.start_nav(ui, touch, &mut todo));
+        }
+        let body_left = if narrow {
+            insets[0].max(12.0)
+        } else if touch {
+            20.0
+        } else {
+            28.0
+        };
+        let body_right = insets[2].max(if narrow { 12.0 } else { 20.0 });
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin { left: 28, right: 20, top: 20, bottom: 12 }))
-            .show(ui, |ui| self.start_body(ui, &mut todo));
+            .frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin {
+                left: clamp_i8(body_left),
+                right: clamp_i8(body_right),
+                top: if touch { 12 } else { 20 },
+                bottom: if touch { 8 } else { 12 },
+            }))
+            .show(ui, |ui| self.start_body(ui, touch, narrow, insets[3], ime_h, &mut todo));
 
         for d in todo {
             match d {
@@ -718,7 +884,7 @@ impl Editor {
                     self.ui.recent.retain(|r| *r != p);
                     crate::studio_ui::save_recent(&self.ui);
                 }
-                Do::Account => self.game.account.open = true,
+                Do::Account => self.game.account.open = !self.game.account.open,
                 Do::Copy(s) => ctx.copy_text(s),
             }
         }
@@ -728,61 +894,56 @@ impl Editor {
         true
     }
 
-    fn start_top(&mut self, ui: &mut egui::Ui, todo: &mut Vec<Do>) {
+    fn start_top(&mut self, ui: &mut egui::Ui, touch: bool, narrow: bool, todo: &mut Vec<Do>) {
         ui.horizontal_centered(|ui| {
-            crate::icons::logo(ui, 26.0);
-            ui.add_space(4.0);
-            ui.label(RichText::new("rustudio").size(16.0).strong().color(theme::TEXT));
+            crate::icons::logo(ui, if narrow { 24.0 } else { 26.0 });
+            if !narrow || ui.available_width() > 300.0 {
+                ui.add_space(4.0);
+                ui.label(RichText::new("rustudio").size(if narrow { 15.0 } else { 16.0 }).strong().color(theme::TEXT));
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let label = if self.game.account.signed_in() {
+                let mut label = if self.game.account.signed_in() {
                     self.game.account.status_short().trim_start_matches("Roblox: ").to_string()
                 } else {
                     "Sign in".to_string()
                 };
-                if ui
-                    .add(egui::Button::new(RichText::new(label).color(theme::TEXT)).fill(theme::PANEL_ALT))
-                    .on_hover_text("Roblox account")
-                    .clicked()
-                {
+                if narrow && label.chars().count() > 12 {
+                    label = format!("{}…", label.chars().take(11).collect::<String>());
+                }
+                let acct_btn = egui::Button::new(RichText::new(label).color(theme::TEXT))
+                    .fill(theme::PANEL_ALT)
+                    .min_size(Vec2::new(0.0, if touch { 32.0 } else { 24.0 }));
+                let acct_resp = ui.add(acct_btn).on_hover_text("Roblox account");
+                self.ui_rects.insert("account", acct_resp.rect);
+                if acct_resp.clicked() {
                     todo.push(Do::Account);
                 }
-                ui.add_space(8.0);
+                if let (true, Some(uid)) = (self.game.account.signed_in(), self.game.account.active_id()) {
+                    let sz = if touch { 30.0 } else { 24.0 };
+                    let (ar, aresp) = ui.allocate_exact_size(Vec2::splat(sz), Sense::click());
+                    let name = self.game.account.profile().map(|p| p.name.as_str()).unwrap_or("");
+                    self.game.account.paint_head(ui, ar, uid, name);
+                    if aresp.on_hover_text("Roblox account").clicked() {
+                        todo.push(Do::Account);
+                    }
+                }
+                ui.add_space(if narrow { 6.0 } else { 8.0 });
+                let search_w = if narrow {
+                    (ui.available_width() - 8.0).clamp(88.0, 220.0)
+                } else {
+                    240.0f32.min((ui.available_width() - 8.0).max(120.0))
+                };
                 ui.add(
                     egui::TextEdit::singleline(&mut self.start.search)
                         .hint_text("🔍  Search")
-                        .desired_width(240.0),
+                        .margin(egui::Margin::symmetric(8, if touch { 6 } else { 4 }))
+                        .desired_width(search_w),
                 );
             });
         });
     }
 
-    fn start_nav(&mut self, ui: &mut egui::Ui, todo: &mut Vec<Do>) {
-        ui.spacing_mut().item_spacing.y = 2.0;
-        let w = ui.available_width();
-        let big = |ui: &mut egui::Ui, text: &str, fill: Color32| {
-            ui.add_sized(
-                [w, 34.0],
-                egui::Button::new(RichText::new(text).color(Color32::WHITE).strong())
-                    .fill(fill)
-                    .corner_radius(CornerRadius::same(4)),
-            )
-        };
-        if big(ui, "+  New Experience", theme::ACCENT).on_hover_text(format!("A new Baseplate place ({})", crate::studio_ui::shortcut_label("Ctrl+N"))).clicked() {
-            todo.push(Do::Template(self.start.default_template()));
-        }
-        ui.add_space(6.0);
-        if big(ui, "Open from File…", theme::PANEL_ALT).on_hover_text(crate::studio_ui::shortcut_label("Ctrl+O")).clicked() {
-            todo.push(Do::OpenFile(None));
-        }
-        if big(ui, "Open Folder…", theme::PANEL_ALT)
-            .on_hover_text("A *.project.json folder (files are the truth)")
-            .clicked()
-        {
-            todo.push(Do::OpenFolder);
-        }
-        ui.add_space(14.0);
-        ui.label(RichText::new("JUMP TO").small().color(theme::TEXT_DIM));
-        ui.add_space(4.0);
+    fn start_nav_entries(&self) -> Vec<(String, String, bool)> {
         let mut entries: Vec<(String, String, bool)> = vec![
             ("recent".into(), "Recent".into(), false),
             ("files".into(), "Recent Files".into(), false),
@@ -807,7 +968,49 @@ impl Editor {
                 }
             }
         }
-        egui::ScrollArea::vertical().id_salt("start_nav_scroll").max_height(ui.available_height() - 24.0).show(ui, |ui| {
+        entries
+    }
+
+    fn start_nav(&mut self, ui: &mut egui::Ui, touch: bool, todo: &mut Vec<Do>) {
+        ui.spacing_mut().item_spacing.y = if touch { 4.0 } else { 2.0 };
+        let w = ui.available_width();
+        let btn_h = if touch { 38.0 } else { 34.0 };
+        let big = |ui: &mut egui::Ui, text: &str, fill: Color32| {
+            ui.add_sized(
+                [w, btn_h],
+                egui::Button::new(RichText::new(text).color(Color32::WHITE).strong())
+                    .fill(fill)
+                    .corner_radius(CornerRadius::same(6)),
+            )
+        };
+        if big(ui, "+  New Experience", theme::ACCENT).on_hover_text(format!("A new Baseplate place ({})", crate::studio_ui::shortcut_label("Ctrl+N"))).clicked() {
+            todo.push(Do::Template(self.start.default_template()));
+        }
+        ui.add_space(if touch { 4.0 } else { 6.0 });
+        if big(ui, "Open from File…", theme::PANEL_ALT).on_hover_text(crate::studio_ui::shortcut_label("Ctrl+O")).clicked() {
+            todo.push(Do::OpenFile(None));
+        }
+        if big(ui, "Open Folder…", theme::PANEL_ALT)
+            .on_hover_text("A *.project.json folder (files are the truth)")
+            .clicked()
+        {
+            todo.push(Do::OpenFolder);
+        }
+        ui.add_space(if touch { 10.0 } else { 14.0 });
+        ui.label(RichText::new("JUMP TO").small().color(theme::TEXT_DIM));
+        ui.add_space(4.0);
+        let entries = self.start_nav_entries();
+        let row_h = if touch { 36.0 } else { 28.0 };
+        let scroll_src = if touch {
+            egui::scroll_area::ScrollSource::ALL
+        } else {
+            egui::scroll_area::ScrollSource::default()
+        };
+        egui::ScrollArea::vertical()
+            .id_salt("start_nav_scroll")
+            .scroll_source(scroll_src)
+            .max_height((ui.available_height() - 24.0).max(40.0))
+            .show(ui, |ui| {
             let mut groups_said = false;
             for (key, label, indent) in entries {
                 if indent && !groups_said {
@@ -818,7 +1021,7 @@ impl Editor {
                         ui.label(RichText::new("Groups").color(theme::TEXT));
                     });
                 }
-                let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
+                let (r, resp) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::click());
                 if resp.hovered() {
                     ui.painter().rect_filled(r, CornerRadius::same(4), theme::HOVER_BG);
                 }
@@ -828,7 +1031,13 @@ impl Editor {
                     crate::group_icons::paint(ui, Rect::from_min_size(Pos2::new(x, r.center().y - side / 2.0), Vec2::splat(side)), id);
                     x += side + 8.0;
                 }
-                let font = egui::FontId::proportional(if indent { 13.0 } else { 14.0 });
+                let font = egui::FontId::proportional(if indent {
+                    if touch { 14.0 } else { 13.0 }
+                } else if touch {
+                    15.0
+                } else {
+                    14.0
+                });
                 let text = elide(ui.painter(), &label, &font, r.max.x - x - 6.0);
                 ui.painter().text(
                     Pos2::new(x, r.center().y),
@@ -851,17 +1060,100 @@ impl Editor {
         });
     }
 
-    fn start_body(&mut self, ui: &mut egui::Ui, todo: &mut Vec<Do>) {
+    /// Compact mobile navigation bar (used instead of the 220px left sidebar
+    /// on narrow/portrait screens): quick actions row + scrollable jump pills.
+    fn start_narrow_nav(&mut self, ui: &mut egui::Ui, todo: &mut Vec<Do>) {
+        let gap = 8.0;
+        let w = ui.available_width();
+        let btn_w = ((w - gap * 2.0) / 3.0).floor().max(80.0);
+        let btn_h = 38.0;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            if ui
+                .add_sized(
+                    [btn_w, btn_h],
+                    egui::Button::new(RichText::new("+ New").color(Color32::WHITE).strong())
+                        .fill(theme::ACCENT)
+                        .corner_radius(CornerRadius::same(8)),
+                )
+                .clicked()
+            {
+                todo.push(Do::Template(self.start.default_template()));
+            }
+            if ui
+                .add_sized(
+                    [btn_w, btn_h],
+                    egui::Button::new(RichText::new("Open File…").color(theme::TEXT))
+                        .fill(theme::PANEL_ALT)
+                        .corner_radius(CornerRadius::same(8)),
+                )
+                .clicked()
+            {
+                todo.push(Do::OpenFile(None));
+            }
+            if ui
+                .add_sized(
+                    [btn_w, btn_h],
+                    egui::Button::new(RichText::new("Folder…").color(theme::TEXT))
+                        .fill(theme::PANEL_ALT)
+                        .corner_radius(CornerRadius::same(8)),
+                )
+                .clicked()
+            {
+                todo.push(Do::OpenFolder);
+            }
+        });
+        ui.add_space(8.0);
+        let entries = self.start_nav_entries();
+        egui::ScrollArea::horizontal()
+            .id_salt("start_jump_pills")
+            .scroll_source(egui::scroll_area::ScrollSource::ALL)
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for (key, label, _indent) in entries {
+                        let short = match key.as_str() {
+                            "files" => "Files".to_string(),
+                            "shared" => "Shared".to_string(),
+                            _ => label,
+                        };
+                        let btn = egui::Button::new(RichText::new(short).size(13.5).color(theme::TEXT))
+                            .fill(theme::PANEL_DARK)
+                            .corner_radius(CornerRadius::same(16))
+                            .min_size(Vec2::new(0.0, 32.0));
+                        if ui.add(btn).clicked() {
+                            todo.push(Do::Jump(key));
+                        }
+                    }
+                });
+            });
+        ui.add_space(6.0);
+    }
+
+    fn start_body(&mut self, ui: &mut egui::Ui, touch: bool, narrow: bool, bottom_inset: f32, ime_h: f32, todo: &mut Vec<Do>) {
         // The open-by-ID row sits at the bottom, as in File > Open from Roblox.
         egui::Panel::bottom("start_url")
             .frame(egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 0, top: 8, bottom: 0 }))
             .show_separator_line(true)
-            .show(ui, |ui| self.start_url_row(ui, todo));
+            .show(ui, |ui| {
+                self.start_url_row(ui, touch, narrow, todo);
+                let extra_bottom = (bottom_inset + ime_h - if touch { 8.0 } else { 12.0 }).max(0.0);
+                if extra_bottom > 0.0 {
+                    ui.add_space(extra_bottom);
+                }
+            });
+
+        if narrow {
+            self.start_narrow_nav(ui, todo);
+        }
 
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Home").size(22.0).strong().color(theme::TEXT));
+            ui.label(RichText::new("Home").size(if touch { 23.0 } else { 22.0 }).strong().color(theme::TEXT));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add_enabled(!self.start.busy(), egui::Button::new("Refresh")).clicked() {
+                let refresh_btn = egui::Button::new("Refresh")
+                    .min_size(Vec2::new(0.0, if touch { 34.0 } else { 24.0 }));
+                if ui.add_enabled(!self.start.busy(), refresh_btn).clicked() {
                     todo.push(Do::Refresh);
                 }
                 if self.start.busy() || self.cloud.busy() {
@@ -875,37 +1167,63 @@ impl Editor {
         if let Some(e) = self.cloud.open_error.clone().or(self.start.url_error.clone()) {
             ui.label(RichText::new(e).color(theme::WARN));
         }
-        ui.add_space(10.0);
+        ui.add_space(if touch { 8.0 } else { 10.0 });
+        let scroll_src = if touch {
+            egui::scroll_area::ScrollSource::ALL
+        } else {
+            egui::scroll_area::ScrollSource::default()
+        };
         egui::ScrollArea::vertical()
             .id_salt("start_scroll")
+            .scroll_source(scroll_src)
             .auto_shrink([false, false])
-            .show(ui, |ui| self.start_home(ui, todo));
+            .show(ui, |ui| self.start_home(ui, touch, todo));
     }
 
-    fn start_url_row(&mut self, ui: &mut egui::Ui, todo: &mut Vec<Do>) {
-        ui.horizontal(|ui| {
-            ui.label("Open by place ID or URL:");
-            let r = ui.add(
-                egui::TextEdit::singleline(&mut self.start.url)
-                    .hint_text("roblox.com/games/… or a place ID")
-                    .desired_width(320.0),
-            );
-            let go = ui.add_enabled(!self.start.url.trim().is_empty(), egui::Button::new("Open")).clicked()
-                || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-            if go {
-                match parse_place_ref(&self.start.url) {
-                    Ok(p) => todo.push(Do::Cloud(p.place_id, false)),
-                    Err(e) => self.start.url_error = Some(e),
+    fn start_url_row(&mut self, ui: &mut egui::Ui, touch: bool, narrow: bool, todo: &mut Vec<Do>) {
+        let btn_w = if touch { 74.0 } else { 54.0 };
+        let btn_h = if touch { 36.0 } else { 24.0 };
+        ui.allocate_ui_with_layout(
+            Vec2::new(ui.available_width(), btn_h),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                if !narrow {
+                    ui.label("Open by place ID or URL:");
                 }
-            }
-        });
+                let edit_w = if narrow {
+                    (ui.available_width() - btn_w - 8.0).max(120.0)
+                } else {
+                    (ui.available_width() - btn_w - 16.0).clamp(180.0, 340.0)
+                };
+                let hint = if narrow {
+                    "Open by place ID or Roblox URL…"
+                } else {
+                    "roblox.com/games/… or a place ID"
+                };
+                let r = ui.add(
+                    egui::TextEdit::singleline(&mut self.start.url)
+                        .hint_text(hint)
+                        .margin(egui::Margin::symmetric(8, if touch { 7 } else { 4 }))
+                        .desired_width(edit_w),
+                );
+                let open_btn = egui::Button::new("Open").min_size(Vec2::new(btn_w, btn_h));
+                let go = ui.add_enabled(!self.start.url.trim().is_empty(), open_btn).clicked()
+                    || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                if go {
+                    match parse_place_ref(&self.start.url) {
+                        Ok(p) => todo.push(Do::Cloud(p.place_id, false)),
+                        Err(e) => self.start.url_error = Some(e),
+                    }
+                }
+            },
+        );
     }
 
     /// A foldable section header (click to fold). Returns whether it's open.
-    fn fold_header(&mut self, ui: &mut egui::Ui, key: &str, title: &str, count: Option<String>, todo: &mut Vec<Do>) -> bool {
+    fn fold_header(&mut self, ui: &mut egui::Ui, key: &str, title: &str, count: Option<String>, touch: bool, todo: &mut Vec<Do>) -> bool {
         let open = !self.start.collapsed.contains(key);
         let w = ui.available_width();
-        let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::click());
+        let (r, resp) = ui.allocate_exact_size(Vec2::new(w, if touch { 36.0 } else { 30.0 }), Sense::click());
         if self.start.jump.as_deref() == Some(key) {
             self.start.jump = None;
             ui.scroll_to_rect(r, Some(egui::Align::TOP));
@@ -929,14 +1247,14 @@ impl Editor {
             x += side + 8.0;
         }
         let p = ui.painter();
-        let font = egui::FontId::proportional(16.0);
+        let font = egui::FontId::proportional(if touch { 17.5 } else { 16.0 });
         let tr = p.text(Pos2::new(x, r.center().y), egui::Align2::LEFT_CENTER, title, font, theme::TEXT);
         if let Some(n) = count {
             p.text(
                 Pos2::new(tr.max.x + 8.0, r.center().y + 1.0),
                 egui::Align2::LEFT_CENTER,
                 n,
-                egui::FontId::proportional(12.5),
+                egui::FontId::proportional(if touch { 13.5 } else { 12.5 }),
                 theme::TEXT_DIM,
             );
         }
@@ -965,9 +1283,9 @@ impl Editor {
         q.is_empty() || text.to_lowercase().contains(&q)
     }
 
-    fn start_home(&mut self, ui: &mut egui::Ui, todo: &mut Vec<Do>) {
+    fn start_home(&mut self, ui: &mut egui::Ui, touch: bool, todo: &mut Vec<Do>) {
         let searching = !self.start.search.trim().is_empty();
-        self.start_templates_section(ui, searching, todo);
+        self.start_templates_section(ui, searching, touch, todo);
 
         // Recently opened from Roblox (the download cache's list).
         let recent: Vec<_> = self
@@ -977,7 +1295,7 @@ impl Editor {
             .into_iter()
             .filter(|r| self.matches(&r.origin.name) || self.matches(&r.origin.experience))
             .collect();
-        if !(searching && recent.is_empty()) && self.fold_header(ui, "recent", "Recent", Some(recent.len().to_string()), todo) {
+        if !(searching && recent.is_empty()) && self.fold_header(ui, "recent", "Recent", Some(recent.len().to_string()), touch, todo) {
             if recent.is_empty() {
                 ui.label(
                     RichText::new("Places you open from Roblox show up here.").color(theme::TEXT_DIM),
@@ -993,11 +1311,11 @@ impl Editor {
                 }
                 let now = unix_now();
                 let shown = self.capped(ui, "recent", recent.len());
-                grid(ui, shown, |ui, i| {
+                grid(ui, shown, |ui, i, cs| {
                     let o = &recent[i].origin;
                     let sub = format!("Opened {}", ago(now, recent[i].opened_at));
                     let icon = self.start.icons.get(&o.universe_id).map(|t| t.id());
-                    let r = card(ui, &o.name, &sub, |p, rect| icon_thumb(p, rect, icon, &o.name));
+                    let r = card(ui, cs, &o.name, &sub, |p, rect| icon_thumb(p, rect, icon, &o.name));
                     let r = r.on_hover_text(format!(
                         "{} by {}\nplace {} · universe {}",
                         o.experience,
@@ -1034,8 +1352,8 @@ impl Editor {
         }
 
         let files = self.ui.recent.iter().filter(|p| self.matches(&p.display().to_string())).count();
-        if !(searching && files == 0) && self.fold_header(ui, "files", "Recent Files", Some(files.to_string()), todo) {
-            self.start_files(ui, usize::MAX, todo);
+        if !(searching && files == 0) && self.fold_header(ui, "files", "Recent Files", Some(files.to_string()), touch, todo) {
+            self.start_files(ui, usize::MAX, touch, todo);
             ui.add_space(8.0);
         }
 
@@ -1071,8 +1389,8 @@ impl Editor {
                 continue;
             }
             let count = count.map(|n| if more { format!("{n}+") } else { n.to_string() });
-            if self.fold_header(ui, &key, &title, count, todo) {
-                self.experience_grid(ui, &key, src, &empty, todo);
+            if self.fold_header(ui, &key, &title, count, touch, todo) {
+                self.experience_grid(ui, &key, src, &empty, touch, todo);
                 ui.add_space(8.0);
             }
         }
@@ -1091,7 +1409,7 @@ impl Editor {
     /// Gameplay, Themed). Plus rustudio's Edit mode: hide templates, drag
     /// them into another order, and add the person's own from place files
     /// ("My Templates"; template_prefs.rs).
-    fn start_templates_section(&mut self, ui: &mut egui::Ui, searching: bool, todo: &mut Vec<Do>) {
+    fn start_templates_section(&mut self, ui: &mut egui::Ui, searching: bool, touch: bool, todo: &mut Vec<Do>) {
         let tab = self.start.template_tab;
         let mine = self.start.tpl_mine;
         let entries = self.start.tpl.entries(&self.start.templates);
@@ -1114,7 +1432,7 @@ impl Editor {
 
         // Title; on the right, Reset once something was hidden or moved.
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Open a Template").size(16.0).strong().color(theme::TEXT));
+            ui.label(RichText::new("Open a Template").size(if touch { 18.0 } else { 16.0 }).strong().color(theme::TEXT));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if (hidden_n > 0 || !self.start.tpl.order.is_empty())
                     && ui
@@ -1144,7 +1462,10 @@ impl Editor {
             );
         }
         ui.add_space(6.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            if touch {
+                ui.spacing_mut().button_padding = Vec2::new(10.0, 6.0);
+            }
             for (k, label) in [(None, "All"), (Some(Kind::Generic), Kind::Generic.label()), (Some(Kind::Gameplay), Kind::Gameplay.label()), (Some(Kind::Theme), Kind::Theme.label())] {
                 if ui.selectable_label(!mine && tab == k, label).clicked() {
                     todo.push(Do::TemplateTab(k));
@@ -1174,14 +1495,14 @@ impl Editor {
             ui.add_space(14.0);
             return;
         }
-        grid(ui, shown + usize::from(add), |ui, i| {
+        grid(ui, shown + usize::from(add), |ui, i, cs| {
             if i == shown {
-                if add_card(ui).on_hover_text("Add a place file (.rbxl / .rbxlx) as a template, or drop one on the page").clicked() {
+                if add_card(ui, cs).on_hover_text("Add a place file (.rbxl / .rbxlx) as a template, or drop one on the page").clicked() {
                     todo.push(Do::TemplateAdd);
                 }
                 return;
             }
-            self.template_card(ui, &list[i], todo);
+            self.template_card(ui, &list[i], cs, touch, todo);
         });
         if !searching && tab.is_none() && !mine && list.len() > templates::HOME_MAX {
             let label = if all { "Show less".to_string() } else { "See All".to_string() };
@@ -1218,9 +1539,12 @@ impl Editor {
     /// One template card: click opens it, drag reorders; on hover the eye
     /// hides it (custom ones also get a ⋯ menu). The title is a text box
     /// while renaming.
-    fn template_card(&mut self, ui: &mut egui::Ui, e: &Entry, todo: &mut Vec<Do>) {
+    fn template_card(&mut self, ui: &mut egui::Ui, e: &Entry, cs: CardSize, touch: bool, todo: &mut Vec<Do>) {
         let key = e.key();
-        let (r, resp) = ui.allocate_exact_size(Vec2::new(CARD_W, CARD_H), Sense::click_and_drag());
+        // On touch devices, keep `Sense::click()` so vertical swipes over cards
+        // scroll the Start Page cleanly instead of triggering template drag-reorder.
+        let sense = if touch { Sense::click() } else { Sense::click_and_drag() };
+        let (r, resp) = ui.allocate_exact_size(Vec2::new(cs.w, cs.h), sense);
         let thumb = match e {
             Entry::Roblox(t) => self.start.icons.get(&t.universe_id).map(|x| x.id()),
             Entry::Custom(c) => c.thumb.clone().or(c.preview.clone()).and_then(|p| self.template_thumb(ui.ctx(), &p)),
@@ -1230,17 +1554,17 @@ impl Editor {
             Entry::Custom(c) => format!("My Template  ·  {}", c.source.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()),
         };
         let renaming = self.start.tpl_rename.as_ref().is_some_and(|(k, _)| *k == key);
-        let dragging = resp.dragged();
+        let dragging = !touch && resp.dragged();
         // Over the card or its overlay buttons, nothing being carried.
-        let carrying = egui::DragAndDrop::has_any_payload(ui.ctx());
-        let hov = ui.rect_contains_pointer(r) && !dragging && !carrying;
+        let carrying = !touch && egui::DragAndDrop::has_any_payload(ui.ctx());
+        let hov = !touch && ui.rect_contains_pointer(r) && !dragging && !carrying;
         let title = if renaming { "" } else { e.name() };
-        paint_card(ui, r, hov, title, &sub, |p, tr| match e {
+        paint_card(ui, r, cs, hov, title, &sub, |p, tr| match e {
             Entry::Roblox(t) => icon_thumb(p, tr, thumb, &t.name),
             Entry::Custom(c) => custom_thumb(p, tr, thumb, c.thumb.is_none() && c.preview.is_some(), &c.name),
         });
-        let p = ui.painter().with_clip_rect(r.expand(GAP));
-        let tr = Rect::from_min_size(r.min, Vec2::new(CARD_W, THUMB_H));
+        let p = ui.painter().with_clip_rect(r.expand(cs.gap));
+        let tr = Rect::from_min_size(r.min, Vec2::new(r.width(), cs.thumb_h));
         if dragging {
             // The card's slot while it's carried, and the card at the pointer.
             p.rect_filled(r, CornerRadius::same(6), theme::BG);
@@ -1256,12 +1580,12 @@ impl Editor {
             }
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
         }
-        {
+        if !touch {
             resp.dnd_set_drag_payload(TplDrag(key.clone()));
             if let Some(d) = resp.dnd_hover_payload::<TplDrag>().filter(|d| d.0 != key) {
                 let after = ui.ctx().pointer_interact_pos().is_some_and(|q| q.x > r.center().x);
-                let x = if after { r.max.x + GAP / 2.0 } else { r.min.x - GAP / 2.0 };
-                ui.painter().with_clip_rect(r.expand(GAP)).line_segment(
+                let x = if after { r.max.x + cs.gap / 2.0 } else { r.min.x - cs.gap / 2.0 };
+                ui.painter().with_clip_rect(r.expand(cs.gap)).line_segment(
                     [Pos2::new(x, r.min.y + 4.0), Pos2::new(x, r.max.y - 4.0)],
                     Stroke::new(3.0, theme::SELECT),
                 );
@@ -1297,7 +1621,7 @@ impl Editor {
         }
         // Renaming: the title is a text box.
         if renaming {
-            let tbox = Rect::from_min_size(Pos2::new(r.min.x + 6.0, tr.max.y + 5.0), Vec2::new(CARD_W - 12.0, 22.0));
+            let tbox = Rect::from_min_size(Pos2::new(r.min.x + 6.0, tr.max.y + 5.0), Vec2::new(r.width() - 12.0, 22.0));
             let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
             let (k, text) = self.start.tpl_rename.as_mut().unwrap();
             let k = k.clone();
@@ -1375,7 +1699,7 @@ impl Editor {
         resp.context_menu(|ui| menu(ui, todo, &mut self.start));
     }
 
-    fn start_files(&mut self, ui: &mut egui::Ui, max: usize, todo: &mut Vec<Do>) {
+    fn start_files(&mut self, ui: &mut egui::Ui, max: usize, touch: bool, todo: &mut Vec<Do>) {
         let files: Vec<PathBuf> = self
             .ui
             .recent
@@ -1391,10 +1715,11 @@ impl Editor {
             return;
         }
         let w = ui.available_width().min(900.0);
+        let row_h = if touch { 48.0 } else { 40.0 };
         for p in files {
             let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string());
             let exists = p.exists();
-            let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 40.0), Sense::click());
+            let (r, resp) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::click());
             if resp.hovered() {
                 ui.painter().rect_filled(r, CornerRadius::same(4), theme::HOVER_BG);
             }
@@ -1403,7 +1728,10 @@ impl Editor {
             } else {
                 p.extension().and_then(|e| e.to_str()).unwrap_or("")
             };
-            let badge = Rect::from_min_size(r.min + Vec2::new(8.0, 6.0), Vec2::new(28.0, 28.0));
+            let badge = Rect::from_min_size(
+                Pos2::new(r.min.x + 8.0, r.center().y - 14.0),
+                Vec2::new(28.0, 28.0),
+            );
             ui.painter().rect_filled(badge, CornerRadius::same(4), theme::PANEL_ALT);
             let tag = if p.is_dir() { "DIR".to_string() } else { kind.to_uppercase().chars().take(5).collect() };
             ui.painter().text(
@@ -1413,11 +1741,15 @@ impl Editor {
                 egui::FontId::proportional(8.5),
                 theme::TEXT,
             );
+            let text_x = badge.max.x + 12.0;
+            let text_max = (r.max.x - text_x - 8.0).max(40.0);
+            let name_font = egui::FontId::proportional(14.0);
+            let elided_name = elide(ui.painter(), &name, &name_font, text_max);
             ui.painter().text(
-                Pos2::new(badge.max.x + 12.0, r.min.y + 13.0),
+                Pos2::new(text_x, r.center().y - 7.0),
                 egui::Align2::LEFT_CENTER,
-                &name,
-                egui::FontId::proportional(14.0),
+                elided_name,
+                name_font,
                 if exists { theme::TEXT } else { theme::TEXT_DIM },
             );
             let sub = if exists {
@@ -1425,11 +1757,13 @@ impl Editor {
             } else {
                 format!("missing  ·  {}", p.display())
             };
+            let sub_font = egui::FontId::proportional(11.5);
+            let elided_sub = elide(ui.painter(), &sub, &sub_font, text_max);
             ui.painter().text(
-                Pos2::new(badge.max.x + 12.0, r.min.y + 29.0),
+                Pos2::new(text_x, r.center().y + 9.0),
                 egui::Align2::LEFT_CENTER,
-                sub,
-                egui::FontId::proportional(11.5),
+                elided_sub,
+                sub_font,
                 theme::TEXT_DIM,
             );
             if resp.clicked() && exists {
@@ -1457,12 +1791,13 @@ impl Editor {
         }
     }
 
-    fn start_signed_out_or_loading(&self, ui: &mut egui::Ui, todo: &mut Vec<Do>) {
+    fn start_signed_out_or_loading(&self, ui: &mut egui::Ui, touch: bool, todo: &mut Vec<Do>) {
         if self.game.account.signed_in() {
             ui.label(RichText::new("Loading…").color(theme::TEXT_DIM));
         } else {
             ui.label(RichText::new(signed_out()).color(theme::TEXT_DIM));
-            if ui.button("Sign in…").clicked() {
+            let btn = egui::Button::new("Sign in…").min_size(Vec2::new(0.0, if touch { 34.0 } else { 24.0 }));
+            if ui.add(btn).clicked() {
                 todo.push(Do::Account);
             }
         }
@@ -1522,16 +1857,17 @@ impl Editor {
         ui.add_space(10.0);
     }
 
-    fn experience_grid(&mut self, ui: &mut egui::Ui, key: &str, src: ExperienceSource, empty: &str, todo: &mut Vec<Do>) {
+    fn experience_grid(&mut self, ui: &mut egui::Ui, key: &str, src: ExperienceSource, empty: &str, touch: bool, todo: &mut Vec<Do>) {
         let list: Listing = self.start.lists.get(&src).and_then(|p| p.list.clone());
         let exps = match &list {
             None => {
-                self.start_signed_out_or_loading(ui, todo);
+                self.start_signed_out_or_loading(ui, touch, todo);
                 return;
             }
             Some(Err(e)) => {
                 ui.label(RichText::new(e).color(theme::WARN));
-                if !self.game.account.signed_in() && ui.button("Sign in…").clicked() {
+                let btn = egui::Button::new("Sign in…").min_size(Vec2::new(0.0, if touch { 34.0 } else { 24.0 }));
+                if !self.game.account.signed_in() && ui.add(btn).clicked() {
                     todo.push(Do::Account);
                 }
                 return;
@@ -1550,7 +1886,7 @@ impl Editor {
         if !missing.is_empty() {
             self.start_icons(missing);
         }
-        grid(ui, shown, |ui, i| {
+        grid(ui, shown, |ui, i, cs| {
             let e = exps[i];
             let sub = if e.updated.is_empty() {
                 creator(e)
@@ -1558,7 +1894,7 @@ impl Editor {
                 format!("Updated {}", e.updated.get(..10).unwrap_or(&e.updated))
             };
             let icon = self.start.icons.get(&e.id).map(|t| t.id());
-            let r = card(ui, &e.name, &sub, |p, rect| {
+            let r = card(ui, cs, &e.name, &sub, |p, rect| {
                 icon_thumb(p, rect, icon, &e.name);
                 if e.team_create == Some(true) {
                     let b = Rect::from_min_size(rect.min + Vec2::new(6.0, 6.0), Vec2::new(86.0, 18.0));
@@ -1602,8 +1938,8 @@ fn creator(e: &Experience) -> String {
 }
 
 fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    rustudio_core::time::SystemTime::now()
+        .duration_since(rustudio_core::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
 }
@@ -1632,49 +1968,80 @@ fn pill_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
     .inner
 }
 
-fn per_row(ui: &egui::Ui) -> usize {
-    (((ui.available_width() + GAP) / (CARD_W + GAP)).floor() as usize).max(1)
+#[derive(Clone, Copy)]
+struct CardSize {
+    w: f32,
+    h: f32,
+    thumb_h: f32,
+    gap: f32,
+    title_pt: f32,
+    sub_pt: f32,
 }
 
-fn grid(ui: &mut egui::Ui, n: usize, mut each: impl FnMut(&mut egui::Ui, usize)) {
-    let per_row = per_row(ui);
+/// Responsive `(per_row, CardSize)` for the available width. Desktop widths
+/// keep the exact `CARD_W = 176`, `THUMB_H = 112`, `GAP = 16` geometry; narrow
+/// phone widths scale cards cleanly to 2 balanced columns edge-to-edge.
+fn grid_metrics(ui: &egui::Ui) -> (usize, CardSize) {
+    let touch = cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_ui();
+    let title_pt = if touch { 15.0 } else { 13.5 };
+    let sub_pt = if touch { 12.5 } else { 11.5 };
+    let footer_h = if touch { 54.0 } else { 50.0 };
+    let avail = ui.available_width().max(160.0);
+    if avail < 520.0 {
+        let gap = 10.0;
+        let cols = if avail >= 260.0 { 2 } else { 1 };
+        let w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32).floor().clamp(120.0, 220.0);
+        let thumb_h = (w * (THUMB_H / CARD_W)).round().clamp(90.0, 130.0);
+        (cols, CardSize { w, h: thumb_h + footer_h, thumb_h, gap, title_pt, sub_pt })
+    } else {
+        let cols = (((avail + GAP) / (CARD_W + GAP)).floor() as usize).max(1);
+        (cols, CardSize { w: CARD_W, h: THUMB_H + footer_h, thumb_h: THUMB_H, gap: GAP, title_pt, sub_pt })
+    }
+}
+
+fn per_row(ui: &egui::Ui) -> usize {
+    grid_metrics(ui).0
+}
+
+fn grid(ui: &mut egui::Ui, n: usize, mut each: impl FnMut(&mut egui::Ui, usize, CardSize)) {
+    let (cols, cs) = grid_metrics(ui);
     let mut i = 0;
     while i < n {
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = GAP;
-            for _ in 0..per_row {
+            ui.spacing_mut().item_spacing.x = cs.gap;
+            for _ in 0..cols {
                 if i >= n {
                     break;
                 }
-                each(ui, i);
+                each(ui, i, cs);
                 i += 1;
             }
         });
-        ui.add_space(GAP);
+        ui.add_space(cs.gap);
     }
 }
 
 /// A card: thumbnail (drawn by `thumb`), title and one dim line.
-fn card(ui: &mut egui::Ui, title: &str, sub: &str, thumb: impl FnOnce(&egui::Painter, Rect)) -> egui::Response {
-    let (r, resp) = ui.allocate_exact_size(Vec2::new(CARD_W, CARD_H), Sense::click());
-    paint_card(ui, r, resp.hovered(), title, sub, thumb);
+fn card(ui: &mut egui::Ui, cs: CardSize, title: &str, sub: &str, thumb: impl FnOnce(&egui::Painter, Rect)) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(cs.w, cs.h), Sense::click());
+    paint_card(ui, r, cs, resp.hovered(), title, sub, thumb);
     resp
 }
 
-fn paint_card(ui: &egui::Ui, r: Rect, hov: bool, title: &str, sub: &str, thumb: impl FnOnce(&egui::Painter, Rect)) {
+fn paint_card(ui: &egui::Ui, r: Rect, cs: CardSize, hov: bool, title: &str, sub: &str, thumb: impl FnOnce(&egui::Painter, Rect)) {
     let p = ui.painter().with_clip_rect(r);
     p.rect_filled(r, CornerRadius::same(6), if hov { theme::ACTIVE_TAB } else { theme::PANEL_DARK });
-    let tr = Rect::from_min_size(r.min, Vec2::new(CARD_W, THUMB_H));
+    let tr = Rect::from_min_size(r.min, Vec2::new(r.width(), cs.thumb_h));
     thumb(&p.with_clip_rect(tr), tr);
     if hov {
         p.rect_stroke(r, CornerRadius::same(6), Stroke::new(1.5, theme::SELECT), egui::StrokeKind::Inside);
     }
-    let font = egui::FontId::proportional(13.5);
-    let title = elide(&p, title, &font, CARD_W - 20.0);
-    p.text(Pos2::new(r.min.x + 10.0, tr.max.y + 16.0), egui::Align2::LEFT_CENTER, title, font, theme::TEXT);
-    let small = egui::FontId::proportional(11.5);
-    let sub = elide(&p, sub, &small, CARD_W - 20.0);
-    p.text(Pos2::new(r.min.x + 10.0, tr.max.y + 35.0), egui::Align2::LEFT_CENTER, sub, small, theme::TEXT_DIM);
+    let font = egui::FontId::proportional(cs.title_pt);
+    let title = elide(&p, title, &font, r.width() - 20.0);
+    p.text(Pos2::new(r.min.x + 10.0, tr.max.y + 17.0), egui::Align2::LEFT_CENTER, title, font, theme::TEXT);
+    let small = egui::FontId::proportional(cs.sub_pt);
+    let sub = elide(&p, sub, &small, r.width() - 20.0);
+    p.text(Pos2::new(r.min.x + 10.0, tr.max.y + 38.0), egui::Align2::LEFT_CENTER, sub, small, theme::TEXT_DIM);
     if hov {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -1684,8 +2051,8 @@ fn paint_card(ui: &egui::Ui, r: Rect, hov: bool, title: &str, sub: &str, thumb: 
 struct TplDrag(String);
 
 /// The dashed "Add template" card at the end of the list in Edit mode.
-fn add_card(ui: &mut egui::Ui) -> egui::Response {
-    let (r, resp) = ui.allocate_exact_size(Vec2::new(CARD_W, CARD_H), Sense::click());
+fn add_card(ui: &mut egui::Ui, cs: CardSize) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(cs.w, cs.h), Sense::click());
     let p = ui.painter().with_clip_rect(r.expand(2.0));
     let hov = resp.hovered();
     if hov {
@@ -1693,18 +2060,22 @@ fn add_card(ui: &mut egui::Ui) -> egui::Response {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     dashed_rect(&p, r.shrink(1.0), if hov { theme::SELECT } else { theme::DIVIDER });
-    let c = Pos2::new(r.center().x, r.min.y + THUMB_H / 2.0 + 4.0);
+    let c = Pos2::new(r.center().x, r.min.y + cs.thumb_h / 2.0 + 4.0);
     p.circle_filled(c, 22.0, if hov { theme::ACCENT } else { theme::PANEL_ALT });
     let col = if hov { Color32::WHITE } else { theme::TEXT };
     p.line_segment([c - Vec2::new(8.0, 0.0), c + Vec2::new(8.0, 0.0)], Stroke::new(2.0, col));
     p.line_segment([c - Vec2::new(0.0, 8.0), c + Vec2::new(0.0, 8.0)], Stroke::new(2.0, col));
-    let tr = Rect::from_min_size(r.min, Vec2::new(CARD_W, THUMB_H));
-    p.text(Pos2::new(r.min.x + 10.0, tr.max.y + 16.0), egui::Align2::LEFT_CENTER, "Add template", egui::FontId::proportional(13.5), theme::TEXT);
+    let tr = Rect::from_min_size(r.min, Vec2::new(r.width(), cs.thumb_h));
+    let font = egui::FontId::proportional(cs.title_pt);
+    let title = elide(&p, "Add template", &font, r.width() - 20.0);
+    p.text(Pos2::new(r.min.x + 10.0, tr.max.y + 17.0), egui::Align2::LEFT_CENTER, title, font, theme::TEXT);
+    let small = egui::FontId::proportional(cs.sub_pt);
+    let sub = elide(&p, "From a place file…", &small, r.width() - 20.0);
     p.text(
-        Pos2::new(r.min.x + 10.0, tr.max.y + 35.0),
+        Pos2::new(r.min.x + 10.0, tr.max.y + 38.0),
         egui::Align2::LEFT_CENTER,
-        "From a place file…",
-        egui::FontId::proportional(11.5),
+        sub,
+        small,
         theme::TEXT_DIM,
     );
     resp

@@ -11,7 +11,7 @@ mod sky_env_filter;
 pub mod vf;
 
 use std::collections::{HashMap, HashSet};
-use std::time::Instant;
+use rustudio_core::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
 use egui_wgpu::wgpu;
@@ -45,11 +45,16 @@ pub struct LightShadows {
     face_bg: wgpu::BindGroup,
     /// What the atlas holds: static scene generation + the lights; redrawn when it changes.
     key: Option<u64>,
+    /// True when the atlas is a 1x1 dummy (WebGL2 / mobile budget); never render into it.
+    disabled: bool,
 }
 
 impl LightShadows {
-    fn new(device: &wgpu::Device) -> Self {
-        let side = rustudio_core::mech::LSHADOW_ATLAS;
+    fn new(device: &wgpu::Device, reduced: bool) -> Self {
+        // Reduced-binding devices (OpenGL / WebGL2) never bind or render the
+        // local light shadow atlas; avoid allocating 50 MB of unused 2048x2048
+        // RGBA16F + Depth32F VRAM.
+        let side = if reduced { 1 } else { rustudio_core::mech::LSHADOW_ATLAS };
         let tex = |label: &str, format, usage| {
             device
                 .create_texture(&wgpu::TextureDescriptor {
@@ -76,11 +81,16 @@ impl LightShadows {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let has_storage = device.limits().max_storage_buffers_per_shader_stage >= 1;
         let n = rustudio_core::mech::LSHADOW_MAX_LIGHTS.max(1);
         let slots_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("light shadow slots"),
-            size: (n * (6 * 64 + 16)) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            size: if has_storage { (n * (6 * 64 + 16)) as u64 } else { 16 },
+            usage: if has_storage {
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST
+            } else {
+                wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST
+            },
             mapped_at_creation: false,
         });
         let face_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -114,7 +124,7 @@ impl LightShadows {
                 }),
             }],
         });
-        Self { moments_view, depth_view, sampler, slots_buf, face_buf, face_layout, face_bg, key: None }
+        Self { moments_view, depth_view, sampler, slots_buf, face_buf, face_layout, face_bg, key: None, disabled: reduced }
     }
 
     /// The six face view-projections of a light: 93° frusta (Studio's
@@ -453,6 +463,11 @@ pub mod gpu_check {
     use super::*;
 
     pub fn build_and_draw(instance: &wgpu::Instance, adapter: &wgpu::Adapter, limits: Option<wgpu::Limits>) {
+        // `render_thread` uses process-global `HELD` / worker state; serialize
+        // GPU tests that create separate wgpu Devices so parallel tests never
+        // submit one device's held command buffer on another device's queue.
+        static GPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let info = adapter.get_info();
         let limits = limits.unwrap_or_else(|| crate::gpu_caps::required_limits(&adapter.limits()));
         let desc = wgpu::DeviceDescriptor {
@@ -467,6 +482,7 @@ pub mod gpu_check {
         let mut r = Renderer::with_caps(&device, &queue, &caps);
         let rs = egui_wgpu::RenderState {
             adapter: adapter.clone(),
+            #[cfg(not(target_arch = "wasm32"))]
             available_adapters: vec![adapter.clone()],
             instance: instance.clone(),
             device: device.clone(),
@@ -574,7 +590,7 @@ pub mod gpu_check {
         crate::render_thread::wait();
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
         drop(r);
-        let err = crate::gpu_caps::block_on(scope.pop());
+        let err = crate::gpu_caps::pop_error_scope(scope);
         assert!(err.is_none(), "{} ({:?}): {err:?}", info.name, info.backend);
         eprintln!(
             "renderer built and drew on {} ({:?}), {} sampled textures per stage, reduced bindings {}",
@@ -1470,12 +1486,14 @@ struct TerrainChunk {
 
 /// Layers with their own Studio material constants in `MaterialArrays::params`.
 const MAT_PARAM_LAYERS: usize = 256;
+/// Compact layer count for 16 KiB UBO devices (e.g. iOS Safari WebGL2).
+const COMPACT_MAT_PARAM_LAYERS: usize = 128;
 
 /// Two RGBA8 texture arrays of material maps (layer = pack), mipmapped, and
 /// the part shader's per-layer material constants (shader `mat_params`):
 /// 5 vec4 per layer: detail/tiling, noise/type, far tiling/emissive R,
 /// cutoffs/emissive G, cutoff scales/emissive B; then Studio's 32²
-/// noise and 128² Wang index, packed as exact integers in f32 lanes.
+/// noise and 128² (or 32² on 16 KiB UBOs) Wang index, packed as exact integers in f32 lanes.
 struct MaterialArrays {
     albedo: wgpu::Texture,
     surface: wgpu::Texture,
@@ -1487,15 +1505,21 @@ struct MaterialArrays {
     capacity: u32,
     layers: std::collections::HashMap<u64, u32>,
     cpu: Vec<std::sync::Arc<crate::matpack::Maps>>,
+    param_layers: usize,
     params: Vec<[f32; 4]>,
     params_buf: wgpu::Buffer,
 }
 
 impl MaterialArrays {
     /// The default constants: no detail map, textureTiling 1, tiled; noise.
-    fn default_params() -> Vec<[f32; 4]> {
-        let mut p = Vec::with_capacity(MAT_PARAM_LAYERS * 5 + 256 + 1024);
-        for _ in 0..MAT_PARAM_LAYERS {
+    fn default_params(param_layers: usize) -> Vec<[f32; 4]> {
+        let wang = if param_layers == COMPACT_MAT_PARAM_LAYERS {
+            crate::matpack::wang_index_32()
+        } else {
+            crate::matpack::wang_index()
+        };
+        let mut p = Vec::with_capacity(param_layers * 5 + 256 + wang.len());
+        for _ in 0..param_layers {
             p.push([-1.0, 0.0, 0.0, 1.0]);
             p.push([0.0, 0.0, 4.0, 1.0]);
             p.push([1.0, 1.0, 1.0, 0.0]);
@@ -1503,15 +1527,20 @@ impl MaterialArrays {
             p.push([1.0, 1.0, 1.0, 0.0]);
         }
         p.extend(crate::matpack::detile_noise().chunks(4).map(|c| [c[0], c[1], c[2], c[3]]));
-        p.extend(crate::matpack::wang_index());
+        p.extend(wang);
         p
     }
 
     fn new(device: &wgpu::Device, size: u32, capacity: u32) -> Self {
-        Self::with_params(device, size, capacity, Self::default_params())
+        let param_layers = if crate::gpu_caps::compact_mat_params(device) {
+            COMPACT_MAT_PARAM_LAYERS
+        } else {
+            MAT_PARAM_LAYERS
+        };
+        Self::with_params(device, size, capacity, param_layers, Self::default_params(param_layers))
     }
 
-    fn with_params(device: &wgpu::Device, size: u32, capacity: u32, params: Vec<[f32; 4]>) -> Self {
+    fn with_params(device: &wgpu::Device, size: u32, capacity: u32, param_layers: usize, params: Vec<[f32; 4]>) -> Self {
         // (OpenGL: a one-layer array would be made a plain 2D texture)
         let layers = if crate::gpu_caps::single_layer_arrays_break(device) { capacity.max(2) } else { capacity };
         let make = |label, format| {
@@ -1556,6 +1585,7 @@ impl MaterialArrays {
             capacity,
             layers: Default::default(),
             cpu: Vec::new(),
+            param_layers,
             params,
             params_buf,
         }
@@ -1635,8 +1665,14 @@ pub(crate) struct Slab {
     free: std::sync::Mutex<[Vec<(u64, u64)>; 2]>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 const SLAB_VERTEX_BYTES: u64 = 32 << 20;
+#[cfg(not(target_arch = "wasm32"))]
 const SLAB_INDEX_BYTES: u64 = 16 << 20;
+#[cfg(target_arch = "wasm32")]
+const SLAB_VERTEX_BYTES: u64 = 4 << 20;
+#[cfg(target_arch = "wasm32")]
+const SLAB_INDEX_BYTES: u64 = 2 << 20;
 
 impl Slab {
     fn take(&self, which: usize, len: u64) -> Option<u64> {
@@ -1917,7 +1953,10 @@ impl Mesh {
         match &self.ibuf {
             Some(ib) => {
                 pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(self.first_index..self.first_index + self.count, self.base_vertex as i32, instances);
+                // WebGL2 lacks glDrawElementsInstancedBaseVertex; on wasm32 pooled
+                // index buffers have `base_vertex` pre-added to each u32 index.
+                let base_vertex = if cfg!(target_arch = "wasm32") { 0 } else { self.base_vertex as i32 };
+                pass.draw_indexed(self.first_index..self.first_index + self.count, base_vertex, instances);
             }
             None => pass.draw(self.base_vertex..self.base_vertex + self.count, instances),
         }
@@ -1953,7 +1992,8 @@ impl Mesh {
                     b[1] = self.bind_key;
                 }
                 bound.set(b);
-                pass.draw_indexed(self.first_index + corners.start..self.first_index + corners.end, self.base_vertex as i32, instances);
+                let base_vertex = if cfg!(target_arch = "wasm32") { 0 } else { self.base_vertex as i32 };
+                pass.draw_indexed(self.first_index + corners.start..self.first_index + corners.end, base_vertex, instances);
             }
             None => {
                 bound.set(b);
@@ -2044,14 +2084,20 @@ impl Mesh {
             let ilen = index.map_or(0, |i| i.len() as u64 * 4);
             if let Some(range) = pool.place(device, vlen, ilen) {
                 let slab = range.slab.clone();
+                let base_vertex = (range.v.0 / vsize) as u32;
                 pool.pending.push((slab.clone(), 0, range.v.0, bytemuck::cast_slice(vdata).to_vec()));
                 if let (Some(i), Some((at, _))) = (index, range.i) {
-                    pool.pending.push((slab.clone(), 1, at, bytemuck::cast_slice(i).to_vec()));
+                    if cfg!(target_arch = "wasm32") && base_vertex != 0 {
+                        let shifted: Vec<u32> = i.iter().map(|&idx| idx + base_vertex).collect();
+                        pool.pending.push((slab.clone(), 1, at, bytemuck::cast_slice(&shifted).to_vec()));
+                    } else {
+                        pool.pending.push((slab.clone(), 1, at, bytemuck::cast_slice(i).to_vec()));
+                    }
                 }
                 let count = index.map_or(vdata.len(), |i| i.len()) as u32;
                 return Some(Mesh {
                     vbuf: slab.vbuf.clone(),
-                    base_vertex: (range.v.0 / vsize) as u32,
+                    base_vertex,
                     first_index: range.i.map_or(0, |i| (i.0 / 4) as u32),
                     bind_key: slab.id,
                     count,
@@ -2871,28 +2917,36 @@ impl ViewportPipelines {
     /// The plain pipelines specialised to `mask`, once made; asks a worker
     /// to make them the first time (opaque_plain draws until then).
     fn plain_for(&self, device: &wgpu::Device, mask: u32) -> Option<[wgpu::RenderPipeline; 2]> {
-        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *OFF.get_or_init(|| std::env::var_os("RUSTUDIO_NO_SPEC_PIPELINE").is_some()) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (device, mask);
             return None;
         }
-        let mut map = self.plain_spec.lock().unwrap_or_else(|e| e.into_inner());
-        match map.get(&mask) {
-            Some(p) => p.clone(),
-            None => {
-                map.insert(mask, None);
-                let (device, src, cache) = (device.clone(), self.plain_src.clone(), self.plain_spec.clone());
-                std::thread::Builder::new()
-                    .name("rustudio-pipeline".into())
-                    .spawn(move || {
-                        // (GPU objects drop before the hold: render_thread::quiesce)
-                        let Some(_gpu) = crate::render_thread::gpu_work() else { return };
-                        let (device, src, cache) = (device, src, cache);
-                        let src = (std::sync::Arc::new(spec_source(&src.0, false, false, Some(mask))), src.1, src.2);
-                        let pipes = [Some(wgpu::Face::Back), None].map(|cull| opaque_part_pipeline(&device, &src, cull));
-                        cache.lock().unwrap_or_else(|e| e.into_inner()).insert(mask, Some(pipes));
-                    })
-                    .ok();
-                None
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *OFF.get_or_init(|| std::env::var_os("RUSTUDIO_NO_SPEC_PIPELINE").is_some()) {
+                return None;
+            }
+            let mut map = self.plain_spec.lock().unwrap_or_else(|e| e.into_inner());
+            match map.get(&mask) {
+                Some(p) => p.clone(),
+                None => {
+                    map.insert(mask, None);
+                    let (device, src, cache) = (device.clone(), self.plain_src.clone(), self.plain_spec.clone());
+                    std::thread::Builder::new()
+                        .name("rustudio-pipeline".into())
+                        .spawn(move || {
+                            // (GPU objects drop before the hold: render_thread::quiesce)
+                            let Some(_gpu) = crate::render_thread::gpu_work() else { return };
+                            let (device, src, cache) = (device, src, cache);
+                            let src = (std::sync::Arc::new(spec_source(&src.0, false, false, Some(mask))), src.1, src.2);
+                            let pipes = [Some(wgpu::Face::Back), None].map(|cull| opaque_part_pipeline(&device, &src, cull));
+                            cache.lock().unwrap_or_else(|e| e.into_inner()).insert(mask, Some(pipes));
+                        })
+                        .ok();
+                    None
+                }
             }
         }
     }
@@ -3127,6 +3181,21 @@ pub struct Renderer {
     line_cap: usize,
     target: Option<Target>,
     pub texture_id: Option<egui::TextureId>,
+    cull_scratch: CullScratch,
+}
+
+/// Reusable per-frame scratch buffers for `Renderer::render` so culling and
+/// sorting don't reallocate 8 Vecs every frame.
+#[derive(Default)]
+struct CullScratch {
+    dyn_opaque: Vec<((usize, usize), InstanceRaw, f32)>,
+    dyn_cutout: Vec<((usize, usize), InstanceRaw, f32)>,
+    dyn_decal: Vec<((usize, usize), InstanceRaw)>,
+    blended: Vec<(f32, (usize, usize), InstanceRaw)>,
+    surface_decals: Vec<(f32, (usize, usize), InstanceRaw)>,
+    water: Vec<((usize, usize), InstanceRaw)>,
+    overlay: Vec<((usize, usize), InstanceRaw)>,
+    raw: Vec<InstanceRaw>,
 }
 
 impl Renderer {
@@ -3161,6 +3230,7 @@ impl Renderer {
             ty,
             count: None,
         };
+        let storage_lights = caps.limits.max_storage_buffers_per_shader_stage >= 1;
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("globals"),
             entries: &reduce_bindings(reduced, vec![
@@ -3168,7 +3238,11 @@ impl Renderer {
                 frag(
                     1,
                     wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        ty: if storage_lights {
+                            wgpu::BufferBindingType::Storage { read_only: true }
+                        } else {
+                            wgpu::BufferBindingType::Uniform
+                        },
                         has_dynamic_offset: false,
                         min_binding_size: None,
                     },
@@ -3323,15 +3397,25 @@ impl Renderer {
         });
         let lights_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("lights"),
-            size: (rustudio_core::mech::MAX_LIGHTS.max(1) * std::mem::size_of::<LightRaw>()) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            size: (if storage_lights { rustudio_core::mech::MAX_LIGHTS.max(1) } else { 64 }
+                * std::mem::size_of::<LightRaw>()) as u64,
+            usage: if storage_lights {
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST
+            } else {
+                wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST
+            },
             mapped_at_creation: false,
         });
+        let mut shadow_side = SHADOW_SIZE.min(caps.limits.max_texture_dimension_2d.max(1));
+        #[cfg(target_arch = "wasm32")]
+        {
+            shadow_side = shadow_side.min(if rustudio_core::rustudio_settings::mobile_ui() { 512 } else { 1024 });
+        }
         let shadow_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("sun shadow map"),
             size: wgpu::Extent3d {
-                width: SHADOW_SIZE,
-                height: SHADOW_SIZE,
+                width: shadow_side,
+                height: shadow_side,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -3434,7 +3518,10 @@ impl Renderer {
             anisotropy_clamp: 2,
             ..Default::default()
         });
-        let lshadow = LightShadows::new(device);
+        let lshadow = LightShadows::new(
+            device,
+            reduced || (cfg!(target_arch = "wasm32") && rustudio_core::rustudio_settings::mobile_ui()),
+        );
         let sun = crate::sun_shadow::SunShadows::new(device, &shadow_view);
         // Studio's scene environment probe (env_probe.rs): binding 13 is its
         // current slot, 21 the slot it blends to.
@@ -3954,6 +4041,7 @@ impl Renderer {
             line_cap,
             target: None,
             texture_id: None,
+            cull_scratch: CullScratch::default(),
         };
         r.add_texture(device, queue, 1, 1, &[255, 255, 255, 255]);
         let one_sample_likely = rustudio_core::rustudio_settings::weak_gpu()
@@ -3963,7 +4051,8 @@ impl Renderer {
         // set is the viewport's own: compiling it on a second thread holds the
         // shared GL context, and wgpu-hal's context lock gives up after 1 s
         // ("Could not lock adapter context").
-        if startup_samples(&r.caps) != 1
+        if !cfg!(target_arch = "wasm32")
+            && startup_samples(&r.caps) != 1
             && one_sample_likely
             && std::env::var_os("RUSTUDIO_NO_PIPELINE_PREBUILD").is_none()
         {
@@ -4313,8 +4402,8 @@ impl Renderer {
             ],
         });
 
-        let val_err = crate::gpu_caps::block_on(val_scope.pop());
-        let oom_err = crate::gpu_caps::block_on(oom_scope.pop());
+        let val_err = crate::gpu_caps::pop_error_scope(val_scope);
+        let oom_err = crate::gpu_caps::pop_error_scope(oom_scope);
         if let Some(err) = oom_err {
             crate::gpu_health::mark_oom("part texture", &err.to_string());
             return fallback_slot;
@@ -4465,8 +4554,7 @@ impl Renderer {
     /// part shaders at (roughness, N·V) as PrecomputedBRDFTexture. Without the
     /// file a 1×1 (1, 0): Fresnel F0 alone.
     fn brdf_lut_view(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
-        let file = rustudio_core::assets::resolve("rbxasset://textures/brdfLUT.dds", None)
-            .and_then(|p| std::fs::read(p).ok());
+        let file = rustudio_core::assets::read_local_bytes("rbxasset://textures/brdfLUT.dds", None);
         let parsed = file.and_then(|b| {
             if b.len() < 148 || &b[0..4] != b"DDS " || &b[84..88] != b"DX10" {
                 return None;
@@ -4845,7 +4933,9 @@ impl Renderer {
         self.materials.layers.insert(maps.pack, layer);
         let low_vram = crate::gpu_caps::is_low_vram_global();
         let target_size = if low_vram {
-            (crate::matpack::LAYER_SIZE / 2).max(256)
+            (crate::matpack::LAYER_SIZE / 2)
+                .max(256)
+                .min(crate::matpack::LAYER_SIZE)
         } else {
             crate::matpack::LAYER_SIZE
         };
@@ -4856,8 +4946,9 @@ impl Renderer {
             } else {
                 need.next_power_of_two().max(4)
             };
+            let param_layers = self.materials.param_layers;
             let params = std::mem::take(&mut self.materials.params);
-            let mut grown = MaterialArrays::with_params(device, target_size, cap, params);
+            let mut grown = MaterialArrays::with_params(device, target_size, cap, param_layers, params);
             grown.layers = std::mem::take(&mut self.materials.layers);
             grown.cpu = std::mem::take(&mut self.materials.cpu);
             // The layers already there are copied on the GPU (their maps
@@ -4878,7 +4969,7 @@ impl Renderer {
         let Ok(l) = usize::try_from(layer) else {
             return;
         };
-        if l >= MAT_PARAM_LAYERS { return; }
+        if l >= self.materials.param_layers { return; }
         let mut full = [p[0], p[1], [1.0, 1.0, 1.0, 0.0], [0.0; 4], [1.0, 1.0, 1.0, 0.0]];
         full[1][2] = 4.0;
         full[1][3] = 1.0;
@@ -4998,7 +5089,7 @@ impl Renderer {
         if self.sky_env_key != desired_key {
             if let Some(base_raw) = self.sky_base_raw.clone() {
                 let base = (self.sky_size / pre).trailing_zeros();
-                let sync = rustudio_core::assets::sync_decode() || rbx_dom_weak::deterministic();
+                let sync = cfg!(target_arch = "wasm32") || rustudio_core::assets::sync_decode() || rbx_dom_weak::deterministic();
                 if sync {
                     let mips = prefilter_env_mips(&base_raw, pre, active.then_some(globals));
                     self.upload_sky_env_mips(queue, base, mips);
@@ -5248,8 +5339,8 @@ impl Renderer {
                 | wgpu::TextureUsages::COPY_SRC,
         );
         let display_view = display.create_view(&Default::default());
-        let val_err = crate::gpu_caps::block_on(val_scope.pop());
-        let oom_err = crate::gpu_caps::block_on(oom_scope.pop());
+        let val_err = crate::gpu_caps::pop_error_scope(val_scope);
+        let oom_err = crate::gpu_caps::pop_error_scope(oom_scope);
         if let Some(err) = oom_err {
             crate::gpu_health::mark_oom("viewport target", &err.to_string());
             return false;
@@ -5312,6 +5403,18 @@ impl Renderer {
         tone_curve: Option<[f32; 5]>,
     ) {
         let Some(t) = self.target.as_ref().filter(|_| self.post_due) else { return };
+        // WorldGuiPass binds read-only storage buffers in the vertex stage
+        // (local lights + glass list). WebGL2 lacks VERTEX_STORAGE, so skip
+        // creating the pipeline there to avoid validation errors.
+        if !rs
+            .adapter
+            .get_downlevel_capabilities()
+            .flags
+            .contains(wgpu::DownlevelFlags::VERTEX_STORAGE)
+            || rs.device.limits().max_storage_buffers_per_shader_stage < 3
+        {
+            return;
+        }
         let slot = sample_slot(t.samples);
         for (i, other) in self.world_gui.iter_mut().enumerate() {
             if i != slot {
@@ -5435,7 +5538,8 @@ impl Renderer {
         // (the last frame's post chain, had nobody recorded it)
         self.finish_frame(rs);
         self.pool.flush();
-        let size = [size[0].clamp(1, 8192), size[1].clamp(1, 8192)];
+        let max_dim = self.caps.limits.max_texture_dimension_2d.clamp(1, 8192);
+        let size = [size[0].clamp(1, max_dim), size[1].clamp(1, max_dim)];
         crate::gpu_timing::set_automatic(frame.quality.is_some());
         // (bench: the Automatic level averaged over the run, and the share of
         // frames per shading tier, as "ms per frame")
@@ -5695,19 +5799,23 @@ impl Renderer {
 
         drop(r_scope);
         let r_scope = rustudio_core::bench::scope("r_per_frame_cull");
-        // Per-frame items: moving, new and see-through parts.
-        // (with each instance's bounding radius: the sun cascades cull by it)
-        let mut dyn_opaque: Vec<((usize, usize), InstanceRaw, f32)> = Vec::new();
-        let mut dyn_cutout: Vec<((usize, usize), InstanceRaw, f32)> = Vec::new();
-        let mut dyn_decal: Vec<((usize, usize), InstanceRaw)> = Vec::new();
-        let mut blended: Vec<(f32, (usize, usize), InstanceRaw)> = Vec::new();
-        // Decals / Textures on a solid (or invisible) host: part of the
-        // surface, so drawn with the opaque scene, before terrain water and
-        // glass read it. Studio's water covers a hull's Textures below the
-        // waterline (Pirate Island's Cutter); after the water they showed
-        // through it. Decals on see-through hosts stay sorted with them.
-        let mut surface_decals: Vec<(f32, (usize, usize), InstanceRaw)> = Vec::new();
-        let mut water: Vec<((usize, usize), InstanceRaw)> = Vec::new();
+        // Per-frame items: moving, new and see-through parts. Reuse persistent
+        // scratch buffers to avoid per-frame WASM heap allocations.
+        let mut scratch = std::mem::take(&mut self.cull_scratch);
+        scratch.dyn_opaque.clear();
+        scratch.dyn_cutout.clear();
+        scratch.dyn_decal.clear();
+        scratch.blended.clear();
+        scratch.surface_decals.clear();
+        scratch.water.clear();
+        scratch.overlay.clear();
+        scratch.raw.clear();
+        let dyn_opaque = &mut scratch.dyn_opaque;
+        let dyn_cutout = &mut scratch.dyn_cutout;
+        let dyn_decal = &mut scratch.dyn_decal;
+        let blended = &mut scratch.blended;
+        let surface_decals = &mut scratch.surface_decals;
+        let water = &mut scratch.water;
         // Terrain water's whole box is in view (its pieces may all be culled):
         // the frame still takes the water path, as with the water drawn whole.
         let mut water_seen = false;
@@ -5797,14 +5905,14 @@ impl Renderer {
         let r_scope = rustudio_core::bench::scope("r_sort_upload");
         // (stable sorts of indices: the same order as sorting the 144-byte
         // instances in place, without moving them around)
-        sort_stable_by(&mut dyn_opaque, |a, b| a.0.cmp(&b.0));
-        sort_stable_by(&mut dyn_cutout, |a, b| a.0.cmp(&b.0));
-        sort_stable_by(&mut dyn_decal, |a, b| a.0.cmp(&b.0));
+        sort_stable_by(dyn_opaque, |a, b| a.0.cmp(&b.0));
+        sort_stable_by(dyn_cutout, |a, b| a.0.cmp(&b.0));
+        sort_stable_by(dyn_decal, |a, b| a.0.cmp(&b.0));
         // Glass samples the opaque scene and must precede other transparents.
         // Preserve the existing back-to-front distance order within each group.
-        sort_stable_by(&mut blended, |a, b| transparent_order(a.2.extra[0], a.0, b.2.extra[0], b.0));
+        sort_stable_by(blended, |a, b| transparent_order(a.2.extra[0], a.0, b.2.extra[0], b.0));
         // Back to front; equal distances keep source order (stable sort).
-        sort_stable_by(&mut surface_decals, |a, b| b.0.total_cmp(&a.0));
+        sort_stable_by(surface_decals, |a, b| b.0.total_cmp(&a.0));
         for d in frame.overlay.iter().filter(|d| shows(d)) {
             if self.meshes.get(mesh_slot(d)).is_some_and(|m| m.storage) {
                 see_bounds.set_full();
@@ -5812,22 +5920,31 @@ impl Renderer {
             see_bounds.add_sphere(d.xf.pos, radius_of(d));
         }
         let see_rects = see_bounds.rects();
-        let overlay: Vec<((usize, usize), InstanceRaw)> = frame
-            .overlay
-            .iter()
-            .filter(|d| shows(d))
-            .map(|d| (draw_key(d), to_raw(&PartDraw { hover: true, ..*d }, 0.0)))
-            .collect();
-        let raw: Vec<InstanceRaw> = dyn_opaque
-            .iter()
-            .map(|e| e.1)
-            .chain(dyn_cutout.iter().map(|e| e.1))
-            .chain(dyn_decal.iter().map(|e| e.1))
-            .chain(surface_decals.iter().map(|e| e.2))
-            .chain(blended.iter().map(|e| e.2))
-            .chain(overlay.iter().map(|e| e.1))
-            .chain(water.iter().map(|e| e.1))
-            .collect();
+        let overlay = &mut scratch.overlay;
+        overlay.extend(
+            frame
+                .overlay
+                .iter()
+                .filter(|d| shows(d))
+                .map(|d| (draw_key(d), to_raw(&PartDraw { hover: true, ..*d }, 0.0))),
+        );
+        let raw = &mut scratch.raw;
+        raw.reserve(
+            dyn_opaque.len()
+                + dyn_cutout.len()
+                + dyn_decal.len()
+                + surface_decals.len()
+                + blended.len()
+                + overlay.len()
+                + water.len(),
+        );
+        raw.extend(dyn_opaque.iter().map(|e| e.1));
+        raw.extend(dyn_cutout.iter().map(|e| e.1));
+        raw.extend(dyn_decal.iter().map(|e| e.1));
+        raw.extend(surface_decals.iter().map(|e| e.2));
+        raw.extend(blended.iter().map(|e| e.2));
+        raw.extend(overlay.iter().map(|e| e.1));
+        raw.extend(water.iter().map(|e| e.1));
         if raw.len() > self.instance_cap {
             self.instance_cap = raw.len().next_power_of_two();
             self.instance_buf = Self::make_buf(
@@ -5837,7 +5954,7 @@ impl Renderer {
             );
         }
         if !raw.is_empty() {
-            queue.write_buffer(&self.instance_buf, 0, bytemuck::cast_slice(&raw));
+            queue.write_buffer(&self.instance_buf, 0, bytemuck::cast_slice(raw));
         }
         // Runs of equal keys in a per-frame list → (key, start, end) in `raw`.
         let runs = |keys: &mut dyn Iterator<Item = (usize, usize)>,
@@ -5870,6 +5987,11 @@ impl Renderer {
         let overlay_runs = runs(&mut overlay.iter().map(|e| e.0), base);
         base += overlay.len() as u32;
         let water_runs = runs(&mut water.iter().map(|e| e.0), base);
+        let has_glass = glass_count > 0;
+        // See-through Neon blends against the opaque snapshot too
+        // (shader.wgsl neon_over_scene).
+        let has_neon = blended[glass_count..].iter().any(|e| (e.2.extra[0] as u32 & 7) == 1);
+        let raw_len = raw.len();
         stats.items = self.items.len();
         stats.static_instances = self.st.raw.len() - self.st.hidden;
         stats.batches = self.st.batches.len();
@@ -5878,7 +6000,7 @@ impl Renderer {
             .iter()
             .map(|r| (r.3 - r.2) as usize)
             .sum::<usize>()
-            + raw.len();
+            + raw_len;
         if frame.lines.len() > self.line_cap {
             self.line_cap = frame.lines.len().next_power_of_two();
             self.line_buf = Self::make_buf(
@@ -5892,7 +6014,12 @@ impl Renderer {
         }
 
         drop(r_scope);
-        let n_lights = frame.lights.len().min(rustudio_core::mech::MAX_LIGHTS);
+        let max_lights = if self.caps.limits.max_storage_buffers_per_shader_stage >= 1 {
+            rustudio_core::mech::MAX_LIGHTS
+        } else {
+            64
+        };
+        let n_lights = frame.lights.len().min(max_lights);
         self.gui_n_lights = n_lights as u32;
         if n_lights > 0 {
             queue.write_buffer(
@@ -5922,6 +6049,21 @@ impl Renderer {
             sun_due[0] = true;
             if sun_due.len() > 1 {
                 sun_due[1] = true;
+            }
+        }
+
+        // Upgrade water from flat fallback normals once background Studio assets
+        // (e.g. `studio-extra.pack.gz` on wasm32) finish loading.
+        if let (Some(vp), Some(tgt)) = (
+            self.pipelines[sample_slot(samples)].as_mut(),
+            self.target.as_mut(),
+        ) {
+            if vp.water.try_reload_normals(device, queue) {
+                tgt.water_bg = vp.water.bind(
+                    device,
+                    &tgt.scene_copy.create_view(&Default::default()),
+                    &tgt.depth,
+                );
             }
         }
 
@@ -6014,7 +6156,8 @@ impl Renderer {
                     _ => dst.push((b.key, b.start, b.start + n)),
                 }
             }
-            let side = cascade.tile.min(SHADOW_SIZE);
+            let max_shadow = SHADOW_SIZE.min(self.caps.limits.max_texture_dimension_2d.max(1));
+            let side = self.sun.tile_side(cascade.tile).min(max_shadow);
             let depth_pass = |encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, label: &str| {
                 let mut pass = encoder
                     .begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -6242,8 +6385,8 @@ impl Renderer {
                 }
                 h.finish()
             };
-            // (the reduced binding set has no light shadow atlas to read)
-            if !self.reduced && !slots.is_empty() && self.lshadow.key != Some(key) {
+            // (the reduced binding set and mobile memory budget have no light shadow atlas to read)
+            if !self.reduced && !self.lshadow.disabled && !slots.is_empty() && self.lshadow.key != Some(key) {
                 self.lshadow.key = Some(key);
                 let n = rustudio_core::mech::LSHADOW_MAX_LIGHTS;
                 let mut slot_data = vec![0f32; n * 100];
@@ -6372,10 +6515,6 @@ impl Renderer {
         // With terrain water in view the scene is drawn in three passes:
         // the opaque scene; then (after copying its colour) the water,
         // which looks through it; then decals and see-through parts.
-        let has_glass = blended.iter().any(|e| (e.2.extra[0] as u32 & 7) == 3);
-        // See-through Neon blends against the opaque snapshot too
-        // (shader.wgsl neon_over_scene).
-        let has_neon = blended.iter().any(|e| (e.2.extra[0] as u32 & 7) == 1);
         let split = water_seen || !water_runs.is_empty() || has_glass || has_neon;
         let mut calls = 0usize;
         // The mesh (slot 0 vertices and indices) and texture (group 1) the
@@ -6902,8 +7041,8 @@ impl Renderer {
             }
             if !encoded {
                 surface_decals(&mut pass, &mut calls);
-                lines(&mut pass);
                 if !split {
+                    lines(&mut pass);
                     see_through(&mut pass, &mut calls);
                 }
             }
@@ -6987,6 +7126,7 @@ impl Renderer {
                 let mut pass = scene_pass(&mut encoder, "see-through", false, true, true);
                 pass.set_bind_group(0, &self.globals_bg, &[]);
                 see_through(&mut pass, &mut calls);
+                lines(&mut pass);
             }
         }
         if encoded {
@@ -7055,6 +7195,7 @@ impl Renderer {
         // (`draw_world_gui`): `finish_frame` records it once, after them.
         self.post_due = true;
         self.probe.flush(queue);
+        self.cull_scratch = scratch;
         // Prepare ends here: the render thread finishes (encodes) these
         // passes while this thread goes on with the frame, and submits them
         // with the post chain (RenderView::renderPerform, render_thread.rs).
@@ -7392,7 +7533,7 @@ impl Renderer {
         } else {
             Mesh::upload_pooled(&mut self.pool, device, "loaded mesh", &verts, wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, None)
         };
-        let mesh = if let Some(err) = crate::gpu_caps::block_on(oom_scope.pop()) {
+        let mesh = if let Some(err) = crate::gpu_caps::pop_error_scope(oom_scope) {
             crate::gpu_health::mark_oom("loaded mesh", &err.to_string());
             self.meshes[0].clone()
         } else {
@@ -7411,7 +7552,7 @@ impl Renderer {
             contents: bytemuck::cast_slice(verts),
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         });
-        let mesh = if let Some(err) = crate::gpu_caps::block_on(oom_scope.pop()) {
+        let mesh = if let Some(err) = crate::gpu_caps::pop_error_scope(oom_scope) {
             crate::gpu_health::mark_oom("live mesh", &err.to_string());
             self.meshes[0].clone()
         } else {
@@ -7616,13 +7757,20 @@ impl Renderer {
         self.items_generation = self.items_generation.wrapping_add(1);
         // Studio seeds material offsets from an allocation address. A DOM
         // referent supplies the equivalent stable per-instance identity here.
-        let identity = u64::from_str_radix(&r.to_string()[16..], 16).unwrap_or(0);
+        let mut identity: Option<u64> = None;
         for d in &mut draws {
             if d.mat_layer >= 0 && d.custom_mesh.is_none() && d.tex_mode == TexMode::None {
                 // Studio returns no offset for a MaterialVariant.
                 let variant = self.materials.cpu.get(d.mat_layer as usize)
                     .is_some_and(|m| rustudio_core::texture_pack::is_variant_pack(m.pack));
-                let off = if variant { [0.0; 2] } else { crate::matpack::uv_offset(d.size, d.material_id, identity) };
+                let off = if variant {
+                    [0.0; 2]
+                } else {
+                    let id = *identity.get_or_insert_with(|| {
+                        u64::from_str_radix(&r.to_string()[16..], 16).unwrap_or(0)
+                    });
+                    crate::matpack::uv_offset(d.size, d.material_id, id)
+                };
                 d.uvt[2] = off[0];
                 d.uvt[3] = off[1];
             }
@@ -7812,6 +7960,29 @@ impl Renderer {
         }
         self.per_frame.remove(&r);
         self.dyn_occluders.remove(&r);
+    }
+
+    /// Moves an existing world draw item (e.g. Terrain water) from `old` to `new`
+    /// without rebuilding its GPU meshes.
+    pub fn rekey_item(&mut self, old: Ref, new: Ref) -> bool {
+        if old == new {
+            return self.items.contains_key(&old);
+        }
+        let Some(item) = self.items.remove(&old) else {
+            return false;
+        };
+        if self.items.contains_key(&new) {
+            self.remove_item(new);
+        }
+        self.items.insert(new, item);
+        if self.per_frame.remove(&old) {
+            self.per_frame.insert(new);
+        }
+        if self.dyn_occluders.remove(&old) {
+            self.dyn_occluders.insert(new);
+        }
+        self.items_generation = self.items_generation.wrapping_add(1);
+        true
     }
 
     pub fn clear_items(&mut self) {
@@ -8067,7 +8238,7 @@ impl Renderer {
         // same order: f32::total_cmp is the order of these bits.
         // The row (the order the draws came in) last makes every key
         // distinct, so an unstable sort of these gives the stable order.
-        let packable = keys.iter().all(|k| k.key.0 < 1 << 31 && k.key.1 < 1 << 32) && rows.len() < 1 << 32;
+        let packable = keys.iter().all(|k| (k.key.0 as u64) < (1u64 << 31) && (k.key.1 as u64) < (1u64 << 32)) && (rows.len() as u64) < (1u64 << 32);
         if packable {
             let mut packed: Vec<(u64, u64, u64)> = keys
                 .iter()
@@ -8330,10 +8501,10 @@ fn to_raw(p: &PartDraw, bias: f32) -> InstanceRaw {
 
 /// shader.wgsl with the measured constants from mech.rs put in front.
 /// Globals bindings the reduced set leaves out: the local light shadow
-/// atlas (15), the BRDF table (14) and the scene probe's blend target (21).
-/// With them the part pass binds 10 + 3 + 2 textures, post 10 + 3 + 3:
-/// OpenGL's 16 texture units per pipeline.
-pub const REDUCED_BINDINGS: [u32; 3] = [14, 15, 21];
+/// atlas (15), local light shadow slots (17), the BRDF table (14) and the
+/// scene probe's blend target (21). With them the part pass binds 10 + 3 + 2
+/// textures, post 10 + 3 + 3: OpenGL's 16 texture units per pipeline.
+pub const REDUCED_BINDINGS: [u32; 4] = [14, 15, 17, 21];
 
 fn reduce_bindings<T>(reduced: bool, mut entries: Vec<T>, binding: impl Fn(&T) -> u32) -> Vec<T> {
     if reduced {
@@ -8606,68 +8777,66 @@ fn prefilter_env_mips(base_raw: &[u8], base_size: u32, atmos: Option<&Globals>) 
     for (i, lin) in src[0].1.iter().enumerate() {
         out[0].1[i * 4..i * 4 + 4].copy_from_slice(&encode_px(*lin));
     }
-    // Mips 1..levels: GGX-prefiltered in parallel across the 6 faces.
-    let face_mips: Vec<Vec<Vec<u8>>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..6)
-            .map(|f| {
-                let fetch = &fetch;
-                let encode_px = &encode_px;
-                scope.spawn(move || {
-                    let mut per_level = Vec::with_capacity(levels - 1);
-                    for l in 1..levels {
-                        let w = (base_size >> l).max(1) as usize;
-                        let rough = (l as f32 / m::ENV_SPEC_MIP_PER_ROUGHNESS).min(1.0);
-                        let a = rough * rough;
-                        let a2 = a * a;
-                        let mut bytes = vec![255u8; w * w * 4];
-                        for ty in 0..w {
-                            for tx in 0..w {
-                                let n = cube_face_dir(f, (tx as f32 + 0.5) / w as f32, (ty as f32 + 0.5) / w as f32);
-                                let up = if n.z.abs() < 0.999 { Vec3::Z } else { Vec3::X };
-                                let tx_ = up.cross(n).normalize();
-                                let ty_ = n.cross(tx_);
-                                let mut acc = [0f32; 3];
-                                let mut wsum = 0f32;
-                                for i in 0..n_samples {
-                                    let u = (i as f32 + 0.5) / n_samples as f32;
-                                    let v = (i as u32).reverse_bits() as f32 / 4294967296.0;
-                                    let phi = 2.0 * std::f32::consts::PI * v;
-                                    let cos_t = ((1.0 - u) / (1.0 + (a2 - 1.0) * u)).sqrt();
-                                    let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
-                                    let h = tx_ * (sin_t * phi.cos()) + ty_ * (sin_t * phi.sin()) + n * cos_t;
-                                    let lv = h * (2.0 * cos_t) - n;
-                                    let nl = n.dot(lv);
-                                    if nl <= 0.0 {
-                                        continue;
-                                    }
-                                    let dd = cos_t * cos_t * (a2 - 1.0) + 1.0;
-                                    let d = a2 / (std::f32::consts::PI * dd * dd);
-                                    let sample_sa = 1.0 / (n_samples as f32 * d * 0.25 + 1e-4);
-                                    let mip = (0.5 * (sample_sa / texel_sa).log2() + 1.0).max(0.0);
-                                    let m0 = mip.floor() as usize;
-                                    let t = mip - m0 as f32;
-                                    let c0 = fetch(m0, lv);
-                                    let c1 = fetch(m0 + 1, lv);
-                                    for ch in 0..3 {
-                                        acc[ch] += (c0[ch] * (1.0 - t) + c1[ch] * t) * nl;
-                                    }
-                                    wsum += nl;
-                                }
-                                let inv = 1.0 / wsum.max(1e-6);
-                                let p = (ty * w + tx) * 4;
-                                bytes[p..p + 4].copy_from_slice(&encode_px(
-                                    [acc[0] * inv, acc[1] * inv, acc[2] * inv],
-                                ));
-                            }
+    // Mips 1..levels: GGX-prefiltered across the 6 faces (parallel on native, sequential on wasm32).
+    let filter_face = |f: usize| -> Vec<Vec<u8>> {
+        let mut per_level = Vec::with_capacity(levels - 1);
+        for l in 1..levels {
+            let w = (base_size >> l).max(1) as usize;
+            let rough = (l as f32 / m::ENV_SPEC_MIP_PER_ROUGHNESS).min(1.0);
+            let a = rough * rough;
+            let a2 = a * a;
+            let mut bytes = vec![255u8; w * w * 4];
+            for ty in 0..w {
+                for tx in 0..w {
+                    let n = cube_face_dir(f, (tx as f32 + 0.5) / w as f32, (ty as f32 + 0.5) / w as f32);
+                    let up = if n.z.abs() < 0.999 { Vec3::Z } else { Vec3::X };
+                    let tx_ = up.cross(n).normalize();
+                    let ty_ = n.cross(tx_);
+                    let mut acc = [0f32; 3];
+                    let mut wsum = 0f32;
+                    for i in 0..n_samples {
+                        let u = (i as f32 + 0.5) / n_samples as f32;
+                        let v = (i as u32).reverse_bits() as f32 / 4294967296.0;
+                        let phi = 2.0 * std::f32::consts::PI * v;
+                        let cos_t = ((1.0 - u) / (1.0 + (a2 - 1.0) * u)).sqrt();
+                        let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
+                        let h = tx_ * (sin_t * phi.cos()) + ty_ * (sin_t * phi.sin()) + n * cos_t;
+                        let lv = h * (2.0 * cos_t) - n;
+                        let nl = n.dot(lv);
+                        if nl <= 0.0 {
+                            continue;
                         }
-                        per_level.push(bytes);
+                        let dd = cos_t * cos_t * (a2 - 1.0) + 1.0;
+                        let d = a2 / (std::f32::consts::PI * dd * dd);
+                        let sample_sa = 1.0 / (n_samples as f32 * d * 0.25 + 1e-4);
+                        let mip = (0.5 * (sample_sa / texel_sa).log2() + 1.0).max(0.0);
+                        let m0 = mip.floor() as usize;
+                        let t = mip - m0 as f32;
+                        let c0 = fetch(m0, lv);
+                        let c1 = fetch(m0 + 1, lv);
+                        for ch in 0..3 {
+                            acc[ch] += (c0[ch] * (1.0 - t) + c1[ch] * t) * nl;
+                        }
+                        wsum += nl;
                     }
-                    per_level
-                })
-            })
-            .collect();
+                    let inv = 1.0 / wsum.max(1e-6);
+                    let p = (ty * w + tx) * 4;
+                    bytes[p..p + 4].copy_from_slice(&encode_px(
+                        [acc[0] * inv, acc[1] * inv, acc[2] * inv],
+                    ));
+                }
+            }
+            per_level.push(bytes);
+        }
+        per_level
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let face_mips: Vec<Vec<Vec<u8>>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..6).map(|f| scope.spawn(move || filter_face(f))).collect();
         handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
+    #[cfg(target_arch = "wasm32")]
+    let face_mips: Vec<Vec<Vec<u8>>> = (0..6).map(filter_face).collect();
     for l in 1..levels {
         let w = out[l].0 as usize;
         let face_bytes = w * w * 4;
@@ -8743,65 +8912,68 @@ fn ggx_prefilter_cube(size: u32, data: &mut [u8]) {
     let n_samples = m::ENV_PREFILTER_SAMPLES;
     let base_w = src[0].0 as f32;
     let texel_sa = 4.0 * std::f32::consts::PI / (6.0 * base_w * base_w);
-    // One thread per face: each writes only its own face's levels.
-    std::thread::scope(|scope| {
-        for (f, face) in data.chunks_mut(face_len).enumerate() {
-            let fetch = &fetch;
-            let to_srgb = &to_srgb;
-            let level_off = &level_off;
-            scope.spawn(move || {
-                for l in base + 1..levels {
-                    let w = (size >> l).max(1) as usize;
-                    let rough = ((l - base) as f32 / m::ENV_SPEC_MIP_PER_ROUGHNESS).min(1.0);
-                    let a = rough * rough;
-                    let a2 = a * a;
-                    let o = level_off(l);
-                    for ty in 0..w {
-                        for tx in 0..w {
-                            let n = cube_face_dir(f, (tx as f32 + 0.5) / w as f32, (ty as f32 + 0.5) / w as f32);
-                            let up = if n.z.abs() < 0.999 { Vec3::Z } else { Vec3::X };
-                            let tx_ = up.cross(n).normalize();
-                            let ty_ = n.cross(tx_);
-                            let mut acc = [0f32; 3];
-                            let mut wsum = 0f32;
-                            for i in 0..n_samples {
-                                // Hammersley point → GGX half vector.
-                                let u = (i as f32 + 0.5) / n_samples as f32;
-                                let v = (i as u32).reverse_bits() as f32 / 4294967296.0;
-                                let phi = 2.0 * std::f32::consts::PI * v;
-                                let cos_t = ((1.0 - u) / (1.0 + (a2 - 1.0) * u)).sqrt();
-                                let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
-                                let h = tx_ * (sin_t * phi.cos()) + ty_ * (sin_t * phi.sin()) + n * cos_t;
-                                let lv = h * (2.0 * cos_t) - n;
-                                let nl = n.dot(lv);
-                                if nl <= 0.0 {
-                                    continue;
-                                }
-                                // pdf (N = V) = D / 4; the source mip whose
-                                // texel covers this sample's solid angle.
-                                let dd = cos_t * cos_t * (a2 - 1.0) + 1.0;
-                                let d = a2 / (std::f32::consts::PI * dd * dd);
-                                let sample_sa = 1.0 / (n_samples as f32 * d * 0.25 + 1e-4);
-                                let mip = (0.5 * (sample_sa / texel_sa).log2() + 1.0).max(0.0);
-                                let m0 = mip.floor() as usize;
-                                let t = mip - m0 as f32;
-                                let c0 = fetch(m0, lv);
-                                let c1 = fetch(m0 + 1, lv);
-                                for ch in 0..3 {
-                                    acc[ch] += (c0[ch] * (1.0 - t) + c1[ch] * t) * nl;
-                                }
-                                wsum += nl;
-                            }
-                            let p = o + (ty * w + tx) * 4;
-                            for ch in 0..3 {
-                                face[p + ch] = to_srgb(acc[ch] / wsum.max(1e-6));
-                            }
+    // One thread per face on native, sequential on wasm32.
+    let fill_face = |f: usize, face: &mut [u8]| {
+        for l in base + 1..levels {
+            let w = (size >> l).max(1) as usize;
+            let rough = ((l - base) as f32 / m::ENV_SPEC_MIP_PER_ROUGHNESS).min(1.0);
+            let a = rough * rough;
+            let a2 = a * a;
+            let o = level_off(l);
+            for ty in 0..w {
+                for tx in 0..w {
+                    let n = cube_face_dir(f, (tx as f32 + 0.5) / w as f32, (ty as f32 + 0.5) / w as f32);
+                    let up = if n.z.abs() < 0.999 { Vec3::Z } else { Vec3::X };
+                    let tx_ = up.cross(n).normalize();
+                    let ty_ = n.cross(tx_);
+                    let mut acc = [0f32; 3];
+                    let mut wsum = 0f32;
+                    for i in 0..n_samples {
+                        // Hammersley point → GGX half vector.
+                        let u = (i as f32 + 0.5) / n_samples as f32;
+                        let v = (i as u32).reverse_bits() as f32 / 4294967296.0;
+                        let phi = 2.0 * std::f32::consts::PI * v;
+                        let cos_t = ((1.0 - u) / (1.0 + (a2 - 1.0) * u)).sqrt();
+                        let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
+                        let h = tx_ * (sin_t * phi.cos()) + ty_ * (sin_t * phi.sin()) + n * cos_t;
+                        let lv = h * (2.0 * cos_t) - n;
+                        let nl = n.dot(lv);
+                        if nl <= 0.0 {
+                            continue;
                         }
+                        // pdf (N = V) = D / 4; the source mip whose
+                        // texel covers this sample's solid angle.
+                        let dd = cos_t * cos_t * (a2 - 1.0) + 1.0;
+                        let d = a2 / (std::f32::consts::PI * dd * dd);
+                        let sample_sa = 1.0 / (n_samples as f32 * d * 0.25 + 1e-4);
+                        let mip = (0.5 * (sample_sa / texel_sa).log2() + 1.0).max(0.0);
+                        let m0 = mip.floor() as usize;
+                        let t = mip - m0 as f32;
+                        let c0 = fetch(m0, lv);
+                        let c1 = fetch(m0 + 1, lv);
+                        for ch in 0..3 {
+                            acc[ch] += (c0[ch] * (1.0 - t) + c1[ch] * t) * nl;
+                        }
+                        wsum += nl;
+                    }
+                    let p = o + (ty * w + tx) * 4;
+                    for ch in 0..3 {
+                        face[p + ch] = to_srgb(acc[ch] / wsum.max(1e-6));
                     }
                 }
-            });
+            }
+        }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    std::thread::scope(|scope| {
+        for (f, face) in data.chunks_mut(face_len).enumerate() {
+            scope.spawn(move || fill_face(f, face));
         }
     });
+    #[cfg(target_arch = "wasm32")]
+    for (f, face) in data.chunks_mut(face_len).enumerate() {
+        fill_face(f, face);
+    }
 }
 
 /// A unit direction's cube face (wgpu order +X, −X, +Y, −Y, +Z, −Z) and its

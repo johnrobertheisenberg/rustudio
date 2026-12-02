@@ -32,71 +32,94 @@ pub struct ClassMeta {
 /// Studio's ReflectionMetadata.xml, by class (empty when not found).
 pub fn class_meta() -> &'static HashMap<String, ClassMeta> {
     static M: OnceLock<HashMap<String, ClassMeta>> = OnceLock::new();
-    M.get_or_init(|| {
-        let mut out = HashMap::new();
-        let Some(dir) = rustudio_core::default_scripts::studio_dir() else {
-            return out;
-        };
-        let Ok(text) = std::fs::read_to_string(dir.join("ReflectionMetadata.xml")) else {
-            return out;
-        };
-        let field = |chunk: &str, name: &str| -> Option<String> {
-            let key = format!("<string name=\"{name}\">");
-            let i = chunk.find(&key)? + key.len();
-            let j = chunk[i..].find("</string>")? + i;
-            Some(chunk[i..j].to_string())
-        };
-        let field_tok = |chunk: &str, name: &str| -> Option<String> {
-            let key = format!("<token name=\"{name}\">");
-            let i = chunk.find(&key)? + key.len();
-            let j = chunk[i..].find("</token>")? + i;
-            Some(chunk[i..j].to_string())
-        };
-        // PreferredParents is repeated once per parent.
-        let field_all = |chunk: &str, name: &str| -> Vec<String> {
-            let key = format!("<string name=\"{name}\">");
-            let mut out = Vec::new();
-            let mut rest = chunk;
-            while let Some(i) = rest.find(&key) {
-                rest = &rest[i + key.len()..];
-                let Some(j) = rest.find("</string>") else {
-                    break;
-                };
-                out.push(rest[..j].to_string());
-                rest = &rest[j..];
-            }
-            out
-        };
-        for chunk in text.split("<Item class=\"ReflectionMetadataClass\"").skip(1) {
-            let head = chunk.split("</Properties>").next().unwrap_or("");
-            let Some(name) = field(head, "Name") else {
-                continue;
+    static EMPTY: std::sync::LazyLock<HashMap<String, ClassMeta>> =
+        std::sync::LazyLock::new(HashMap::new);
+    if let Some(m) = M.get() {
+        return m;
+    }
+    let Some(text) = rustudio_core::assets::read_studio_text("ReflectionMetadata.xml") else {
+        return &EMPTY;
+    };
+    let mut out = HashMap::new();
+    let field = |chunk: &str, name: &str| -> Option<String> {
+        let key = format!("<string name=\"{name}\">");
+        let i = chunk.find(&key)? + key.len();
+        let j = chunk[i..].find("</string>")? + i;
+        Some(chunk[i..j].to_string())
+    };
+    let field_tok = |chunk: &str, name: &str| -> Option<String> {
+        let key = format!("<token name=\"{name}\">");
+        let i = chunk.find(&key)? + key.len();
+        let j = chunk[i..].find("</token>")? + i;
+        Some(chunk[i..j].to_string())
+    };
+    // PreferredParents is repeated once per parent.
+    let field_all = |chunk: &str, name: &str| -> Vec<String> {
+        let key = format!("<string name=\"{name}\">");
+        let mut out = Vec::new();
+        let mut rest = chunk;
+        while let Some(i) = rest.find(&key) {
+            rest = &rest[i + key.len()..];
+            let Some(j) = rest.find("</string>") else {
+                break;
             };
-            // ReflectionMetadata has one misspelled `PrefferedParent`
-            // (PluginCapabilities, a class Insert Object cannot make).
-            let mut preferred_parents = Vec::new();
-            if let Some(p) = field(head, "PreferredParent").or_else(|| field(head, "PrefferedParent")) {
-                preferred_parents.push(p);
-            }
-            preferred_parents.extend(field_all(head, "PreferredParents"));
-            preferred_parents.retain(|p| !p.is_empty());
-            out.insert(
-                name,
-                ClassMeta {
-                    category: field(head, "ClassCategory").unwrap_or_default(),
-                    explorer_order: field(head, "ExplorerOrder").and_then(|v| v.trim().parse().ok()),
-                    service_visibility: field_tok(head, "ServiceVisibility").and_then(|v| v.trim().parse().ok()),
-                    preferred_parents,
-                },
-            );
+            out.push(rest[..j].to_string());
+            rest = &rest[j..];
         }
         out
-    })
+    };
+    for chunk in text.split("<Item class=\"ReflectionMetadataClass\"").skip(1) {
+        let head = chunk.split("</Properties>").next().unwrap_or("");
+        let Some(name) = field(head, "Name") else {
+            continue;
+        };
+        // ReflectionMetadata has one misspelled `PrefferedParent`
+        // (PluginCapabilities, a class Insert Object cannot make).
+        let mut preferred_parents = Vec::new();
+        if let Some(p) = field(head, "PreferredParent").or_else(|| field(head, "PrefferedParent")) {
+            preferred_parents.push(p);
+        }
+        preferred_parents.extend(field_all(head, "PreferredParents"));
+        preferred_parents.retain(|p| !p.is_empty());
+        out.insert(
+            name,
+            ClassMeta {
+                category: field(head, "ClassCategory").unwrap_or_default(),
+                explorer_order: field(head, "ExplorerOrder").and_then(|v| v.trim().parse().ok()),
+                service_visibility: field_tok(head, "ServiceVisibility").and_then(|v| v.trim().parse().ok()),
+                preferred_parents,
+            },
+        );
+    }
+    if out.is_empty() {
+        return &EMPTY;
+    }
+    M.get_or_init(|| out)
 }
 
 /// Studio's Explorer order for a class (lower first; classes without one last).
 pub fn explorer_order(class: &str) -> i32 {
-    class_meta().get(class).and_then(|m| m.explorer_order).unwrap_or(i32::MAX)
+    if let Some(order) = class_meta().get(class).and_then(|m| m.explorer_order) {
+        return order;
+    }
+    match class {
+        "Workspace" => 1,
+        "Players" => 2,
+        "Lighting" => 3,
+        "MaterialService" => 4,
+        "NetworkClient" => 5,
+        "ReplicatedFirst" => 6,
+        "ReplicatedStorage" => 7,
+        "ServerScriptService" => 8,
+        "ServerStorage" => 9,
+        "StarterGui" => 10,
+        "StarterPack" => 11,
+        "StarterPlayer" => 12,
+        "Teams" => 13,
+        "SoundService" => 14,
+        "TextChatService" => 15,
+        _ => i32::MAX,
+    }
 }
 
 /// Studio's Insert Object category for a class ("Other" when it has none).
@@ -169,39 +192,42 @@ fn class_row(ui: &mut egui::Ui, class: &str) -> egui::Response {
 /// Per-member ReflectionMetadata: (PropertyOrder, Browsable), by (class, member).
 pub fn member_meta() -> &'static HashMap<(String, String), (Option<i32>, bool)> {
     static M: OnceLock<HashMap<(String, String), (Option<i32>, bool)>> = OnceLock::new();
-    M.get_or_init(|| {
-        let mut out = HashMap::new();
-        let Some(dir) = rustudio_core::default_scripts::studio_dir() else {
-            return out;
+    static EMPTY: std::sync::LazyLock<HashMap<(String, String), (Option<i32>, bool)>> =
+        std::sync::LazyLock::new(HashMap::new);
+    if let Some(m) = M.get() {
+        return m;
+    }
+    let Some(text) = rustudio_core::assets::read_studio_text("ReflectionMetadata.xml") else {
+        return &EMPTY;
+    };
+    let mut out = HashMap::new();
+    let field = |chunk: &str, tag: &str, name: &str| -> Option<String> {
+        let key = format!("<{tag} name=\"{name}\">");
+        let i = chunk.find(&key)? + key.len();
+        let j = chunk[i..].find('<')? + i;
+        Some(chunk[i..j].to_string())
+    };
+    for chunk in text.split("<Item class=\"ReflectionMetadataClass\"").skip(1) {
+        let head = chunk.split("</Properties>").next().unwrap_or("");
+        let Some(class) = field(head, "string", "Name") else {
+            continue;
         };
-        let Ok(text) = std::fs::read_to_string(dir.join("ReflectionMetadata.xml")) else {
-            return out;
-        };
-        let field = |chunk: &str, tag: &str, name: &str| -> Option<String> {
-            let key = format!("<{tag} name=\"{name}\">");
-            let i = chunk.find(&key)? + key.len();
-            let j = chunk[i..].find('<')? + i;
-            Some(chunk[i..j].to_string())
-        };
-        for chunk in text.split("<Item class=\"ReflectionMetadataClass\"").skip(1) {
-            let head = chunk.split("</Properties>").next().unwrap_or("");
-            let Some(class) = field(head, "string", "Name") else {
+        for mem in chunk.split("<Item class=\"ReflectionMetadataMember\"").skip(1) {
+            let mh = mem.split("</Properties>").next().unwrap_or("");
+            let Some(name) = field(mh, "string", "Name") else {
                 continue;
             };
-            for mem in chunk.split("<Item class=\"ReflectionMetadataMember\"").skip(1) {
-                let mh = mem.split("</Properties>").next().unwrap_or("");
-                let Some(name) = field(mh, "string", "Name") else {
-                    continue;
-                };
-                let order = field(mh, "string", "PropertyOrder").and_then(|v| v.trim().parse().ok());
-                let browsable = field(mh, "bool", "Browsable")
-                    .or_else(|| field(mh, "string", "Browsable"))
-                    .is_none_or(|v| !v.trim().eq_ignore_ascii_case("false"));
-                out.insert((class.clone(), name), (order, browsable));
-            }
+            let order = field(mh, "string", "PropertyOrder").and_then(|v| v.trim().parse().ok());
+            let browsable = field(mh, "bool", "Browsable")
+                .or_else(|| field(mh, "string", "Browsable"))
+                .is_none_or(|v| !v.trim().eq_ignore_ascii_case("false"));
+            out.insert((class.clone(), name), (order, browsable));
         }
-        out
-    })
+    }
+    if out.is_empty() {
+        return &EMPTY;
+    }
+    M.get_or_init(|| out)
 }
 
 /// StarterPlayer.GameSettingsAvatar (Enum.GameAvatarType): R6 0, R15 1, PlayerChoice 2.
@@ -300,9 +326,36 @@ impl Editor {
         };
         let mut chosen: Option<String> = None;
         let mut close = false;
+        let screen = ctx.content_rect();
+        let mobile = rustudio_core::rustudio_settings::mobile_ui();
+        let ime_h = crate::android_bridge::ime_height_dp(ctx.pixels_per_point());
+        let insets = crate::android_bridge::safe_insets_dp(ctx.pixels_per_point());
+        let top_min = screen.min.y + insets[1].max(6.0);
+        let avail_bottom = (screen.max.y - ime_h - insets[3].max(6.0)).max(top_min + 140.0);
+        let pop_w = 256.0;
+        let max_list_h = if mobile {
+            (avail_bottom - top_min - 56.0).clamp(110.0, 360.0)
+        } else {
+            400.0
+        };
+        let pos = if mobile {
+            let est_h = max_list_h + 44.0;
+            let px = pop.at.x.clamp(
+                screen.min.x + insets[0].max(6.0),
+                (screen.max.x - insets[2].max(6.0) - pop_w).max(screen.min.x + 6.0),
+            );
+            let py = pop
+                .at
+                .y
+                .clamp(top_min, (avail_bottom - est_h).max(top_min));
+            egui::pos2(px, py)
+        } else {
+            pop.at
+        };
         let area = egui::Area::new(egui::Id::new("insert_object_popup"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(pop.at)
+            .order(egui::Order::Tooltip)
+            .sense(Sense::click_and_drag())
+            .fixed_pos(pos)
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style()).fill(theme::PANEL_DARK).show(ui, |ui| {
                     ui.set_width(240.0);
@@ -314,6 +367,9 @@ impl Editor {
                     self.ui_rects.insert("insert.search", r.rect);
                     if pop.opened_frame + 1 >= self.game.frame_no {
                         r.request_focus();
+                        crate::android_bridge::show_keyboard_now();
+                    } else if r.clicked() || r.gained_focus() {
+                        crate::android_bridge::show_keyboard_now();
                     }
                     let q = pop.query.to_lowercase();
                     let parent_class = self
@@ -343,7 +399,7 @@ impl Editor {
                             .map(|s| s.to_string())
                             .or_else(|| classes.first().map(|s| s.to_string()));
                     }
-                    egui::ScrollArea::vertical().max_height(400.0).show(ui, |ui| {
+                    egui::ScrollArea::vertical().max_height(max_list_h).show(ui, |ui| {
                         if !recommended.is_empty() {
                             ui.label(RichText::new("Recommended").color(theme::TEXT_DIM));
                             for c in &recommended {

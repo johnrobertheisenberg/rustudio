@@ -41,7 +41,7 @@ enum State {
     /// The mesh's bytes weren't there yet (still downloading at spawn: a character's
     /// Head asked before its mesh arrived stayed a box for good): asked again after
     /// a moment.
-    Missing(std::time::Instant),
+    Missing(rustudio_core::time::Instant),
 }
 
 struct Store {
@@ -56,6 +56,8 @@ const CACHE_VERSION: &str = "hacd-c0.01-v1";
 fn store() -> &'static Store {
     static S: OnceLock<Store> = OnceLock::new();
     S.get_or_init(|| {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
         let workers = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
@@ -87,6 +89,7 @@ fn store() -> &'static Store {
                         .insert(job, st);
                 })
                 .ok();
+        }
         }
         Store {
             states: Mutex::new(HashMap::new()),
@@ -328,9 +331,45 @@ pub enum Lookup {
     Unavailable,
 }
 
+/// True while a mesh collider is waiting on background work (V-HACD on native,
+/// or async mesh download on single-threaded `wasm32`).
+pub fn is_pending(id: &str, fidelity: u32) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = fidelity;
+        if rustudio_core::assets::mesh_triangles(id).is_some() {
+            return false;
+        }
+        return rustudio_core::assets::asset_ref(id).is_some_and(|a| {
+            matches!(
+                rustudio_core::assets::public_prefetch(a.id),
+                rustudio_core::assets::Fetch::Pending
+            )
+        });
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        matches!(hulls(id, fidelity), Lookup::Pending)
+    }
+}
+
 /// The convex pieces for a mesh at a fidelity (Hull, Default or Precise),
 /// starting the work in the background the first time.
 pub fn hulls(id: &str, fidelity: u32) -> Lookup {
+    // On single-threaded wasm32 there are no V-HACD worker threads; wait for
+    // remote mesh bytes via async prefetch, then compute a fast convex hull
+    // inline (anchored Default/Precise parts use `col::trimesh` in physics.rs).
+    #[cfg(target_arch = "wasm32")]
+    let fidelity = {
+        let _ = fidelity;
+        if rustudio_core::assets::mesh_triangles(id).is_none() {
+            if is_pending(id, FIDELITY_HULL) {
+                return Lookup::Pending;
+            }
+            return Lookup::Unavailable;
+        }
+        FIDELITY_HULL
+    };
     let s = store();
     let key = (id.to_string(), fidelity);
     {
@@ -346,7 +385,7 @@ pub fn hulls(id: &str, fidelity: u32) -> Lookup {
         if fidelity == FIDELITY_HULL {
             let st = match compute(id, fidelity) {
                 Some(h) => State::Ready(Arc::new(h)),
-                None if rustudio_core::assets::mesh_triangles(id).is_none() => State::Missing(std::time::Instant::now()),
+                None if rustudio_core::assets::mesh_triangles(id).is_none() => State::Missing(rustudio_core::time::Instant::now()),
                 None => State::Failed,
             };
             states.insert(key, st.clone());
@@ -356,7 +395,7 @@ pub fn hulls(id: &str, fidelity: u32) -> Lookup {
             };
         }
         if rustudio_core::assets::mesh_triangles(id).is_none() {
-            states.insert(key, State::Missing(std::time::Instant::now()));
+            states.insert(key, State::Missing(rustudio_core::time::Instant::now()));
             return Lookup::Unavailable;
         }
         states.insert(key.clone(), State::Pending);
@@ -369,7 +408,7 @@ pub fn hulls(id: &str, fidelity: u32) -> Lookup {
 /// Waits (up to `timeout`) for a pending decomposition: for tests.
 #[allow(dead_code)]
 pub fn wait_ready(id: &str, fidelity: u32, timeout: std::time::Duration) -> Lookup {
-    let start = std::time::Instant::now();
+    let start = rustudio_core::time::Instant::now();
     let mut fetched = false;
     loop {
         match hulls(id, fidelity) {

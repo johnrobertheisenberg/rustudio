@@ -70,13 +70,15 @@ struct ShadowSlot {
     vp: array<mat4x4<f32>, 6>, // per face (+X, −X, +Y, −Y, +Z, −Z): view-projection
     pos: vec4<f32>,            // light position, w 1 / Range
 };
-// (Bindings 14, 15 and 21 are left out of the reduced binding set for
-// OpenGL's 16 texture units: render.rs REDUCED_BINDINGS.)
+// (Bindings 14, 15, 17 and 21 are left out of the reduced binding set for
+// OpenGL's 16 texture units / WebGL2's zero storage buffers: render.rs REDUCED_BINDINGS.)
 //#if FULL_BINDINGS
 @group(0) @binding(15) var lshadow_tex: texture_2d<f32>;
 //#endif
 @group(0) @binding(16) var lshadow_sampler: sampler;
+//#if FULL_BINDINGS
 @group(0) @binding(17) var<storage, read> lshadow_slots: array<ShadowSlot>;
+//#endif
 @group(0) @binding(20) var localgrid_tex: texture_3d<f32>;
 @group(0) @binding(12) var lightocc_tex: texture_3d<f32>;
 // The scene environment probe (env_probe.rs): PrefilteredEnvIndoorTexture
@@ -398,25 +400,81 @@ struct PartIn {
     @location(13) tint: vec4<f32>,     // SurfaceAppearance.Color (sRGB, 0..1), w 1 = drawn with a SurfaceAppearance
 };
 
+fn pack4u8(v: vec4<f32>) -> u32 {
+    let c = vec4<u32>(clamp(v, vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0 + 0.5);
+    return (c.x & 255u) | ((c.y & 255u) << 8u) | ((c.z & 255u) << 16u) | ((c.w & 255u) << 24u);
+}
+
+fn unpack4u8(p: u32) -> vec4<f32> {
+    return vec4<f32>(
+        f32(p & 255u),
+        f32((p >> 8u) & 255u),
+        f32((p >> 16u) & 255u),
+        f32((p >> 24u) & 255u),
+    ) * (1.0 / 255.0);
+}
+
+// Packed into 7 vec4 inter-stage locations (0..6) so WebGL2 contexts with
+// strict MAX_VARYING_VECTORS = 8 (e.g. Firefox/LibreWolf RFP) link cleanly.
 struct PartOut {
     @builtin(position) clip: vec4<f32>,
-    @location(0) world: vec3<f32>,
-    @location(1) normal: vec3<f32>,
-    @location(2) color: vec4<f32>,
-    @location(3) extra: vec4<f32>,
-    @location(4) local: vec3<f32>,
-    @location(5) uv: vec2<f32>,
-    @location(6) emissive: vec3<f32>,
-    @location(7) emissive_albedo: f32,
-    @location(8) half: vec3<f32>,
-    @location(9) objn: vec3<f32>,
-    // Material map scale per stud (uvt.xy).
-    @location(10) mscale: vec4<f32>,
-    @location(11) @interpolate(flat) oblique: u32,
-    // Mesh vertex colour (sRGB, squared per fragment) and alpha; (1, 1, 1, 1) without one.
-    @location(12) vtint: vec4<f32>,
-    @location(13) @interpolate(flat) tint: vec4<f32>,
+    @location(0) p0: vec4<f32>, // xyz = world, w = uv.x
+    @location(1) p1: vec4<f32>, // xyz = normal, w = uv.y
+    @location(2) p2: vec4<f32>, // xyz = local, w = vcol_a
+    @location(3) p3: vec4<f32>, // xyz = objn, w = vcol_r
+    @location(4) p4: vec4<f32>, // x = vcol_g, y = vcol_b, zw = mscale.zw
+    @location(5) @interpolate(flat) f0: vec4<u32>,
+    @location(6) @interpolate(flat) f1: vec4<u32>,
 };
+
+struct PartData {
+    world: vec3<f32>,
+    normal: vec3<f32>,
+    color: vec4<f32>,
+    extra: vec4<f32>,
+    local: vec3<f32>,
+    uv: vec2<f32>,
+    emissive: vec3<f32>,
+    emissive_albedo: f32,
+    half: vec3<f32>,
+    objn: vec3<f32>,
+    mscale: vec4<f32>,
+    oblique: u32,
+    vtint: vec4<f32>,
+    tint: vec4<f32>,
+};
+
+fn unpack_part(in: PartOut) -> PartData {
+    var d: PartData;
+    d.world = in.p0.xyz;
+    d.normal = in.p1.xyz;
+    d.uv = vec2<f32>(in.p0.w, in.p1.w);
+    d.local = in.p2.xyz;
+    d.objn = in.p3.xyz;
+    let inst_c = unpack4u8(in.f0.x);
+    let inst_lin = vec4<f32>(sq(inst_c.rgb), inst_c.a);
+    let vcol_kind = (in.f0.z >> 21u) & 3u;
+    let vcol_rgb = vec3<f32>(in.p3.w, in.p4.x, in.p4.y);
+    d.color = select(inst_lin, vec4<f32>(vcol_rgb, inst_lin.a), vcol_kind == 1u);
+    d.vtint = select(vec4<f32>(1.0), vec4<f32>(vcol_rgb, in.p2.w), vcol_kind == 2u);
+    d.tint = unpack4u8(in.f0.y);
+    let code = in.f0.z & 0xFFFFu;
+    let mode = (in.f0.z >> 16u) & 0xFu;
+    d.oblique = (in.f0.z >> 20u) & 1u;
+    let hover = (in.f0.z >> 23u) & 1u;
+    let refl = f32((in.f0.z >> 24u) & 255u) * (1.0 / 255.0);
+    let packed = in.f0.w & 0xFFFFFu;
+    d.extra = vec4<f32>(f32(code), f32(packed), refl + select(0.0, 2.0, hover != 0u), f32(mode));
+    d.emissive_albedo = f32((in.f0.w >> 20u) & 0xFFFu) * (4.0 / 4095.0);
+    let em_xy = unpack2x16float(in.f1.x);
+    let emz_hz = unpack2x16float(in.f1.y);
+    let h_xy = unpack2x16float(in.f1.z);
+    let ms_xy = unpack2x16float(in.f1.w);
+    d.emissive = vec3<f32>(em_xy, emz_hz.x);
+    d.half = vec3<f32>(h_xy, emz_hz.y);
+    d.mscale = vec4<f32>(ms_xy, in.p4.zw);
+    return d;
+}
 
 @group(0) @binding(7) var studs_tex: texture_2d<f32>;
 @group(0) @binding(8) var studs_sampler: sampler;
@@ -482,31 +540,32 @@ fn part_out(v: PartIn) -> PartOut {
     // Reverse-Z: a tiny stable nudge per part (size.w) so coplanar faces of
     // two parts don't flicker.
     o.clip.z = o.clip.z * (1.0 + v.size.w);
-    o.world = world;
-    o.normal = normalize(n);
-    o.color = v.color;
-    o.vtint = vec4<f32>(1.0);
+    var vcol_kind = 0u;
+    var vcol_rgb = vec3<f32>(1.0);
+    var vcol_a = 1.0;
     if (v.vcol.a > 0.5) {
-        o.color = vec4<f32>(sq(v.vcol.rgb), v.color.a);
+        vcol_kind = 1u;
+        vcol_rgb = sq(v.vcol.rgb);
     } else if (v.vcol.a < -0.5) {
         // Mesh vertex colours (mesh.rs gpu_colors): Studio's part VS takes
         // VARYING2 = COLOR0 × the instance colour, alpha included; fs_part
         // multiplies it into Color or the texture (texture × VARYING2)².
         // Squared in fs_part, after interpolation, as Studio's FS does: a
         // 0.2 → 0.8 gradient is 0.5² at its midpoint (DefaultUnified*FS).
-        o.vtint = vec4<f32>(v.vcol.rgb, -v.vcol.a - 1.0);
+        vcol_kind = 2u;
+        vcol_rgb = v.vcol.rgb;
+        vcol_a = -v.vcol.a - 1.0;
     }
-    o.extra = v.extra;
-    o.local = v.pos * v.size.xyz;
-    o.uv = v.uv * v.uvt.xy + select(v.uvt.zw, vec2<f32>(0.0), v.uvt.w < 0.0);
+    let local = v.pos * v.size.xyz;
+    var uv_out = v.uv * v.uvt.xy + select(v.uvt.zw, vec2<f32>(0.0), v.uvt.w < 0.0);
     if (v.uvt.w < 0.0 && v.uvt.w > -2.5) {
         // CSGMDL plane IDs: Studio. Tag zero preserves UVs.
         // MeshParts without TextureID share the normal-selected stud projection below.
         // Loaded positions are centered and divided by decoded extent.
-        // o.local restores studs (normalized position * current Size).
+        // local restores studs (normalized position * current Size).
         // This branch is for resized unions and MeshParts. Unchanged
         // unions use the -3 sentinel above to preserve authored UVs.
-        let p = o.local;
+        let p = local;
         let modern = v.projection.w >= 9.0;
         let tag = u32(v.projection.w) - select(0u, 8u, modern);
         var uv = v.uv;
@@ -527,16 +586,35 @@ fn part_out(v: PartIn) -> PartOut {
                 uv = vec2<f32>(select(p.x, -p.x, v.normal.y > 0.0), -p.z);
             } else if (v.normal.z < 0.0) { uv = vec2<f32>(-p.x, -p.y); }
         }
-        o.uv = uv * v.uvt.xy;
+        uv_out = uv * v.uvt.xy;
     }
 
-    o.emissive = v.emissive.rgb;
-    o.emissive_albedo = v.emissive.w;
-    o.tint = v.tint;
-    o.half = v.size.xyz * 0.5;
-    o.objn = v.normal;
-    o.oblique = select(0u, 1u, v.projection.x == -99.0);
-    o.mscale = v.uvt;
+    let half = v.size.xyz * 0.5;
+    let code = u32(v.extra.x + 0.5) & 0xFFFFu;
+    let packed = u32(v.extra.y + 0.5) & 0xFFFFFu;
+    let hover = select(0u, 1u, v.extra.z >= 1.5);
+    let refl = clamp(v.extra.z - 2.0 * f32(hover), 0.0, 1.0);
+    let refl_u8 = u32(refl * 255.0 + 0.5) & 255u;
+    let mode = u32(v.extra.w + 0.5) & 0xFu;
+    let oblique = select(0u, 1u, v.projection.x == -99.0);
+    let em_a = u32(clamp(v.emissive.w, 0.0, 4.0) * (4095.0 / 4.0) + 0.5) & 0xFFFu;
+    o.p0 = vec4<f32>(world, uv_out.x);
+    o.p1 = vec4<f32>(normalize(n), uv_out.y);
+    o.p2 = vec4<f32>(local, vcol_a);
+    o.p3 = vec4<f32>(v.normal, vcol_rgb.r);
+    o.p4 = vec4<f32>(vcol_rgb.g, vcol_rgb.b, v.uvt.z, v.uvt.w);
+    o.f0 = vec4<u32>(
+        pack4u8(vec4<f32>(sqrt(max(v.color.rgb, vec3<f32>(0.0))), v.color.a)),
+        pack4u8(v.tint),
+        code | (mode << 16u) | (oblique << 20u) | (vcol_kind << 21u) | (hover << 23u) | (refl_u8 << 24u),
+        packed | (em_a << 20u),
+    );
+    o.f1 = vec4<u32>(
+        pack2x16float(v.emissive.xy),
+        pack2x16float(vec2<f32>(v.emissive.z, half.z)),
+        pack2x16float(half.xy),
+        pack2x16float(v.uvt.xy),
+    );
     return o;
 }
 
@@ -1057,15 +1135,17 @@ fn face_studs(objn: vec3<f32>, local: vec3<f32>, half: vec3<f32>, oblique: u32) 
 // fractional edges blend in Studio's encoded see-through pass).
 @fragment
 fn fs_decal_depth(in: PartOut) -> @location(0) vec4<f32> {
-    let mode = u32(in.extra.w + 0.5);
-    let decal_clamp = mode == 2u && all(abs(in.mscale - vec4<f32>(1.0, 1.0, 0.0, 0.0)) < vec4<f32>(1e-4));
+    let pd = unpack_part(in);
+    let in_uv = pd.uv;
+    let mode = u32(pd.extra.w + 0.5);
+    let decal_clamp = mode == 2u && all(abs(pd.mscale - vec4<f32>(1.0, 1.0, 0.0, 0.0)) < vec4<f32>(1e-4));
     let edge_px = 0.5 / vec2<f32>(textureDimensions(tex));
-    let suv = select(in.uv, clamp(in.uv, edge_px, vec2<f32>(1.0) - edge_px), decal_clamp);
+    let suv = select(in_uv, clamp(in_uv, edge_px, vec2<f32>(1.0) - edge_px), decal_clamp);
     let ta = textureSample(tex, tex_sampler, suv).a;
     if (mode == 2u) {
-        if (ta * in.color.a < 1.0) { discard; }
-    } else if (mode == 4u && in.color.a >= 0.999) {
-        if (ta * in.vtint.a < 0.5) { discard; }
+        if (ta * pd.color.a < 1.0) { discard; }
+    } else if (mode == 4u && pd.color.a >= 0.999) {
+        if (ta * pd.vtint.a < 0.5) { discard; }
     } else {
         discard;
     }
@@ -1126,26 +1206,26 @@ fn see_out(c: vec3<f32>, w: f32, a: f32) -> vec4<f32> {
 }
 
 @fragment
-fn fs_part(in: PartOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    return part_shade(in, front);
+fn fs_part(in: PartOut) -> @location(0) vec4<f32> {
+    return part_shade(in);
 }
 
 @fragment
-fn fs_part_enc(in: PartOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+fn fs_part_enc(in: PartOut) -> @location(0) vec4<f32> {
     ENC_OUT = true;
-    return part_shade(in, front);
+    return part_shade(in);
 }
 
 @fragment
-fn fs_part_cutout(in: PartOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+fn fs_part_cutout(in: PartOut) -> @location(0) vec4<f32> {
     CUTOUT_OUT = 1u;
-    return part_shade(in, front);
+    return part_shade(in);
 }
 
 @fragment
-fn fs_part_cutout_test(in: PartOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+fn fs_part_cutout_test(in: PartOut) -> @location(0) vec4<f32> {
     CUTOUT_OUT = 2u;
-    return part_shade(in, front);
+    return part_shade(in);
 }
 
 @group(1) @binding(0) var see_scene: texture_multisampled_2d<f32>;
@@ -1179,39 +1259,42 @@ fn placeholder_checker(base: vec3<f32>, objn: vec3<f32>, local: vec3<f32>, half:
 /// Performance > Shading detail "Low": the sun (one shadow-map tap), its
 /// ambient and the fog. No material maps, sky reflection, light grid, local
 /// lights or specular. Called from part_shade after the box faces' surfaces.
-fn part_shade_low(in: PartOut, front: bool, base: vec3<f32>, alpha: f32, kind: f32) -> vec4<f32> {
+fn part_shade_low(in: PartOut, base: vec3<f32>, alpha: f32, kind: f32) -> vec4<f32> {
+    let pd = unpack_part(in);
+    let in_world = pd.world;
+    let in_normal = pd.normal;
     var c: vec3<f32>;
     if (kind > 0.5 && kind < 1.5) {
         // Neon: its own colour, unlit (cheap and the same as the full path).
         c = base * base * NEON_GLOW;
     } else {
-        let n = select(-normalize(in.normal), normalize(in.normal), front);
+        let n = normalize(in_normal);
         let l = normalize(g.sun_dir.xyz);
         let ndl = max(dot(n, l), 0.0);
         var light = g.ambient.rgb + g.outdoor.rgb * sky_gain();
         var coarse_shadow = 1.0;
         if (g.perf.w > 0.5) {
-            let grid = light_grid_channels(in.world, n);
-            light = g.ambient.rgb + g.outdoor.rgb * grid.x * sky_gain() + local_grid_light(in.world, n);
+            let grid = light_grid_channels(in_world, n);
+            light = g.ambient.rgb + g.outdoor.rgb * grid.x * sky_gain() + local_grid_light(in_world, n);
             coarse_shadow = grid.y;
         }
         if (ndl > 0.0) {
             var shadow = coarse_shadow;
             if (g.bloom.z > 0.5) {
-                let m = sun_shadow_map(in.world);
+                let m = sun_shadow_map(in_world);
                 if (m >= 0.0) { shadow = m; }
             }
             light += g.sun_color.rgb * g.sun_dir.w * ndl * shadow * sun_cover();
         }
         c = base * light;
     }
-    c = c + vec3<f32>(0.004, 0.008, 0.014) * step(1.5, in.extra.z);
+    c = c + vec3<f32>(0.004, 0.008, 0.014) * step(1.5, pd.extra.z);
     let see_through_neon = kind > 0.5 && kind < 1.5 && alpha < 0.999;
     var visibility = 1.0;
     if (g.fog.z > 0.5) {
-        let f = fog_amount(length(in.world - g.cam_pos.xyz));
+        let f = fog_amount(length(in_world - g.cam_pos.xyz));
         visibility = 1.0 - f;
-        c = mix(c, fog_rgb_at(in.world), f);
+        c = mix(c, fog_rgb_at(in_world), f);
     }
     if (see_through_neon) {
         // DefaultUnifiedNeonFS transparent variant (#460): _1033 = vis * alpha.
@@ -1222,91 +1305,92 @@ fn part_shade_low(in: PartOut, front: bool, base: vec3<f32>, alpha: f32, kind: f
     return see_out(c, alpha, alpha);
 }
 
-// The low Studio material programs compute their coordinates and lamp
-// terms per vertex. Store the projected UV and lamp cosine in the
-// varying that the full fragment program uses for emissive properties.
+// The low Studio material programs share the compact 7-varying PartOut layout.
 @vertex
 fn vs_part_opaque_low(v: PartIn) -> PartOut {
-    var o = part_out(v);
-    let projected = face_studs(o.objn, o.local, o.half, o.oblique) * o.mscale.xy + o.mscale.zw;
-    let mapped = (u32(o.extra.x + 0.5) & 8u) != 0u;
-    let nl = dot(o.normal, g.sun_dir.xyz);
-    o.emissive = vec3<f32>(select(projected, o.uv, mapped), nl);
-    // Studio's low material VS puts a Blinn lobe in VARYING5.w.
-    // The flat-material gloss is computed once with the ambient constants.
-    let gloss = g.low_ambient.w;
-    let h = normalize(g.sun_dir.xyz + normalize(g.cam_pos.xyz - o.world));
-    o.mscale.w = max(nl, 0.0) * (gloss * 0.055556) * exp2(gloss * 0.50359976 * (dot(o.normal, h) - 1.0));
-    return o;
+    return part_out(v);
 }
 
 // The lowest solid-part pipeline has no transparent branches, normal maps
 // or per-pixel light lists. Opaque fragments can keep early depth testing.
 fn shade_opaque_low(in: PartOut, use_shadow_map: bool) -> vec4<f32> {
     if (g.perf.y > 0.5) { return vec4<f32>(0.02, 0.03, 0.02, 1.0); }
-    let code = u32(in.extra.x + 0.5);
+    let pd = unpack_part(in);
+    let in_world = pd.world;
+    let in_normal = pd.normal;
+    let in_uv = pd.uv;
+    let in_local = pd.local;
+    let in_emissive_albedo = pd.emissive_albedo;
+    let code = u32(pd.extra.x + 0.5);
     let kind = f32(code & 7u);
     let layer = i32(code >> 4u) - 1;
-    let mode = u32(in.extra.w + 0.5);
-    let uv_dx = dpdx(in.uv);
-    let uv_dy = dpdy(in.uv);
-    let mat_dx = dpdx(in.emissive.xy);
-    let mat_dy = dpdy(in.emissive.xy);
-    let local_dx = dpdx(in.local);
-    let local_dy = dpdy(in.local);
-    let vertex_tint = sq(in.vtint.rgb);
-    var base = in.color.rgb * vertex_tint;
+    let mode = u32(pd.extra.w + 0.5);
+    let mapped = (code & 8u) != 0u;
+    let projected = face_studs(pd.objn, in_local, pd.half, pd.oblique) * pd.mscale.xy + pd.mscale.zw;
+    let mat_uv = select(projected, in_uv, mapped);
+    let uv_dx = dpdx(in_uv);
+    let uv_dy = dpdy(in_uv);
+    let mat_dx = dpdx(mat_uv);
+    let mat_dy = dpdy(mat_uv);
+    let local_dx = dpdx(in_local);
+    let local_dy = dpdy(in_local);
+    let vertex_tint = sq(pd.vtint.rgb);
+    var base = pd.color.rgb * vertex_tint;
     if (mode != 0u) {
-        let sample = textureSampleGrad(tex, tex_sampler, in.uv, uv_dx, uv_dy);
+        let sample = textureSampleGrad(tex, tex_sampler, in_uv, uv_dx, uv_dy);
         let raw = select(1.055 * pow(sample.rgb, vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055),
             12.92 * sample.rgb, sample.rgb <= vec3<f32>(0.0031308));
         let squared = raw * raw;
-        if (mode == 1u && in.tint.w > 0.5) {
-            let under = sqrt(max(in.color.rgb, vec3<f32>(0.0))) * in.vtint.rgb;
-            base = sq(mix(under, raw * in.tint.rgb * sqrt(max(in.emissive_albedo, 0.0)), sample.a));
+        if (mode == 1u && pd.tint.w > 0.5) {
+            let under = sqrt(max(pd.color.rgb, vec3<f32>(0.0))) * pd.vtint.rgb;
+            base = sq(mix(under, raw * pd.tint.rgb * sqrt(max(in_emissive_albedo, 0.0)), sample.a));
         } else if (mode == 1u) {
-            base = mix(base, squared * in.emissive_albedo * vertex_tint, sample.a);
+            base = mix(base, squared * in_emissive_albedo * vertex_tint, sample.a);
         } else if (mode == 5u) {
             base *= squared;
         } else if (mode == 6u) {
-            base = sq(raw * mix(vec3<f32>(1.0), in.tint.rgb, sample.a)) * max(in.emissive_albedo, 0.0);
+            base = sq(raw * mix(vec3<f32>(1.0), pd.tint.rgb, sample.a)) * max(in_emissive_albedo, 0.0);
         } else {
-            base = squared * in.emissive_albedo * vertex_tint;
+            base = squared * in_emissive_albedo * vertex_tint;
         }
     } else if (layer >= 0 && u32(layer) < MAT_PARAM_LAYERS) {
         let kind_params = mat_params[5u * u32(layer) + 1u];
         let tiling = mat_params[5u * u32(layer)].w;
         let a = textureSampleGrad(mat_albedo, low_material_sampler,
-            in.emissive.xy * tiling, layer, mat_dx * tiling, mat_dy * tiling);
+            mat_uv * tiling, layer, mat_dx * tiling, mat_dy * tiling);
         let shader_type = u32(kind_params.z + 0.5);
         let tint = select(1.0, a.a, kind_params.w > 0.5 && shader_type != 10u && shader_type != 11u);
         base = sq(mix(vec3<f32>(1.0), sqrt(max(base, vec3<f32>(0.0))), vec3<f32>(tint)) * a.rgb);
     }
-    let packed = u32(in.extra.y + 0.5);
+    let packed = u32(pd.extra.y + 0.5);
     let faces = (packed >> 1u) & 0x3FFFFu;
     if (faces != 0u) {
-        base *= surface_shade(faces, in.objn, in.local, in.half, local_dx, local_dy);
+        base *= surface_shade(faces, pd.objn, in_local, pd.half, local_dx, local_dy);
     }
     if ((packed & 1u) != 0u) {
-        base = placeholder_checker(base, in.objn, in.local, in.half, in.oblique);
+        base = placeholder_checker(base, pd.objn, in_local, pd.half, pd.oblique);
     }
-    let n = normalize(in.normal);
-    let grid = light_grid_channels(in.world, n);
-    let ndl = max(in.emissive.z, 0.0);
-    let back_light = max(-in.emissive.z, 0.0);
+    let n = normalize(in_normal);
+    let grid = light_grid_channels(in_world, n);
+    let nl = dot(n, g.sun_dir.xyz);
+    let ndl = max(nl, 0.0);
+    let back_light = max(-nl, 0.0);
     var shadow = grid.y;
     if (use_shadow_map && (ndl > 0.0 || back_light > 0.0) && g.bloom.z > 0.5) {
-        let mapped = sun_shadow_map(in.world);
-        shadow = select(shadow, mapped, mapped >= 0.0);
+        let mapped_s = sun_shadow_map(in_world);
+        shadow = select(shadow, mapped_s, mapped_s >= 0.0);
     }
     let lamp = g.sun_color.rgb * g.sun_dir.w;
     let direct = lamp * ndl + g.lamp1.rgb * back_light;
     let light = g.low_ambient.rgb + g.low_outdoor.rgb * grid.x * sky_gain()
-        + local_grid_light(in.world, n) + direct * shadow * sun_cover();
-    let highlight = lamp * (0.1 * in.mscale.w * shadow * sun_cover());
+        + local_grid_light(in_world, n) + direct * shadow * sun_cover();
+    let gloss = g.low_ambient.w;
+    let h = normalize(g.sun_dir.xyz + normalize(g.cam_pos.xyz - in_world));
+    let blinn = ndl * (gloss * 0.055556) * exp2(gloss * 0.50359976 * (dot(n, h) - 1.0));
+    let highlight = lamp * (0.1 * blinn * shadow * sun_cover());
     var color = select(base * light + highlight, base * base * NEON_GLOW, kind > 0.5 && kind < 1.5);
     if (g.fog.z > 0.5) {
-        color = mix(color, fog_rgb_at(in.world), fog_amount(length(in.world - g.cam_pos.xyz)));
+        color = mix(color, fog_rgb_at(in_world), fog_amount(length(in_world - g.cam_pos.xyz)));
     }
     return vec4<f32>(color, 1.0);
 }
@@ -1334,12 +1418,19 @@ const SPEC_SPECIAL_KINDS: bool = true;
 // SPEC_DEBUG_VIEWS false: the frame has no debug view (sky_rot.z <= 0.5).
 const SPEC_DEBUG_VIEWS: bool = true;
 
-fn part_shade(in: PartOut, front: bool) -> vec4<f32> {
+fn part_shade(in: PartOut) -> vec4<f32> {
     // RUSTUDIO_PROBE_FLAT: the raster alone (overdraw, depth, MSAA), with no
     // shading: a measurement switch, not a quality level.
     if (g.perf.y > 0.5) { return vec4<f32>(0.02, 0.03, 0.02, 1.0); }
+    let pd = unpack_part(in);
+    let in_world = pd.world;
+    let in_normal = pd.normal;
+    let in_uv = pd.uv;
+    let in_local = pd.local;
+    let in_oblique = pd.oblique;
+    let in_emissive_albedo = pd.emissive_albedo;
     // extra.x: shading kind (0..7), + 8 mesh-UV mapping, + 16 × (layer + 1).
-    let code = u32(in.extra.x + 0.5);
+    let code = u32(pd.extra.x + 0.5);
     let kind = f32(code & 7u);
     let layer = i32(code >> 4u) - 1;
     // Modern Realistic lighting uses the HQ material variant even when
@@ -1347,29 +1438,33 @@ fn part_shade(in: PartOut, front: bool) -> vec4<f32> {
     let material_lq = layer >= 0 && !spec_pred(32u, g.env_spec.z > 0.5) && spec_pred(16u, g.sun_color.w > 0.5);
     // Material map coordinate and its screen gradients (taken here, in
     // uniform control flow): the mesh's UVs, or the box face in studs.
-    var muv = face_studs(in.objn, in.local, in.half, in.oblique) * in.mscale.xy + in.mscale.zw;
+    var muv = face_studs(pd.objn, in_local, pd.half, in_oblique) * pd.mscale.xy + pd.mscale.zw;
     if ((code & 8u) != 0u) {
-        muv = in.uv;
+        muv = in_uv;
     }
     let mdx = dpdx(muv);
     let mdy = dpdy(muv);
-    let wdx = dpdx(in.world);
-    let wdy = dpdy(in.world);
-    // Two-sided meshes: flip geometric normals only on actual backfaces so
-    // meshes with custom/transferred front-face normals keep their authored
-    // lighting instead of inverting at dot(n, V) == 0.
-    let geo_n = select(-normalize(in.normal), normalize(in.normal), front);
+    let wdx = dpdx(in_world);
+    let wdy = dpdy(in_world);
+    let udx = dpdx(in_uv);
+    let udy = dpdy(in_uv);
+    let ddx = dpdx(in_local);
+    let ddy = dpdy(in_local);
+    var geo_n = normalize(in_normal);
+    // Two-sided meshes: light the side that faces the camera, whatever the
+    // triangle winding (imported meshes wind either way).
+    if (dot(geo_n, g.cam_pos.xyz - in_world) < 0.0) { geo_n = -geo_n; }
     var n = geo_n;
-    let vtint = sq(in.vtint.rgb);
-    var base = in.color.rgb * vtint;
-    var alpha = in.color.a;
+    let vtint = sq(pd.vtint.rgb);
+    var base = pd.color.rgb * vtint;
+    var alpha = pd.color.a;
     // Studio's opaque pass ignores VARYING2.w and texel alpha (MeshPart
     // TextureID, SpecialMesh TextureId: transparent texels draw their RGB);
     // once the part is translucent (Transparency > 0) both multiply alpha
     // (2026-11-13 Studio quads, docs/MECHANICS.md "Lighting model").
     let translucent = alpha < 0.999;
     if (translucent) {
-        alpha = alpha * in.vtint.a;
+        alpha = alpha * pd.vtint.a;
     }
     // Textures: 1 = over the part colour (mesh textures, clothing), 2 =
     // decal (its own alpha, tinted by Color3). Studio squares the raw texel
@@ -1379,18 +1474,19 @@ fn part_shade(in: PartOut, front: bool) -> vec4<f32> {
     // its byte value, then squared. The part colour is squared already.
     // An untiled Decal clamps at the image's edges (a skinned mesh's
     // projection reaches past them: skin.rs decal_base); tiled Textures repeat.
-    let decal_clamp = select(0u, u32(in.extra.w + 0.5), SPEC_TEXTURED) == 2u && all(abs(in.mscale - vec4<f32>(1.0, 1.0, 0.0, 0.0)) < vec4<f32>(1e-4));
+    let decal_clamp = select(0u, u32(pd.extra.w + 0.5), SPEC_TEXTURED) == 2u && all(abs(pd.mscale - vec4<f32>(1.0, 1.0, 0.0, 0.0)) < vec4<f32>(1e-4));
     let edge_px = 0.5 / vec2<f32>(textureDimensions(tex));
-    let suv = select(in.uv, clamp(in.uv, edge_px, vec2<f32>(1.0) - edge_px), decal_clamp);
+    let suv = select(in_uv, clamp(in_uv, edge_px, vec2<f32>(1.0) - edge_px), decal_clamp);
     let t_s = textureSample(tex, tex_sampler, suv);
     let t_raw = select(1.055 * pow(max(t_s.rgb, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055), 12.92 * t_s.rgb, t_s.rgb <= vec3<f32>(0.0031308));
     let t = vec4<f32>(t_raw * t_raw, t_s.a);
-    let emask = textureSample(emissive_tex, tex_sampler, in.uv).r;
-    let mode = select(0u, u32(in.extra.w + 0.5), SPEC_TEXTURED);
+    let emask = textureSample(emissive_tex, tex_sampler, in_uv).r;
+    let sa = textureSample(surface_tex, tex_sampler, in_uv);
+    let mode = select(0u, u32(pd.extra.w + 0.5), SPEC_TEXTURED);
     if (SPEC_SPECIAL_KINDS && kind == 6.0) {
         // DefaultUnifiedForcefieldFS: the texture encodes pulse phase in
         // red (not albedo), with a minimum 5% rim coverage. No lighting.
-        let view = normalize(g.cam_pos.xyz - in.world);
+        let view = normalize(g.cam_pos.xyz - in_world);
         let rim = 1.0 - clamp(2.0 * abs(dot(n, view)), 0.0, 1.0);
         let phase = abs(cos(0.3 * g.cam_pos.w) * cos(g.cam_pos.w));
         // Texture samplers decode sRGB; the pulse uses the original byte.
@@ -1398,39 +1494,39 @@ fn part_shade(in: PartOut, front: bool) -> vec4<f32> {
         let pulse = select(0.0, (1.0 - clamp(13.0 * abs(red - phase), 0.0, 1.0)) * t.a, mode != 0u && red > 0.0);
         let edge = max(rim, pulse);
         let cover = alpha * max(mix(pulse, 1.0, edge) * edge, 0.05);
-        let fog = fog_amount(length(in.world - g.cam_pos.xyz));
-        return see_out(mix(base, fog_rgb_at(in.world), fog), cover, cover * (1.0 - fog));
+        let fog = fog_amount(length(in_world - g.cam_pos.xyz));
+        return see_out(mix(base, fog_rgb_at(in_world), fog), cover, cover * (1.0 - fog));
     }
     // A SurfaceAppearance (Studio's SurfaceAppearanceFS): its Color
     // multiplies the raw texel (VARYING7, a per-instance constant), the
     // vertex colour only the part colour (VARYING2); every AlphaMode mixes
     // before squaring. Overlay: mix(VARYING2, texel x Color, a); Transparency:
     // texel x Color, alpha x a; TintMask: mix(texel, texel x Color, a).
-    let surface = in.tint.w > 0.5;
-    let sa_raw = t_raw * in.tint.rgb * sqrt(max(in.emissive_albedo, 0.0));
+    let surface = pd.tint.w > 0.5;
+    let sa_raw = t_raw * pd.tint.rgb * sqrt(max(in_emissive_albedo, 0.0));
     if (mode == 1u && surface) {
-        let under = sqrt(max(in.color.rgb, vec3<f32>(0.0))) * in.vtint.rgb;
+        let under = sqrt(max(pd.color.rgb, vec3<f32>(0.0))) * pd.vtint.rgb;
         let raw = mix(under, sa_raw, t.a);
         base = raw * raw;
     } else if (mode == 1u) {
-        base = mix(base, t.rgb * in.emissive_albedo * vtint, t.a);
+        base = mix(base, t.rgb * in_emissive_albedo * vtint, t.a);
     } else if (mode == 6u) {
-        let raw = t_raw * mix(vec3<f32>(1.0), in.tint.rgb, t.a) * sqrt(max(in.emissive_albedo, 0.0));
+        let raw = t_raw * mix(vec3<f32>(1.0), pd.tint.rgb, t.a) * sqrt(max(in_emissive_albedo, 0.0));
         base = raw * raw;
     } else if (mode == 2u) {
         base = t.rgb * base;
         alpha = alpha * t.a;
     } else if (mode == 3u) {
-        base = t.rgb * in.emissive_albedo * vtint;
+        base = t.rgb * in_emissive_albedo * vtint;
         if (translucent) { alpha = alpha * t.a; }
     } else if (mode == 5u) {
-        base = t.rgb * in.color.rgb * vtint;
+        base = t.rgb * pd.color.rgb * vtint;
         if (translucent) { alpha = alpha * t.a; }
     } else if (mode == 4u) {
         // SurfaceAppearance AlphaMode Transparency: texel x Color, blended
         // by VARYING2.w x texel alpha at any Transparency (render.rs pass_of).
-        base = select(t.rgb * in.emissive_albedo * vtint, sa_raw * sa_raw, surface);
-        alpha = in.color.a * in.vtint.a * t.a;
+        base = select(t.rgb * in_emissive_albedo * vtint, sa_raw * sa_raw, surface);
+        alpha = pd.color.a * pd.vtint.a * t.a;
     }
     // Performance > Shading detail: Low skips the material atlas below and
     // takes part_shade_low after the box faces' surfaces. Glass, water and
@@ -1445,9 +1541,6 @@ fn part_shade(in: PartOut, front: bool) -> vec4<f32> {
     // Tiled FS); -1 = the flat parts' per-material value (env_spec.y).
     var mat_rough = -1.0;
     var mat_metal = 0.0;
-    let sa = textureSample(surface_tex, tex_sampler, in.uv);
-    let udx = dpdx(in.uv);
-    let udy = dpdy(in.uv);
     if (!(spec_pred(4u, g.perf.w > 0.5) && cheap_material) && (mode == 1u || mode >= 3u) && textureDimensions(surface_tex).x > 1u) {
         mat_rough = sa.b;
         mat_metal = sa.a;
@@ -1457,7 +1550,7 @@ fn part_shade(in: PartOut, front: bool) -> vec4<f32> {
             let bitangent = (wdy * udx.x - wdx * udy.x) / det;
             // The HQ SurfaceAppearance pass fades the tangent-space normal
             // toward the geometric normal with the environment specular distance.
-            let distance = length(g.cam_pos.xyz - in.world);
+            let distance = length(g.cam_pos.xyz - in_world);
             let normal_weight = clamp(1.0 - distance * ENV_SPEC_FADE, 0.0, 1.0);
             let tn = mix(vec3<f32>(0.0, 0.0, 1.0), mat_normal(sa), normal_weight);
             let tt = normalize(tangent - n * dot(n, tangent));
@@ -1589,22 +1682,20 @@ fn part_shade(in: PartOut, front: bool) -> vec4<f32> {
         }
         }
     }
-    let packed = u32(in.extra.y + 0.5);
-    let ddx = dpdx(in.local);
-    let ddy = dpdy(in.local);
+    let packed = u32(pd.extra.y + 0.5);
     // The six faces' surfaces (18 bits; bit 19 is CastShadow, vs_shadow's).
     let faces = (packed >> 1u) & 0x3FFFFu;
     if (faces != 0u) {
-        base *= surface_shade(faces, in.objn, in.local, in.half, ddx, ddy);
+        base *= surface_shade(faces, pd.objn, in_local, pd.half, ddx, ddy);
     }
     // Mesh placeholder: Studio's 4×4-stud checkerboard box.
     if ((packed & 1u) == 1u) {
-        base = placeholder_checker(base, in.objn, in.local, in.half, in.oblique);
+        base = placeholder_checker(base, pd.objn, in_local, pd.half, in_oblique);
     }
     // Performance > Shading detail Low: the box faces' surfaces above still
     // draw (one texel); the lighting below is what costs.
     if (low_part) {
-        return part_shade_low(in, front, base, alpha, kind);
+        return part_shade_low(in, base, alpha, kind);
     }
     if (spec_pred(8u, g.lamp1.w > 1.5)) {
         // A ViewportFrame (vf_render.rs): Ambient² + LightColor² × N·L
@@ -1623,27 +1714,27 @@ fn part_shade(in: PartOut, front: bool) -> vec4<f32> {
         // WaterTransparency is how much of what's behind shows (the HQ
         // shader's depth blend). From below, the surface is the lit colour.
         // emissive.x = WaterReflectance, emissive.y = WaterTransparency.
-        let up = normalize(in.normal);
-        let below = dot(up, g.cam_pos.xyz - in.world) < 0.0;
+        let up = normalize(in_normal);
+        let below = dot(up, g.cam_pos.xyz - in_world) < 0.0;
         if (under_water() && (!below || up.y < WATER_INSIDE_MIN_UP)) {
             discard;
         }
-        let vd = normalize(in.world - g.cam_pos.xyz);
-        let shadow = sun_shadow(in.world, up);
-        let lit = base * (g.ambient.rgb + g.outdoor.rgb * light_grid(in.world, up) * sky_gain()
+        let vd = normalize(in_world - g.cam_pos.xyz);
+        let shadow = sun_shadow(in_world, up);
+        let lit = base * (g.ambient.rgb + g.outdoor.rgb * light_grid(in_world, up) * sky_gain()
             + g.sun_color.rgb * g.sun_dir.w * shadow * WATER_SUN);
-        let fres = clamp((clamp(0.78 - 2.5 * abs(dot(n, vd)), 0.0, 1.0) + 0.3) * in.emissive.x, 0.0, 1.0);
+        let fres = clamp((clamp(0.78 - 2.5 * abs(dot(n, vd)), 0.0, 1.0) + 0.3) * pd.emissive.x, 0.0, 1.0);
         if (below) {
             c = lit;
             alpha = WATER_BELOW_ALPHA;
         } else {
             c = mix(lit, sky_color(reflect(vd, n)), fres);
-            alpha = clamp(1.0 - in.emissive.y * (1.0 - fres), 0.0, 1.0);
+            alpha = clamp(1.0 - pd.emissive.y * (1.0 - fres), 0.0, 1.0);
         }
         if (g.fog.z > 0.5) {
-            let d = length(in.world - g.cam_pos.xyz);
+            let d = length(in_world - g.cam_pos.xyz);
             let f = fog_amount(d);
-            c = mix(c, fog_rgb_at(in.world), f);
+            c = mix(c, fog_rgb_at(in_world), f);
         }
         return see_out(c, alpha, alpha);
     } else if (kind > 0.5 && kind < 1.5) {
@@ -1658,29 +1749,29 @@ fn part_shade(in: PartOut, front: bool) -> vec4<f32> {
         // because the glass pipeline uses blend: None.
         let l = normalize(g.sun_dir.xyz);
         let ndl = max(dot(n, l), 0.0);
-        let shadow = select(1.0, sun_shadow(in.world, geo_n), ndl > 0.0);
-        let sv = light_grid(in.world, geo_n);
+        let shadow = select(1.0, sun_shadow(in_world, geo_n), ndl > 0.0);
+        let sv = light_grid(in_world, geo_n);
         c = base * (g.ambient.rgb + g.outdoor.rgb * sv * sky_gain()
             + g.sun_color.rgb * g.sun_dir.w * ndl * shadow * sun_cover());
         if (spec_pred(4u, g.perf.w > 0.5)) {
-            c += base * local_grid_light(in.world, geo_n);
+            c += base * local_grid_light(in_world, geo_n);
         }
     } else {
         let l = normalize(g.sun_dir.xyz);
         let ndl = max(dot(n, l), 0.0);
-        let shadow = select(1.0, sun_shadow(in.world, geo_n), ndl > 0.0);
+        let shadow = select(1.0, sun_shadow(in_world, geo_n), ndl > 0.0);
         // Studio's skylight scales OutdoorAmbient and the sky's diffuse
         // light (SkyAmbient, AmbientCube[0..5] in the FS): the light grid,
         // parts and terrain alike.
-        let sv = light_grid(in.world, geo_n);
+        let sv = light_grid(in_world, geo_n);
         let is_glass = SPEC_SPECIAL_KINDS && kind > 2.5 && kind < 3.5;
         // Studio's HQ part FS (DefaultUnifiedFlatOpaqueFS / TiledFS /
         // PlasticReflectionFS variant 3, Studio measurements "Environment light
         // and AO"). s = EnvironmentSpecularScale, fading out with distance;
         // ShadowMap / Future only (env_spec.z).
-        let v = normalize(g.cam_pos.xyz - in.world);
+        let v = normalize(g.cam_pos.xyz - in_world);
         let nv = max(dot(n, v), 1e-4);
-        let fade = clamp(1.0 - length(g.cam_pos.xyz - in.world) * ENV_SPEC_FADE, 0.0, 1.0);
+        let fade = clamp(1.0 - length(g.cam_pos.xyz - in_world) * ENV_SPEC_FADE, 0.0, 1.0);
         let sS = select(0.0, g.sky_grad[1].w * fade, spec_pred(32u, g.env_spec.z > 0.5));
         // DefaultUnifiedFlatOpaqueVS decodes the flat material's gloss
         // byte to perceptual roughness. SmoothPlastic's highlight matches
@@ -1690,7 +1781,7 @@ fn part_shade(in: PartOut, front: bool) -> vec4<f32> {
         let rough = select(flat_rough, ENV_ROUGH_BASE + ENV_ROUGH_SCALE * mat_rough, mat_rough >= 0.0);
         // Reflectance: Studio draws such parts with PlasticReflectionFS: the
         // albedo becomes the sharp sky reflection by Reflectance, no metal.
-        let refl = in.extra.z - 2.0 * step(1.5, in.extra.z);
+        let refl = pd.extra.z - 2.0 * step(1.5, pd.extra.z);
         let reflective = refl > 0.0 && !is_glass;
         let metal = select(mat_metal * sS, 0.0, reflective || is_glass);
         let f0 = mix(vec3<f32>(0.04), base, metal);
@@ -1728,7 +1819,7 @@ fn part_shade(in: PartOut, front: bool) -> vec4<f32> {
         let voxel_sun = spec_pred(16u, g.sun_color.w > 0.5) && !spec_pred(32u, g.env_spec.z > 0.5);
         var back = select(0.0, -nl, nl < 0.0 && g.bloom.z < 0.5);
         if (voxel_sun && nl < 0.0) {
-            back = -nl * sun_shadow(in.world, geo_n);
+            back = -nl * sun_shadow(in_world, geo_n);
         }
         // LQ TiledFS.0 uses AmbientColorNoIBL / SkyAmbientNoIBL and
         // geometric (vertex) normals, with no environment BRDF contribution.
@@ -1736,7 +1827,7 @@ fn part_shade(in: PartOut, front: bool) -> vec4<f32> {
             + g.ambient.rgb + g.outdoor.rgb * sv * sky_gain()
             + (kd - fs * sS * kd) * sun_light
             + g.lamp1.rgb * kd * back;
-        let local = local_pbr(in.world, select(n, geo_n, spec_pred(16u, g.sun_color.w > 0.5)), v, rough, f0, kd, sS);
+        let local = local_pbr(in_world, select(n, geo_n, spec_pred(16u, g.sun_color.w > 0.5)), v, rough, f0, kd, sS);
         light += local.diffuse;
         sun_spec += local.specular;
         // RUSTUDIO_SHADE_DEBUG light / local / sun / ambient: that light alone, no albedo.
@@ -1746,8 +1837,8 @@ fn part_shade(in: PartOut, front: bool) -> vec4<f32> {
             if (dm > 5.5 && dm < 6.5) { dl = local.diffuse; }
             else if (dm > 6.5 && dm < 7.5) { dl = (kd - fs * sS * kd) * sun_light; }
             else if (dm > 10.5) { dl = vec3<f32>(sv); }
-            else if (dm > 9.5) { dl = vec3<f32>(light_grid_sun(in.world, n)); }
-            else if (dm > 8.5) { dl = vec3<f32>(max(sun_shadow_map(in.world), 0.0)); }
+            else if (dm > 9.5) { dl = vec3<f32>(light_grid_sun(in_world, n)); }
+            else if (dm > 8.5) { dl = vec3<f32>(max(sun_shadow_map(in_world), 0.0)); }
             else if (dm > 7.5) { dl = light - local.diffuse - (kd - fs * sS * kd) * sun_light; }
             return vec4<f32>(dl * 0.25, 1.0);
         }
@@ -1768,8 +1859,8 @@ fn part_shade(in: PartOut, front: bool) -> vec4<f32> {
                 * mix(vec3<f32>(1.0), base, 0.5);
             let grazing = 0.8 * (1.0 - nv) * (1.0 - nv) * clamp(2.0 * alpha, 0.0, 1.0);
             var scene = vec4<f32>(0.0);
-            if (alpha < 0.999) { scene = glass_scene_at(in.world, n, alpha); }
-            let tinted = scene.rgb * mix(vec3<f32>(1.0), sqrt(max(in.color.rgb, vec3<f32>(0.0))), clamp(2.0 * alpha, 0.0, 1.0));
+            if (alpha < 0.999) { scene = glass_scene_at(in_world, n, alpha); }
+            let tinted = scene.rgb * mix(vec3<f32>(1.0), sqrt(max(pd.color.rgb, vec3<f32>(0.0))), clamp(2.0 * alpha, 0.0, 1.0));
             // GlassTransparentFS.8 _1111 includes alpha once here and
             // once in the scene composite below (the shader's intentional a²).
             let lit = mix(light * base * a, reflection, refl);
@@ -1786,8 +1877,8 @@ fn part_shade(in: PartOut, front: bool) -> vec4<f32> {
     c += material_emission * base;
     // SurfaceAppearance emission: ColorMap x EmissiveMask x EmissiveTint x
     // EmissiveStrength, unlit.
-    if ((mode == 1u || mode >= 3u) && any(in.emissive > vec3<f32>(0.0))) {
-        c += t.rgb * emask * in.emissive;
+    if ((mode == 1u || mode >= 3u) && any(pd.emissive > vec3<f32>(0.0))) {
+        c += t.rgb * emask * pd.emissive;
     }
     // Debug views (RUSTUDIO_SHADE_DEBUG): world normal, or surface colour.
     if (!SPEC_DEBUG_VIEWS) {
@@ -1796,22 +1887,22 @@ fn part_shade(in: PartOut, front: bool) -> vec4<f32> {
     } else if (g.sky_rot.z > 1.5 && g.sky_rot.z < 2.5) {
         c = base;
     } else if (g.sky_rot.z > 2.5 && g.sky_rot.z < 3.5) {
-        c = sq(vec3<f32>(fract(in.uv), 0.0));
+        c = sq(vec3<f32>(fract(in_uv), 0.0));
     } else if (g.sky_rot.z > 3.5 && g.sky_rot.z < 4.5) {
-        c = vec3<f32>(light_grid(in.world, n));
+        c = vec3<f32>(light_grid(in_world, n));
     }
     // Hover highlight.
-    c = c + vec3<f32>(0.004, 0.008, 0.014) * step(1.5, in.extra.z);
+    c = c + vec3<f32>(0.004, 0.008, 0.014) * step(1.5, pd.extra.z);
     // Premultiplied (see-through parts blend One, OneMinusSrcAlpha).
     let see_through_neon = kind > 0.5 && kind < 1.5 && alpha < 0.999;
     // Fog (FogStart..FogEnd, FogColor); DefaultUnifiedNeonFS mixes Neon
     // toward the fog colour by the same visibility.
     var visibility = 1.0;
     if (g.fog.z > 0.5) {
-        let d = length(in.world - g.cam_pos.xyz);
+        let d = length(in_world - g.cam_pos.xyz);
         let f = fog_amount(d);
         visibility = 1.0 - f;
-        c = mix(c, fog_rgb_at(in.world), f);
+        c = mix(c, fog_rgb_at(in_world), f);
     }
     if (see_through_neon) {
         // DefaultUnifiedNeonFS transparent variant (#460): _1033 = vis * alpha.
@@ -1821,7 +1912,7 @@ fn part_shade(in: PartOut, front: bool) -> vec4<f32> {
         return neon_over_scene(c, a, in.clip.xy);
     }
     if (glass_scene_alpha >= 0.0) {
-        let visibility = select(1.0, 1.0 - fog_amount(length(in.world - g.cam_pos.xyz)), g.fog.z > 0.5);
+        let visibility = select(1.0, 1.0 - fog_amount(length(in_world - g.cam_pos.xyz)), g.fog.z > 0.5);
         // (No blending: the composite replaces the pixel.)
         return see_out(c, 1.0, glass_scene_alpha * visibility);
     }
@@ -1850,13 +1941,14 @@ struct WaterParams {
 @vertex
 fn vs_water(v: PartIn) -> PartOut {
     var o = part_out(v);
-    let p = o.world;
+    let p = o.p0.xyz;
     // Two crossing sine waves (SmoothWater VS), fading with view depth.
     let fade = clamp(1.0 - length(p - g.cam_pos.xyz) * wp.view.z, 0.0, 1.0);
     let k = wp.wave.x;
     let dy = (sin((p.z - p.x) * k - wp.wave.y) + sin((p.z + p.x) * k + wp.wave.y)) * wp.wave.z * fade;
-    o.world = vec3<f32>(p.x, p.y + dy, p.z);
-    o.clip = g.view_proj * vec4<f32>(o.world, 1.0);
+    let world = vec3<f32>(p.x, p.y + dy, p.z);
+    o.p0 = vec4<f32>(world, o.p0.w);
+    o.clip = g.view_proj * vec4<f32>(world, 1.0);
     return o;
 }
 
@@ -1915,30 +2007,34 @@ fn water_reflection(world: vec3<f32>, ray: vec3<f32>, env: vec3<f32>) -> vec3<f3
 
 @fragment
 fn fs_water(in: PartOut) -> @location(0) vec4<f32> {
+    let pd = unpack_part(in);
+    let in_world = pd.world;
+    let in_normal = pd.normal;
+    let in_uv = pd.uv;
     let cam = g.cam_pos.xyz;
     let px = in.clip.xy;
-    let water_d = length(in.world - cam);
+    let water_d = length(in_world - cam);
     // Its own depth test against the opaque scene (no depth attachment).
     let behind = scene_world(px);
     let scene_d0 = (g.view_proj * vec4<f32>(behind, 1.0)).w;
-    let view_d = (g.view_proj * vec4<f32>(in.world, 1.0)).w;
+    let view_d = (g.view_proj * vec4<f32>(in_world, 1.0)).w;
     if (scene_d0 < view_d - 0.05) {
         discard;
     }
     // Native captured water uses cull-none and shades every interface.
     // Keep exit walls/bottoms; reverse-Z and scene depth resolve coverage.
-    let up = normalize(in.normal);
-    let v = normalize(cam - in.world);
+    let up = normalize(in_normal);
+    let v = normalize(cam - in_world);
     // Ripples: the normal maps projected along the face's main axis every
     // 20 studs (× 0.05), two frames blended; normal X / Y in .w / .y.
     let a = abs(up);
-    var uv = in.world.xz;
+    var uv = in_world.xz;
     var s = 1.0;
     if (a.x > a.y && a.x >= a.z) {
-        uv = in.world.zy;
+        uv = in_world.zy;
         s = 0.0;
     } else if (a.z > a.y && a.z > a.x) {
-        uv = in.world.xy;
+        uv = in_world.xy;
         s = 0.0;
     }
     uv = uv * 0.05;
@@ -1947,13 +2043,13 @@ fn fs_water(in: PartOut) -> @location(0) vec4<f32> {
     // samples are blended by barycentric weight, so the 20-stud tile never
     // repeats visibly. The bytes and weights come packed in the UVs (water
     // mesh, viewport.rs).
-    let packed_x = floor(in.uv.x * 0.25 + 1e-3);
-    let packed_y = floor(in.uv.y * 0.25 + 1e-3);
+    let packed_x = floor(in_uv.x * 0.25 + 1e-3);
+    let packed_y = floor(in_uv.y * 0.25 + 1e-3);
     let r0 = packed_x - floor(packed_x / 256.0) * 256.0;
     let r1 = floor(packed_x / 256.0);
     let r2 = packed_y;
-    let b0 = clamp(in.uv.x - packed_x * 4.0, 0.0, 1.0);
-    let b1 = clamp(in.uv.y - packed_y * 4.0, 0.0, 1.0);
+    let b0 = clamp(in_uv.x - packed_x * 4.0, 0.0, 1.0);
+    let b1 = clamp(in_uv.y - packed_y * 4.0, 0.0, 1.0);
     let bw = vec3<f32>(b0, b1, max(1.0 - b0 - b1, 0.0)) / max(b0 + b1 + max(1.0 - b0 - b1, 0.0), 1e-4);
     let o0 = vec2<f32>(r0, floor(r0 * 2.6651442)) * 0.1;
     let o1 = vec2<f32>(r1, floor(r1 * 2.6651442)) * 0.1;
@@ -1980,9 +2076,9 @@ fn fs_water(in: PartOut) -> @location(0) vec4<f32> {
     // SmoothWaterFSUnified: the reflection blend deliberately stays unnormalized.
     let nr = mix(up, nm, 0.25);
     // The lit water colour (as the LQ shader: no N·L).
-    let shadow = sun_shadow(in.world, up);
-    let lit = in.color.rgb * (g.ambient.rgb + g.outdoor.rgb * light_grid(in.world, up) * sky_gain()
-        + env_cube(nm, light_grid(in.world, up))
+    let shadow = sun_shadow(in_world, up);
+    let lit = pd.color.rgb * (g.ambient.rgb + g.outdoor.rgb * light_grid(in_world, up) * sky_gain()
+        + env_cube(nm, light_grid(in_world, up))
         + g.sun_color.rgb * g.sun_dir.w * shadow * WATER_SUN);
     // Refraction: the scene behind, offset by the ripples (0.05 of the
     // view), unless what's there is in front of the water.
@@ -2005,9 +2101,9 @@ fn fs_water(in: PartOut) -> @location(0) vec4<f32> {
         let under = mix(refr, lit, cover);
         let reflected = reflect(-v, nr);
         let tint = mix(g.sky_grad[1].rgb, g.sky_grad[0].rgb, clamp(reflected.y * 1.5882353, 0.0, 1.0));
-        let env = sky_color(reflected) * tint * light_grid(in.world, up);
-        let fres = clamp((clamp(0.78 - 2.5 * abs(dot(nr, v)), 0.0, 1.0) + 0.3) * in.emissive.x, 0.0, 1.0);
-        c = mix(under, water_reflection(in.world, reflected, env), fres);
+        let env = sky_color(reflected) * tint * light_grid(in_world, up);
+        let fres = clamp((clamp(0.78 - 2.5 * abs(dot(nr, v)), 0.0, 1.0) + 0.3) * pd.emissive.x, 0.0, 1.0);
+        c = mix(under, water_reflection(in_world, reflected, env), fres);
         // Sun glint: GGX, roughness 0.089 + 0.911 × the map's .x, F0 0.02.
         let l = normalize(g.sun_dir.xyz);
         let hv = normalize(v + l);
@@ -2023,7 +2119,7 @@ fn fs_water(in: PartOut) -> @location(0) vec4<f32> {
         c += fr * dterm * clamp(dot(nm, l) * shadow, 0.0, 1.0) * g.sun_color.rgb * g.sun_dir.w * spec_fade * sun_cover();
     }
     if (g.fog.z > 0.5) {
-        c = mix(c, fog_rgb_at(in.world), fog_amount(water_d));
+        c = mix(c, fog_rgb_at(in_world), fog_amount(water_d));
     }
     return vec4<f32>(c, 1.0);
 }
@@ -2047,16 +2143,14 @@ struct TerrainIn {
 // MSAA can cover a blade sliver without covering the pixel center. Use a
 // covered interpolation point so thin triangles cannot extrapolate root/tip
 // lighting and world positions far outside their vertex ranges.
+// Packed into 5 inter-stage locations (0..4) for WebGL2 MAX_VARYING_VECTORS = 8.
 struct TerrainOut {
     @builtin(position) clip: vec4<f32>,
-    @location(0) @interpolate(perspective, centroid) world: vec3<f32>,
-    @location(1) @interpolate(perspective, centroid) normal: vec3<f32>,
-    @location(2) @interpolate(perspective, centroid) bary: vec3<f32>,
+    @location(0) @interpolate(perspective, centroid) t0: vec4<f32>, // xyz = world, w = uv2.x
+    @location(1) @interpolate(perspective, centroid) t1: vec4<f32>, // xyz = normal, w = uv2.y
+    @location(2) @interpolate(perspective, centroid) bary: vec2<f32>, // xy = bary.xy
     @location(3) @interpolate(perspective, centroid) uv01: vec4<f32>,
-    @location(4) @interpolate(perspective, centroid) uv2: vec2<f32>,
-    @location(5) @interpolate(flat) palette: vec4<u32>,
-    @location(6) @interpolate(flat) axis: vec4<u32>,
-    @location(7) @interpolate(flat) rnd: vec4<u32>,
+    @location(4) @interpolate(flat) pal_axis_rnd: vec3<u32>,
 };
 
 struct GrassOut {
@@ -2067,6 +2161,14 @@ struct GrassOut {
     @location(3) @interpolate(perspective, centroid) grass_direct: vec3<f32>,
     @location(4) @interpolate(perspective, centroid) grass_view: vec4<f32>,
 };
+
+fn pack4u8_u(v: vec4<u32>) -> u32 {
+    return (v.x & 255u) | ((v.y & 255u) << 8u) | ((v.z & 255u) << 16u) | ((v.w & 255u) << 24u);
+}
+
+fn unpack4u8_u(p: u32) -> vec4<u32> {
+    return vec4<u32>(p & 255u, (p >> 8u) & 255u, (p >> 16u) & 255u, (p >> 24u) & 255u);
+}
 
 // Per palette entry (material × 3 + face), four vec4s:
 // [tiling, detiling, rotation, layer (−1 = none)], [height remap scale,
@@ -2173,18 +2275,16 @@ fn vs_terrain(v: TerrainIn) -> TerrainOut {
     var o: TerrainOut;
     let p = v.pos;
     o.clip = g.view_proj * vec4<f32>(p, 1.0);
-    o.world = p;
-    o.normal = v.normal.xyz;
     let corner = u32(round(v.normal.w * 127.0));
-    o.bary = vec3<f32>(f32(corner == 0u), f32(corner == 1u), f32(corner == 2u));
+    o.bary = vec2<f32>(f32(corner == 0u), f32(corner == 1u));
     o.uv01 = vec4<f32>(
         terrain_uv(v.pos, v.palette.x, v.axis.x, v.rnd.x),
         terrain_uv(v.pos, v.palette.y, v.axis.y, v.rnd.y),
     );
-    o.uv2 = terrain_uv(v.pos, v.palette.z, v.axis.z, v.rnd.z);
-    o.palette = v.palette;
-    o.axis = v.axis;
-    o.rnd = v.rnd;
+    let uv2 = terrain_uv(v.pos, v.palette.z, v.axis.z, v.rnd.z);
+    o.t0 = vec4<f32>(p, uv2.x);
+    o.t1 = vec4<f32>(v.normal.xyz, uv2.y);
+    o.pal_axis_rnd = vec3<u32>(pack4u8_u(v.palette), pack4u8_u(v.axis), pack4u8_u(v.rnd));
     return o;
 }
 
@@ -2354,6 +2454,13 @@ override TERRAIN_LOW: bool = false;
 
 @fragment
 fn fs_terrain(in: TerrainOut) -> @location(0) vec4<f32> {
+    let in_world = in.t0.xyz;
+    let in_normal = in.t1.xyz;
+    let in_uv2 = vec2<f32>(in.t0.w, in.t1.w);
+    let in_bary = vec3<f32>(in.bary.x, in.bary.y, max(1.0 - in.bary.x - in.bary.y, 0.0));
+    let in_palette = unpack4u8_u(in.pal_axis_rnd.x);
+    let in_axis = unpack4u8_u(in.pal_axis_rnd.y);
+    let in_rnd = unpack4u8_u(in.pal_axis_rnd.z);
     // Opt-in capture: same animated geometry, rasterizer and depth writes.
     // Red = exposed terrain, green = decoration blade. No lighting inference.
     if (TERRAIN_CAPTURE_ID) {
@@ -2361,85 +2468,85 @@ fn fs_terrain(in: TerrainOut) -> @location(0) vec4<f32> {
     }
     // RUSTUDIO_PROBE_FLAT (see part_shade).
     if (g.perf.z > 0.5) { return vec4<f32>(0.02, 0.03, 0.02, 1.0); }
-    let n0 = normalize(in.normal);
+    let n0 = normalize(in_normal);
     // Keep derivatives in uniform control flow before the single-sample branch.
     let d0x = dpdx(in.uv01.xy);
     let d0y = dpdy(in.uv01.xy);
     let d1x = dpdx(in.uv01.zw);
     let d1y = dpdy(in.uv01.zw);
-    let d2x = dpdx(in.uv2);
-    let d2y = dpdy(in.uv2);
+    let d2x = dpdx(in_uv2);
+    let d2y = dpdy(in_uv2);
     let cheap = TERRAIN_LOW || (g.perf.w > 0.5 && g.perf.x < 1.5);
-    let a0 = tp.p[in.palette.x * 4u];
-    let same_mat = in.palette.x == in.palette.y && in.palette.y == in.palette.z
-        && in.axis.x == in.axis.y && in.axis.y == in.axis.z;
+    let a0 = tp.p[in_palette.x * 4u];
+    let same_mat = in_palette.x == in_palette.y && in_palette.y == in_palette.z
+        && in_axis.x == in_axis.y && in_axis.y == in_axis.z;
     let far = clamp(sqrt(max(dot(d0x, d0x), dot(d0y, d0y))) * 7.0, 0.0, 1.0);
     let single_sample = same_mat && (
-        (in.rnd.x == in.rnd.y && in.rnd.y == in.rnd.z)
+        (in_rnd.x == in_rnd.y && in_rnd.y == in_rnd.z)
         || (a0.y == 0.0 && a0.z == 0.0)
         || i32(a0.w) < 0
         || far >= 1.0
     );
-    let s0 = terrain_sample(in.uv01.xy, d0x, d0y, in.palette.x, cheap);
+    let s0 = terrain_sample(in.uv01.xy, d0x, d0y, in_palette.x, cheap);
     var s1 = s0;
     var s2 = s0;
     if (!single_sample) {
-        s1 = terrain_sample(in.uv01.zw, d1x, d1y, in.palette.y, cheap);
-        s2 = terrain_sample(in.uv2, d2x, d2y, in.palette.z, cheap);
+        s1 = terrain_sample(in.uv01.zw, d1x, d1y, in_palette.y, cheap);
+        s2 = terrain_sample(in_uv2, d2x, d2y, in_palette.z, cheap);
     }
     // The low terrain variant blends authored albedo using the triangulated
     // weights, and lights the geometric normal with the same grids as parts.
     if (cheap) {
-        let yc = select(s0.ycocg * in.bary.x + s1.ycocg * in.bary.y + s2.ycocg * in.bary.z, s0.ycocg, single_sample);
+        let yc = select(s0.ycocg * in_bary.x + s1.ycocg * in_bary.y + s2.ycocg * in_bary.z, s0.ycocg, single_sample);
         let albedo = vec3<f32>(yc.x - yc.z + yc.y, yc.x + yc.z, yc.x - yc.z - yc.y);
-        let grid = light_grid_channels(in.world, n0);
+        let grid = light_grid_channels(in_world, n0);
         let direct = max(dot(n0, normalize(g.sun_dir.xyz)), 0.0);
         var shadow = grid.y;
         if (g.bloom.z > 0.5 && direct > 0.0) {
-            let visibility = sun_shadow_map(in.world);
+            let visibility = sun_shadow_map(in_world);
             shadow = select(shadow, visibility, visibility >= 0.0);
         }
         let sun = g.sun_color.rgb * g.sun_dir.w * direct * shadow;
         let light = g.ambient.rgb + g.outdoor.rgb * grid.x * sky_gain()
-            + local_grid_light(in.world, n0) + sun * sun_cover();
+            + local_grid_light(in_world, n0) + sun * sun_cover();
         var c = albedo * albedo * light;
         if (g.fog.z > 0.5) {
-            c = mix(c, fog_rgb_at(in.world), fog_amount(length(in.world - g.cam_pos.xyz)));
+            c = mix(c, fog_rgb_at(in_world), fog_amount(length(in_world - g.cam_pos.xyz)));
         }
         return vec4<f32>(c, 1.0);
     }
     // Height blend (FS HQ): each corner's height remapped and weighted by its
     // barycentric; the highest wins over a softness of bary · sharpness; back
     // to plain barycentrics as the texture gets small on screen.
-    let b0 = tp.p[in.palette.x * 4u + 1u];
-    var w = in.bary;
+    let b0 = tp.p[in_palette.x * 4u + 1u];
+    var w = in_bary;
     var yc = s0.ycocg;
     var nxy = s0.nxy;
     var rough_tex = s0.rough;
     var glow_tex = s0.glow;
     var glow_k = b0.w;
     var metal = s0.metal;
-    var edge = f32(in.axis.x > 7u);
+    var edge = f32(in_axis.x > 7u);
     if (!single_sample) {
-        let b1 = tp.p[in.palette.y * 4u + 1u];
-        let b2 = tp.p[in.palette.z * 4u + 1u];
-        let h = in.bary * vec3<f32>(
+        let b1 = tp.p[in_palette.y * 4u + 1u];
+        let b2 = tp.p[in_palette.z * 4u + 1u];
+        let h = in_bary * vec3<f32>(
             clamp(s0.height * b0.x + b0.y, 0.0, 1.0),
             clamp(s1.height * b1.x + b1.y, 0.0, 1.0),
             clamp(s2.height * b2.x + b2.y, 0.0, 1.0),
         );
-        let soft = max(dot(in.bary, vec3<f32>(b0.z, b1.z, b2.z)), 1e-4);
+        let soft = max(dot(in_bary, vec3<f32>(b0.z, b1.z, b2.z)), 1e-4);
         w = clamp((h - vec3<f32>(max(h.y, h.z), max(h.x, h.z), max(h.x, h.y)) + 0.5 * soft) / soft,
             vec3<f32>(0.0), vec3<f32>(1.0));
         w = w / max(w.x + w.y + w.z, 1e-4);
-        w = mix(w, in.bary, far);
+        w = mix(w, in_bary, far);
         yc = s0.ycocg * w.x + s1.ycocg * w.y + s2.ycocg * w.z;
         nxy = s0.nxy * w.x + s1.nxy * w.y + s2.nxy * w.z;
         rough_tex = s0.rough * w.x + s1.rough * w.y + s2.rough * w.z;
         glow_tex = s0.glow * w.x + s1.glow * w.y + s2.glow * w.z;
-        glow_k = dot(in.bary, vec3<f32>(b0.w, b1.w, b2.w));
+        glow_k = dot(in_bary, vec3<f32>(b0.w, b1.w, b2.w));
         metal = dot(vec3<f32>(s0.metal, s1.metal, s2.metal), w);
-        edge = dot(vec3<f32>(vec3<u32>(in.axis.x, in.axis.y, in.axis.z) > vec3<u32>(7u)), w);
+        edge = dot(vec3<f32>(vec3<u32>(in_axis.x, in_axis.y, in_axis.z) > vec3<u32>(7u)), w);
     }
     // Albedo: the corners' YCoCg texels blended, then R = Y − Cg + Co,
     // G = Y + Cg, B = Y − Cg − Co, unclamped (squared below).
@@ -2466,18 +2573,18 @@ fn fs_terrain(in: TerrainOut) -> @location(0) vec4<f32> {
     let ndl = max(dot(n, l), 0.0);
     // Bound terrain FS event271 _1136: world - Lamp0Dir * bits981668463
     // before both cascade selection and matrix lookup.
-    let shadow = select(1.0, sun_visibility_at(in.world, n0,
-        in.world + g.sun_dir.xyz * bitcast<f32>(981668463u)) * sun_cover(), ndl > 0.0);
+    let shadow = select(1.0, sun_visibility_at(in_world, n0,
+        in_world + g.sun_dir.xyz * bitcast<f32>(981668463u)) * sun_cover(), ndl > 0.0);
     // The light grid's skylight (SmoothCluster FS HQ: LightGridSkylight .x
     // scales SkyAmbient and the sky's share of the ambient cube).
-    let sv = light_grid(in.world, n0);
+    let sv = light_grid(in_world, n0);
     // FS HQ blends dielectric F0 with the squared albedo by metalness.
     // Apply the environment BRDF (PrecomputedBRDF at roughness,
     // N·V), the sun's Schlick Fresnel at L·H; both take their share from the
     // diffuse light, scaled by EnvironmentSpecularScale (fading with distance).
-    let v = normalize(g.cam_pos.xyz - in.world);
+    let v = normalize(g.cam_pos.xyz - in_world);
     let nv = max(dot(n, v), 1e-4);
-    let fade = clamp(1.0 - length(g.cam_pos.xyz - in.world) * ENV_SPEC_FADE, 0.0, 1.0);
+    let fade = clamp(1.0 - length(g.cam_pos.xyz - in_world) * ENV_SPEC_FADE, 0.0, 1.0);
     let sS = select(0.0, g.sky_grad[1].w * fade, g.env_spec.z > 0.5);
     let ab = brdf_ab(rough, nv);
     let f0 = mix(vec3<f32>(0.04), base, metal);
@@ -2495,7 +2602,7 @@ fn fs_terrain(in: TerrainOut) -> @location(0) vec4<f32> {
     if (g.sun_color.w > 0.5) {
         light += g.lamp1.rgb * max(-dot(n, l), 0.0);
     }
-    light += local_lights(in.world, select(n, n0, g.sun_color.w > 0.5));
+    light += local_lights(in_world, select(n, n0, g.sun_color.w > 0.5));
     var c = base * light;
     // Sun highlight: GGX (a = roughness⁴), and the prefiltered environment
     // along the reflection at mip roughness × 5.
@@ -2508,9 +2615,9 @@ fn fs_terrain(in: TerrainOut) -> @location(0) vec4<f32> {
     c += g.sun_color.rgb * g.sun_dir.w * spec * ndl * shadow * fade * spec_cover;
     c += env_reflect(reflect(-v, n), rough, sv, false) * fe * sS;
     if (g.fog.z > 0.5) {
-        let d = length(in.world - g.cam_pos.xyz);
+        let d = length(in_world - g.cam_pos.xyz);
         let f = fog_amount(d);
-        c = mix(c, fog_rgb_at(in.world), f);
+        c = mix(c, fog_rgb_at(in_world), f);
     }
     if (g.sky_rot.z > 3.5) {
         // RUSTUDIO_SHADE_DEBUG=skylight: the sky a point sees.

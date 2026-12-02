@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/rustudio-profiler-ui", "crates/rustudio-core", "crates/rustudio-physics", "crates/rustudio-render", "crates/rustudio-engine", "crates/rustudio-player", "crates/rustudio-account", "crates/rustudio-net"]
+members = [".", "crates/rustudio-profiler-ui", "crates/rustudio-core", "crates/rustudio-physics", "crates/rustudio-render", "crates/rustudio-engine", "crates/rustudio-player", "crates/rustudio-account", "crates/rustudio-net", "crates/rustudio-web"]
 resolver = "2"
 
 [workspace.package]
@@ -15,19 +15,20 @@ edition.workspace = true
 license.workspace = true
 default-run = "rustudio"
 
+[features]
+default = ["desktop"]
+desktop = []
+web-editor = []
+
 [dependencies]
 log = "0.4"
-rustudio-account = { path = "crates/rustudio-account" }
 rustudio-core = { path = "crates/rustudio-core" }
 rustudio-physics = { path = "crates/rustudio-physics" }
 rustudio-render = { path = "crates/rustudio-render" }
 rustudio-engine = { path = "crates/rustudio-engine" }
 rustudio-player = { path = "crates/rustudio-player" }
 rustudio-profiler-ui = { path = "crates/rustudio-profiler-ui" }
-rustudio-net = { path = "crates/rustudio-net" }
-libc = "0.2"
-eframe = { version = "0.36", default-features = false, features = ["wgpu", "wayland", "x11", "default_fonts", "links"] }
-winit = { version = "0.30", default-features = false }
+eframe = { version = "0.36", default-features = false, features = ["wgpu", "default_fonts", "links"] }
 egui = "0.36"
 egui-wgpu = "0.36"
 egui_dock = { version = "0.21", features = ["serde"] }
@@ -44,33 +45,53 @@ flate2 = "1"
 rfd = "0.15"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-pollster = "0.4"
-mlua = { version = "0.12", features = ["luau"] }
 rapier3d = { version = "0.36", features = ["parallel", "profiler"] }
 draco-core = { version = "2.3", default-features = false, features = ["decoder", "edgebreaker_valence_decode", "legacy_bitstream_decode"] }
-rodio = { version = "0.23", default-features = false, features = ["playback", "vorbis", "mp3", "wav", "flac"] }
-notify = "8"
 glob = "0.3"
 toml = "0.9"
 rustc-hash = "2"
-# services domain: HttpService (real HTTP), EncodingService (zstd, hashes)
-ureq = "3"
-# HttpService:CreateWebStreamClient (WebSocket type)
-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
-zstd = "0.13"
 sha2 = "0.10"
 sha1 = "0.10"
 md-5 = "0.10"
 blake2 = "0.10"
 blake3 = "1"
-dirs = "6"
 chrono = { version = "0.4.35", default-features = false, features = ["clock"] }
+rustudio-account = { path = "crates/rustudio-account" }
+rustudio-net = { path = "crates/rustudio-net" }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+libc = "0.2"
+eframe = { version = "0.36", default-features = false, features = ["wgpu", "wayland", "x11", "default_fonts", "links"] }
+winit = { version = "0.30", default-features = false }
+pollster = "0.4"
+mlua = { version = "0.12", features = ["luau"] }
+rodio = { version = "0.23", default-features = false, features = ["playback", "vorbis", "mp3", "wav", "flac"] }
+notify = "8"
+# services domain: HttpService (real HTTP), EncodingService (zstd, hashes)
+ureq = "3"
+# HttpService:CreateWebStreamClient (WebSocket type)
+tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
+zstd = "0.13"
+dirs = "6"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+chrono = { version = "0.4.35", default-features = false, features = ["clock", "wasmbind"] }
+mlua = { version = "0.12", features = ["luau"] }
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["Blob", "BlobPropertyBag", "Document", "DomRect", "Element", "HtmlAnchorElement", "HtmlCanvasElement", "HtmlElement", "Storage", "Url", "Window"] }
 
 [profile.dev]
 opt-level = 1
 
 [profile.dev.package."*"]
 opt-level = 2
+
+[profile.release-web]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
 
 # `cargo build --profile profiling` for perf: release speed with symbols.
 [profile.profiling]

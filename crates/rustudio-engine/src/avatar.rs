@@ -135,6 +135,13 @@ pub fn is_animation_pack(kind: &str) -> bool {
 /// Fetches and resolves the signed-in person's avatar (runs on a worker
 /// thread): the session's own description, avatar.roblox.com/v1/avatar.
 pub fn load(client: &SharedClient, log: &mut dyn FnMut(String)) -> Result<AvatarLook, String> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (client, log);
+        return Err("signed out".to_string());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
     // As Studio does (sub_Studio): the avatar-fetch description for this
     // place, whose resolvedAvatarType is the rig Roblox resolved. A local
     // file has no place id, so place 0. Falls back to the session's own
@@ -170,6 +177,192 @@ pub fn load(client: &SharedClient, log: &mut dyn FnMut(String)) -> Result<Avatar
         ));
     }
     Ok(look)
+    }
+}
+
+/// Async avatar loader for `wasm32`: fetches the signed-in user's avatar
+/// description (`avatar-fetch` with fallback to `v1/avatar`) and all worn
+/// items via the same-origin Roblox proxy.
+#[cfg(target_arch = "wasm32")]
+pub async fn load_async(client: SharedClient) -> Result<(AvatarLook, Vec<String>), String> {
+    let mut logs = Vec::new();
+    let (user_id, session, client_copy) = {
+        let guard = client.lock().map_err(|_| "account busy".to_string())?;
+        let c = guard.as_ref().ok_or("signed out")?;
+        let copy = rustudio_account::Client {
+            config: c.config.clone(),
+            session: c.session.downloader(),
+            source: c.source,
+        };
+        (c.user_id(), c.session.downloader(), copy)
+    };
+    let fetch_url = rustudio_account::avatar::avatar_fetch_url(0, user_id);
+    let fetched = match session.get_text_async(&fetch_url).await {
+        Ok((200, text)) => serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .filter(|v| v.get("resolvedAvatarType").is_some()),
+        _ => None,
+    };
+    let json = match fetched {
+        Some(v) => v,
+        None => client_copy
+            .avatar_json_async()
+            .await
+            .map_err(|e| e.to_string())?,
+    };
+    let info = info_from_json(user_id, &json);
+    logs.push(format!(
+        "Avatar of user {user_id}: {} with {} worn items",
+        if info.r15 { "R15" } else { "R6" },
+        info.assets.len()
+    ));
+    let c = info.colors;
+    let mut look = AvatarLook {
+        user_id,
+        r15: info.r15,
+        colors: BodyColors {
+            head: c[0],
+            torso: c[1],
+            left_arm: c[2],
+            right_arm: c[3],
+            left_leg: c[4],
+            right_leg: c[5],
+        },
+        scales: Scales {
+            height: info.height,
+            width: info.width,
+            depth: info.depth,
+            head: info.head,
+            body_type: info.body_type,
+            proportion: info.proportion,
+        },
+        proportion: info.proportion,
+        body_type: info.body_type,
+        shirt: None,
+        pants: None,
+        tshirt: None,
+        face: None,
+        shirt_id: None,
+        pants_id: None,
+        tshirt_id: None,
+        face_id: None,
+        head_id: None,
+        body_part_ids: Vec::new(),
+        accessory_ids: Vec::new(),
+        accessories: Vec::new(),
+        body_parts: Vec::new(),
+        head: Vec::new(),
+        animations: Vec::new(),
+        emotes: emotes_of(&json),
+        skipped: Vec::new(),
+    };
+    for a in &info.assets {
+        let kind = asset_type_name(&a.type_name, a.type_id);
+        let wanted = matches!(
+            kind.as_str(),
+            "Shirt" | "Pants" | "TShirt" | "Face" | "Hat" | "Head" | "DynamicHead"
+        ) || is_body_part(&kind)
+            || kind.ends_with("Accessory")
+            || is_animation_pack(&kind);
+        if !wanted {
+            look.skipped.push(format!("{} ({kind})", a.name));
+            continue;
+        }
+        let bytes = match session.download_asset_async(a.id, None).await {
+            Ok(b) => b,
+            Err(_) => match rustudio_account::api::public_asset_async(a.id).await {
+                Ok(b) => b,
+                Err(e) => {
+                    logs.push(format!("Avatar item {} ({kind}) not downloaded: {e}", a.name));
+                    continue;
+                }
+            },
+        };
+        let dom = match decode_model(&bytes) {
+            Ok(d) => d,
+            Err(e) => {
+                logs.push(format!("Avatar item {} ({kind}) could not be read: {e}", a.name));
+                continue;
+            }
+        };
+        match kind.as_str() {
+            "Shirt" => {
+                look.shirt = content_of(&dom, "Shirt", "ShirtTemplate");
+                look.shirt_id = Some(a.id);
+            }
+            "Pants" => {
+                look.pants = content_of(&dom, "Pants", "PantsTemplate");
+                look.pants_id = Some(a.id);
+            }
+            "TShirt" => {
+                look.tshirt = content_of(&dom, "ShirtGraphic", "Graphic");
+                look.tshirt_id = Some(a.id);
+            }
+            "Face" => {
+                look.face = content_of(&dom, "Decal", "Texture");
+                look.face_id = Some(a.id);
+            }
+            "Head" | "DynamicHead" => {
+                if let Some(mp) = meshpart_head_async(&session, a.id).await {
+                    look.head.push(mp);
+                }
+                look.head.push(bytes);
+                look.head_id = Some(a.id);
+            }
+            k if is_body_part(k) => {
+                look.body_parts.push(bytes);
+                look.body_part_ids.push((kind.clone(), a.id));
+            }
+            k if is_animation_pack(k) => look.animations.push((kind.clone(), a.id, bytes)),
+            _ => {
+                look.accessories.push(bytes);
+                look.accessory_ids.push((kind.clone(), a.id));
+            }
+        }
+    }
+    if !look.emotes.is_empty() {
+        logs.push(format!(
+            "Emotes: {}",
+            look.emotes.iter().map(|e| e.0.as_str()).collect::<Vec<_>>().join(", ")
+        ));
+    }
+    Ok((look, logs))
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn meshpart_head_async(
+    session: &rustudio_account::Session,
+    id: u64,
+) -> Option<Vec<u8>> {
+    let body = serde_json::json!([{
+        "assetId": id,
+        "requestId": "0",
+        "assetFormat": "avatar_meshpart_head"
+    }]);
+    let (200, text) = session
+        .post_json_async("https://assetdelivery.roblox.com/v1/assets/batch", &body)
+        .await
+        .ok()?
+    else {
+        return None;
+    };
+    let v = serde_json::from_str::<serde_json::Value>(&text).ok()?;
+    let loc = v.pointer("/0/location")?.as_str()?;
+    let r = rustudio_account::web::web_http::rbx_fetch("GET", loc, None, None, None, None)
+        .await
+        .ok()?;
+    if r.status != 200 || r.bytes.is_empty() {
+        return None;
+    }
+    let mut bytes = r.bytes;
+    if bytes.starts_with(&[0x1f, 0x8b]) {
+        use std::io::Read;
+        let mut out = Vec::new();
+        if flate2::read::GzDecoder::new(&bytes[..]).read_to_end(&mut out).is_ok() {
+            bytes = out;
+        }
+    }
+    decode_model(&bytes).ok().map(|_| bytes)
 }
 
 /// Equipped emotes from an avatar reply's `emotes`
@@ -222,6 +415,13 @@ pub fn look_from_info(
     info: &AvatarInfo,
     log: &mut dyn FnMut(String),
 ) -> Result<AvatarLook, String> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (client, user_id, info, log);
+        return Err("signed out".to_string());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
     let c = info.colors;
     let mut look = AvatarLook {
         user_id,
@@ -338,6 +538,7 @@ pub fn look_from_info(
         log(format!("Not shown yet: {}", look.skipped.join(", ")));
     }
     Ok(look)
+    }
 }
 
 /// Puts a look's clothing, face and accessories on a character model.
@@ -695,6 +896,13 @@ pub fn meshpart_accessory(id: u64) -> Option<Vec<u8>> {
 /// (`avatar_meshpart_accessory`, `avatar_meshpart_head`), asked anonymously
 /// and cached as `assets/{id}_{format}.bin`; None when that form isn't served.
 pub fn asset_in_format(id: u64, format: &str) -> Option<Vec<u8>> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (id, format);
+        return None;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
     use std::io::Read;
     let cache = rustudio_core::assets::cache_dir().join(format!("assets/{id}_{format}.bin"));
     if let Ok(b) = std::fs::read(&cache) {
@@ -726,6 +934,7 @@ pub fn asset_in_format(id: u64, format: &str) -> Option<Vec<u8>> {
     }
     let _ = std::fs::write(&cache, &bytes);
     Some(bytes)
+    }
 }
 
 /// A head asset's R15 form. Served plainly, a head asset is its legacy R6
@@ -734,6 +943,13 @@ pub fn asset_in_format(id: u64, format: &str) -> Option<Vec<u8>> {
 /// avatar_meshpart_head` (as Studio's avatar loader asks): a MeshPart
 /// "Head" with its mesh, texture, FaceControls and cage. Disk-cached.
 fn meshpart_head(client: &SharedClient, id: u64) -> Option<Vec<u8>> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (client, id);
+        return None;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
     let cache = rustudio_core::assets::cache_dir().join(format!("assets/{id}_avatar_meshpart_head.bin"));
     if let Ok(b) = std::fs::read(&cache) {
         if !b.is_empty() {
@@ -767,6 +983,7 @@ fn meshpart_head(client: &SharedClient, id: u64) -> Option<Vec<u8>> {
     }
     let _ = std::fs::write(&cache, &fetched);
     Some(fetched)
+    }
 }
 
 /// A MeshPart head package (the `avatar_meshpart_head` form) onto an R15

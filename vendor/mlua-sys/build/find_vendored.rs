@@ -30,7 +30,10 @@ pub fn probe_lua() {
         .source_dir(
             std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("../luau0-src"),
         )
-        .enable_codegen(cfg!(feature = "luau-codegen"))
+        .enable_codegen(
+            cfg!(feature = "luau-codegen")
+                && std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("wasm32"),
+        )
         .set_max_cstack_size(1000000)
         .set_vector_size(if cfg!(feature = "luau-vector4") { 4 } else { 3 })
         .build();

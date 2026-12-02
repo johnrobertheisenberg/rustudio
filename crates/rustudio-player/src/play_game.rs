@@ -370,6 +370,7 @@ pub fn fire_gui_events(rt: &Runtime, events: Vec<rustudio_engine::gui::GuiEvent>
                 rustudio_engine::runtime::domains::gui_input::check_gui_state(lua, r);
             }
             GuiEvent::Scroll(r, d) => scroll_by(rt, r, d),
+            GuiEvent::TouchScroll(r, d) => scroll_direct(rt, r, d),
         }
     }
     rt.dispatch();
@@ -453,6 +454,20 @@ fn scroll_by(rt: &rustudio_engine::runtime::Runtime, r: Ref, d: [f32; 2]) {
         *s = SmoothScroll { pos: cur, vel: glam::Vec2::ZERO, target: cur, written: cur, acc: 0.0 };
     }
     s.target = (s.target + delta).clamp(glam::Vec2::ZERO, max);
+}
+
+fn scroll_direct(rt: &rustudio_engine::runtime::Runtime, r: Ref, d: [f32; 2]) {
+    let Some((cur, max)) = scroll_range(rt, r) else {
+        return;
+    };
+    let next = (cur + glam::Vec2::new(d[0], d[1]) * mech::GUI_SCROLL_PX_PER_POINT)
+        .clamp(glam::Vec2::ZERO, max);
+    scrolls_mut(&rt.lua).0.remove(&r);
+    if (next - cur).length_squared() > 1e-4 {
+        if let Ok(u) = rt.lua.create_userdata(rustudio_engine::ltypes::LVector2(next)) {
+            rt.set(r, "CanvasPosition", Value::UserData(u));
+        }
+    }
 }
 
 /// One frame of the gliding ScrollingFrames (`scroll_by`), in steps of
@@ -1636,6 +1651,9 @@ impl Game {
             .as_ref()
             .and_then(|p| p.parent())
             .map(|p| p.to_path_buf());
+        if let Some(b) = rustudio_core::studio_vfs::read_uri(id) {
+            return Fetch::Ready(b);
+        }
         if let Some(path) = rustudio_core::assets::resolve(id, dir.as_deref()) {
             return match std::fs::read(&path) {
                 Ok(b) => Fetch::Ready(Arc::new(b)),
@@ -2346,11 +2364,12 @@ impl Game {
         });
         let core_menu = rustudio_engine::gui::share().core_menu_open;
         let over_gui = gui_took || self.gui.pointer_over_sink() || core_menu;
-        let pointer = if threaded {
+        let mut pointer = if threaded {
             pointer
         } else {
             pointer.map(|p| if over_gui { p } else { self.resolve_play_pointer(p) })
         };
+        let mut touch_pointer_override = false;
         let mut clicks = Vec::new();
         let mut ray_clicks = Vec::new();
         if let Some(p) = pointer.filter(|_| !over_gui) {
@@ -2514,19 +2533,112 @@ impl Game {
         if let Some(s) = self.play.as_ref().and_then(|s| s.game.kicked.clone()) {
             draw_kicked(&painter, rect, &s);
         }
+        // Handle fallback TopBar Pause Menu / Emotes requests from players_chat_ui.luau
+        let (want_pause_menu, want_emotes) = {
+            let mut sh = rustudio_engine::gui::share();
+            (
+                std::mem::take(&mut sh.toggle_pause_menu_req),
+                std::mem::take(&mut sh.toggle_emotes_req),
+            )
+        };
+        if want_pause_menu {
+            if self.gui.focus.is_some() {
+                self.gui.focus = None;
+                let mut sh = rustudio_engine::gui::share();
+                sh.focus = None;
+            }
+            if let Some(s) = self.play.as_mut() {
+                s.game.chat_open = false;
+            }
+            self.android_back();
+        }
+        if want_emotes && self.show_core_gui {
+            crate::emote_wheel::toggle();
+        }
         if !core_scripts && self.show_core_gui {
             self.game_menu(ui, rect);
             if !menu {
                 self.emote_wheel(ui, rect, &mut slots);
             }
         }
-        // Mouse-as-touch on a simulated phone or tablet: the left button is
-        // a finger (UserInputService's Touch events and gestures), the Mouse
-        // object still hears Button1Down / Up (measured), and there is no
-        // right button, wheel or MouseButton input.
+        // Touch input: on real touchscreens (mobile web / Android), real
+        // multi-touch `egui::Event::Touch` events were already processed in
+        // `draw_view_gui` with per-finger GUI hit-testing. Otherwise fall back
+        // to `TouchEmu` mouse-as-touch for desktop Device Simulator.
         let mut touch_events = Vec::new();
         if self.touch_mode() {
-            if let Some((centre, screen)) = self.touch_frame() {
+            if self.multi_touch_active_frame || self.native_touch_mode() {
+                // Flush any desktop TouchEmu fingers cleanly if switching from
+                // emulated mouse-touch to real multi-touch so no ghost finger
+                // ever remains stuck inside CameraInput.touches.
+                if !self.touch.fingers().is_empty() {
+                    let t = ctx.input(|i| i.time);
+                    if let Some((centre, screen)) = self.touch_frame() {
+                        let flush = self.touch.step(crate::touch::PointerSample {
+                            t,
+                            pos: None,
+                            down: false,
+                            alt: false,
+                            shift: false,
+                            centre,
+                            screen,
+                        });
+                        for e in flush {
+                            let gpe = match &e {
+                                crate::touch::TouchEvent::Ended { id, .. } => {
+                                    self.touch_gpe.remove(id).unwrap_or(false)
+                                }
+                                _ => false,
+                            };
+                            touch_events.push((e, gpe));
+                        }
+                    }
+                    self.touch = Default::default();
+                }
+                touch_events.extend(std::mem::take(&mut self.multi_touch_frame_events));
+                // On real touchscreens (mobile web / Android), replace browser/egui
+                // mouse-compatibility button events with per-finger TouchEvent::Tap so
+                // equipped Tools (Tool.Activated / Mouse.Button1Down) and ClickDetectors
+                // fire reliably on world taps—even while another finger holds the
+                // thumbstick—without triggering on GUI taps or camera drags.
+                buttons.clear();
+                clicks.clear();
+                ray_clicks.clear();
+                if !menu {
+                    for (ev, gpe) in &touch_events {
+                        if *gpe {
+                            continue;
+                        }
+                        if let crate::touch::TouchEvent::Tap { positions } = ev {
+                            if let Some(&gpos) = positions.first() {
+                                let win_pos = self.gui_pos_to_window(gpos);
+                                let ray = self.cam.ray(rect, win_pos);
+                                let mut tap_ptr = Pointer {
+                                    origin: ray.origin,
+                                    dir: ray.dir,
+                                    hit: None,
+                                    click: None,
+                                    xy: self.view_xy(win_pos),
+                                    view: self.script_view_size(),
+                                    side,
+                                };
+                                if !threaded {
+                                    tap_ptr = self.resolve_play_pointer(tap_ptr);
+                                }
+                                if threaded {
+                                    ray_clicks.push((tap_ptr, 1));
+                                } else if let Some((r, at)) = tap_ptr.click {
+                                    clicks.push((r, at, 1));
+                                }
+                                pointer = Some(tap_ptr);
+                                touch_pointer_override = true;
+                            }
+                            buttons.push((1, true));
+                            buttons.push((1, false));
+                        }
+                    }
+                }
+            } else if let Some((centre, screen)) = self.touch_frame() {
                 let (alt, shift, down, t) = ctx.input(|i| (i.modifiers.alt, i.modifiers.shift, i.pointer.primary_down(), i.time));
                 let pos = ctx
                     .input(|i| i.pointer.latest_pos())
@@ -2561,8 +2673,9 @@ impl Game {
             }
             uis.clear();
             buttons.retain(|(b, _)| *b == 1);
-        } else if !self.touch.fingers().is_empty() {
+        } else if !self.touch.fingers().is_empty() || self.multi_touch.has_active() {
             self.touch = Default::default();
+            self.multi_touch.clear();
             self.touch_gpe.clear();
         }
         // A click on a console gives it a keyboard and mouse (measured; a
@@ -2580,7 +2693,7 @@ impl Game {
                 s.game.chat_ready_frames += 1;
             }
             if !menu {
-                s.game.input.pointer = if over_gui {
+                s.game.input.pointer = if over_gui && !touch_pointer_override {
                     pointer.map(|mut p| {
                         p.click = None;
                         p
@@ -2615,6 +2728,15 @@ impl Game {
                 .unwrap_or_default();
             (name, texture, Some(tool) == equipped)
         }).collect()
+    }
+
+    pub(crate) fn gui_pos_to_window(&self, gpos: egui::Pos2) -> egui::Pos2 {
+        let vx = gpos.x;
+        let vy = gpos.y + mech::GUI_TOP_INSET;
+        match &self.device {
+            Some(v) => v.to_window(egui::pos2(vx + v.safe.left, vy + v.safe.top)),
+            None => egui::pos2(self.viewport_rect.min.x + vx, self.viewport_rect.min.y + vy),
+        }
     }
 
     pub(crate) fn resolve_play_pointer(&mut self, mut pointer: Pointer) -> Pointer {

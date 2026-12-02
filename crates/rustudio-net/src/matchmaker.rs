@@ -148,11 +148,13 @@ impl<'a> Matchmaker<'a> {
         Matchmaker { session }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn post(&self, url: &str, body: &str) -> Result<(u16, String)> {
-        self.post_timeout(url, body, std::time::Duration::from_secs(10))
+        self.post_timeout(url, body, rustudio_core::time::Duration::from_secs(10))
     }
 
-    fn post_timeout(&self, url: &str, body: &str, timeout: std::time::Duration) -> Result<(u16, String)> {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn post_timeout(&self, url: &str, body: &str, timeout: rustudio_core::time::Duration) -> Result<(u16, String)> {
         let uid = self.session.profile.id.to_string();
         Ok(self.session.post_csrf_with_timeout(
             url,
@@ -169,6 +171,7 @@ impl<'a> Matchmaker<'a> {
     }
 
     /// `GetCanCollaborate` for a universe. Read-only on Roblox's side.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn can_collaborate(&self, universe_id: u64) -> Result<()> {
         let (status, text) = self.post(CAN_COLLABORATE, &CanCollaborateRequest::to_json(universe_id))?;
         if status != 200 {
@@ -187,6 +190,7 @@ impl<'a> Matchmaker<'a> {
     /// The whole Studio open sequence (docs/TEAMCREATE.md §3): GetCanCollaborate,
     /// team-create-preemptive, then `/v1/team-create` polled until ready.
     /// **State-changing** (it can start an RCC): requires [`LiveJoinConsent`].
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn join(
         &self,
         universe_id: u64,
@@ -198,6 +202,7 @@ impl<'a> Matchmaker<'a> {
     }
 
     /// [`Self::join`], reporting each poll: (attempt, Roblox's message).
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn join_with_progress(
         &self,
         universe_id: u64,
@@ -206,8 +211,8 @@ impl<'a> Matchmaker<'a> {
         budget: PollBudget,
         progress: &mut dyn FnMut(u32, &str),
     ) -> Result<JoinResult> {
-        let started = std::time::Instant::now();
-        let total = std::time::Duration::from_secs(90);
+        let started = rustudio_core::time::Instant::now();
+        let total = rustudio_core::time::Duration::from_secs(90);
         self.can_collaborate(universe_id)?;
         let attempt_id = new_attempt_id();
         let body = TeamCreateRequest::new(place_id, attempt_id.clone()).to_json();
@@ -220,12 +225,12 @@ impl<'a> Matchmaker<'a> {
             let remaining = total.saturating_sub(started.elapsed());
             if remaining.is_zero() { break; }
             let reply = self.post_timeout(GAMEJOIN_TEAM_CREATE, &body,
-                remaining.min(std::time::Duration::from_secs(10)));
+                remaining.min(rustudio_core::time::Duration::from_secs(10)));
             let (status, text) = match reply {
                 Ok((status, _)) if retryable_http(status) => {
                     last = format!("Temporary server error (HTTP {status}); retrying");
                     progress(attempt + 1, &last);
-                    std::thread::sleep(std::time::Duration::from_millis(budget.delay_ms)
+                    std::thread::sleep(rustudio_core::time::Duration::from_millis(budget.delay_ms)
                         .min(total.saturating_sub(started.elapsed())));
                     continue;
                 }
@@ -233,7 +238,7 @@ impl<'a> Matchmaker<'a> {
                 Err(_) => {
                     last = "Request timed out or connection failed; retrying".into();
                     progress(attempt + 1, &last);
-                    std::thread::sleep(std::time::Duration::from_millis(budget.delay_ms)
+                    std::thread::sleep(rustudio_core::time::Duration::from_millis(budget.delay_ms)
                         .min(total.saturating_sub(started.elapsed())));
                     continue;
                 }
@@ -258,7 +263,7 @@ impl<'a> Matchmaker<'a> {
                 )));
             }
             last = resp.message.unwrap_or_default();
-            std::thread::sleep(std::time::Duration::from_millis(budget.delay_ms)
+            std::thread::sleep(rustudio_core::time::Duration::from_millis(budget.delay_ms)
                 .min(total.saturating_sub(started.elapsed())));
         }
         if !last.is_empty() {
@@ -266,17 +271,146 @@ impl<'a> Matchmaker<'a> {
         }
         Err(NetError::MatchmakerTimeout)
     }
+
+    #[cfg(target_arch = "wasm32")]
+    async fn post_async(&self, url: &str, body: &str) -> Result<(u16, String)> {
+        let uid = self.session.profile.id.to_string();
+        Ok(self
+            .session
+            .post_csrf_async(
+                url,
+                "application/json",
+                body.as_bytes(),
+                &[
+                    ("robloxctx-authenticated-userid", uid.as_str()),
+                    // gamejoin answers a browser user agent with HTTP 500
+                    // InternalServerError [verified: live 2026-11-05].
+                    ("User-Agent", "RobloxStudio/WinInet"),
+                ],
+            )
+            .await?)
+    }
+
+    /// Async `GetCanCollaborate` for `wasm32`.
+    #[cfg(target_arch = "wasm32")]
+    pub async fn can_collaborate_async(&self, universe_id: u64) -> Result<()> {
+        let (status, text) = self
+            .post_async(CAN_COLLABORATE, &CanCollaborateRequest::to_json(universe_id))
+            .await?;
+        if status != 200 {
+            return Err(NetError::Http {
+                what: "GetCanCollaborate".into(),
+                status,
+            });
+        }
+        let v: serde_json::Value = serde_json::from_str(&text)?;
+        if v.get("CanCollaborate").and_then(|b| b.as_bool()) == Some(true) {
+            Ok(())
+        } else {
+            Err(NetError::CannotCollaborate(
+                v.get("Error")
+                    .and_then(|e| e.as_str())
+                    .unwrap_or("unknown")
+                    .to_string(),
+            ))
+        }
+    }
+
+    /// Async Studio open sequence for `wasm32`: `GetCanCollaborate`,
+    /// `team-create-preemptive`, then `/v1/team-create` polled until ready.
+    #[cfg(target_arch = "wasm32")]
+    pub async fn join_with_progress_async(
+        &self,
+        universe_id: u64,
+        place_id: u64,
+        _consent: LiveJoinConsent,
+        budget: PollBudget,
+        cancel: &std::sync::atomic::AtomicBool,
+        progress: &mut dyn FnMut(u32, &str),
+    ) -> Result<JoinResult> {
+        use std::sync::atomic::Ordering;
+        let started = rustudio_core::time::Instant::now();
+        let total = rustudio_core::time::Duration::from_secs(90);
+        self.can_collaborate_async(universe_id).await?;
+        if cancel.load(Ordering::Acquire) {
+            return Err(NetError::Other("Cancelled".into()));
+        }
+        let attempt_id = new_attempt_id();
+        let body = TeamCreateRequest::new(place_id, attempt_id).to_json();
+        let _ = self.post_async(GAMEJOIN_TEAM_CREATE_PREEMPTIVE, &body).await;
+        let mut last = String::new();
+        for attempt in 0..budget.attempts {
+            if cancel.load(Ordering::Acquire) {
+                return Err(NetError::Other("Cancelled".into()));
+            }
+            progress(attempt + 1, &last);
+            let remaining = total.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                break;
+            }
+            let reply = self.post_async(GAMEJOIN_TEAM_CREATE, &body).await;
+            let (status, text) = match reply {
+                Ok((status, _)) if retryable_http(status) => {
+                    last = format!("Temporary server error (HTTP {status}); retrying");
+                    progress(attempt + 1, &last);
+                    let wait = rustudio_core::time::Duration::from_millis(budget.delay_ms)
+                        .min(total.saturating_sub(started.elapsed()));
+                    rustudio_account::web::web_http::sleep_ms(wait.as_millis() as u32).await;
+                    continue;
+                }
+                Ok(reply) => reply,
+                Err(_) => {
+                    last = "Request timed out or connection failed; retrying".into();
+                    progress(attempt + 1, &last);
+                    let wait = rustudio_core::time::Duration::from_millis(budget.delay_ms)
+                        .min(total.saturating_sub(started.elapsed()));
+                    rustudio_account::web::web_http::sleep_ms(wait.as_millis() as u32).await;
+                    continue;
+                }
+            };
+            if status != 200 {
+                return Err(NetError::Http {
+                    what: "Team Create request".into(),
+                    status,
+                });
+            }
+            let resp: GameJoinResponse = serde_json::from_str(&text)?;
+            if resp.is_ready() {
+                let raw = match resp.join_script.as_ref() {
+                    Some(serde_json::Value::String(s)) => s.clone(),
+                    Some(other) => other.to_string(),
+                    None => String::new(),
+                };
+                return Ok(JoinResult {
+                    join: resp.parse_join_script()?,
+                    raw: crate::Redacted::new(raw),
+                });
+            }
+            if !resp.is_waiting() {
+                return Err(NetError::Other(format!(
+                    "matchmaker status {}: {}",
+                    resp.status,
+                    resp.message.unwrap_or_default()
+                )));
+            }
+            last = resp.message.unwrap_or_default();
+            let wait = rustudio_core::time::Duration::from_millis(budget.delay_ms)
+                .min(total.saturating_sub(started.elapsed()));
+            rustudio_account::web::web_http::sleep_ms(wait.as_millis() as u32).await;
+        }
+        Err(NetError::MatchmakerTimeout)
+    }
 }
 
-fn retryable_http(status: u16) -> bool {
+pub(crate) fn retryable_http(status: u16) -> bool {
     matches!(status, 408 | 429 | 500..=599)
 }
 
 /// A fresh GUID-shaped join-attempt id. Not a secret.
-fn new_attempt_id() -> String {
+pub(crate) fn new_attempt_id() -> String {
     // A v4-looking id from the system clock and address entropy. The server
     // only needs it unique per attempt; it is not a credential.
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use rustudio_core::time::{SystemTime, UNIX_EPOCH};
     let n = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())

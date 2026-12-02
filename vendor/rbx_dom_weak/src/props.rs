@@ -94,8 +94,9 @@ impl PropMap {
     }
 
     /// The value of a property, to change in place.
+    #[inline]
     pub fn get_mut(&mut self, key: &Ustr) -> Option<&mut Variant> {
-        let i = match self.find(*key) {
+        let mut i = match self.find(*key) {
             Some(i) => i,
             None => {
                 let v = self.base_get(*key)?.clone();
@@ -104,6 +105,11 @@ impl PropMap {
                 self.keys.len() - 1
             }
         };
+        if i > 0 {
+            self.keys.swap(0, i);
+            self.vals.swap(0, i);
+            i = 0;
+        }
         match &mut self.vals[i] {
             Slot::Value(v) => Some(v),
             Slot::Removed => None,

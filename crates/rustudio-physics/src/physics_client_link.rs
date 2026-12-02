@@ -332,39 +332,42 @@ impl Physics {
         } else if !self.link.statics.is_empty() {
             self.drop_statics(|_| true);
         }
-        let Some(cp) = cs.physics() else { return };
-        for cb in want {
-            let Some(b) = cp.world.bodies.get(cb) else { continue };
-            let (pose, v, w) = (*b.position(), gv(b.linvel()), gv(b.angvel()));
-            if !self.link.proxies.contains_key(&cb) {
-                self.make_proxy(cp, cb);
-            }
-            let Some(p) = self.link.proxies.get_mut(&cb) else { continue };
-            p.v0 = v;
-            p.w0 = w;
-            p.pred_v = Vec3::ZERO;
-            p.pred_w = Vec3::ZERO;
-            let body = p.body;
-            let cols = p.colliders.clone();
-            // (Solved on every tick, as the character it touches.)
-            if let Some(sv) = self.studio.as_mut() {
-                sv.set_level_request(body, 3, 1);
-            }
-            if let Some(pb) = self.world.bodies.get_mut(body) {
-                pb.set_position(pose, true);
-                pb.set_linvel(rv(v), true);
-                pb.set_angvel(rv(w), true);
-            }
-            // (Queries before the next tick see the shapes where the body is.)
-            for ch in cols {
-                if let Some(c) = self.world.colliders.get_mut(ch) {
-                    let local = c.position_wrt_parent().copied().unwrap_or(rp::Pose::IDENTITY);
-                    c.set_position(pose * local);
+        if let Some(cp) = cs.physics() {
+            for cb in want {
+                let Some(b) = cp.world.bodies.get(cb) else { continue };
+                let (pose, v, w) = (*b.position(), gv(b.linvel()), gv(b.angvel()));
+                if !self.link.proxies.contains_key(&cb) {
+                    self.make_proxy(cp, cb);
+                }
+                let Some(p) = self.link.proxies.get_mut(&cb) else { continue };
+                p.v0 = v;
+                p.w0 = w;
+                p.pred_v = Vec3::ZERO;
+                p.pred_w = Vec3::ZERO;
+                let body = p.body;
+                let cols = p.colliders.clone();
+                // (Solved on every tick, as the character it touches.)
+                if let Some(sv) = self.studio.as_mut() {
+                    sv.set_level_request(body, 3, 1);
+                }
+                if let Some(pb) = self.world.bodies.get_mut(body) {
+                    pb.set_position(pose, true);
+                    pb.set_linvel(rv(v), true);
+                    pb.set_angvel(rv(w), true);
+                }
+                // (Queries before the next tick see the shapes where the body is.)
+                for ch in cols {
+                    if let Some(c) = self.world.colliders.get_mut(ch) {
+                        let local = c.position_wrt_parent().copied().unwrap_or(rp::Pose::IDENTITY);
+                        c.set_position(pose * local);
+                    }
                 }
             }
         }
         // The player's colliders go through the pair rule while there is something
-        // for it to decide (rapier asks only for flagged colliders).
+        // for it to decide (rapier asks only for flagged colliders). This must run
+        // even when `cs.physics()` is None (e.g. client hid or set CanCollide=false
+        // on a replicated part, or StreamingEnabled streamed out a floor).
         if !self.link.is_empty() {
             if let Some(b) = player.and_then(|b| self.world.bodies.get(b)) {
                 let list: Vec<rp::ColliderHandle> = b.colliders().to_vec();

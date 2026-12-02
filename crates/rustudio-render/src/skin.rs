@@ -325,14 +325,16 @@ pub fn part_in_jointed_model(doc: &Document, part: Ref) -> bool {
 /// RigidConstraint / WeldConstraint / AnimationConstraint) with joint
 /// `Transform = Identity` — matching Studio's `Skeleton::computeTransforms`
 /// rest pose and `FastCluster` BasePart skinning.
-fn assembly_rest_poses(doc: &Document, part: Ref) -> HashMap<Ref, Xform> {
+/// Also returns the rigid joints traversed in `part`'s connected component.
+fn assembly_rest_poses(doc: &Document, part: Ref) -> (HashMap<Ref, Xform>, Vec<Ref>) {
     let ident = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
     let mut rest = HashMap::new();
     rest.insert(part, ident);
+    let mut used_joints = Vec::new();
     let Some(model) = doc.dom.get_by_ref(part).map(|i| i.parent()).filter(|m| {
         doc.class_of(*m).is_some_and(|c| rustudio_core::doc::is_a(&c, "Model"))
     }) else {
-        return rest;
+        return (rest, used_joints);
     };
     let att_local = |a: Ref, p: Ref| -> Xform {
         let mut chain = Vec::new();
@@ -350,7 +352,7 @@ fn assembly_rest_poses(doc: &Document, part: Ref) -> HashMap<Ref, Xform> {
         }
         out
     };
-    let mut adj: HashMap<Ref, Vec<(Ref, Xform)>> = HashMap::new();
+    let mut adj: HashMap<Ref, Vec<(Ref, Xform, Ref)>> = HashMap::new();
     for i in doc.dom.descendants_of(model) {
         let j = i.referent();
         if !rustudio_core::body::is_rigid_joint(&i.class)
@@ -380,8 +382,8 @@ fn assembly_rest_poses(doc: &Document, part: Ref) -> HashMap<Ref, Xform> {
         };
         if let Some((p0, p1, rel)) = edge {
             if p0 != p1 {
-                adj.entry(p0).or_default().push((p1, rel));
-                adj.entry(p1).or_default().push((p0, inv(&rel)));
+                adj.entry(p0).or_default().push((p1, rel, j));
+                adj.entry(p1).or_default().push((p0, inv(&rel), j));
             }
         }
     }
@@ -390,15 +392,16 @@ fn assembly_rest_poses(doc: &Document, part: Ref) -> HashMap<Ref, Xform> {
     while let Some(cur) = queue.pop_front() {
         let cur_xf = rest[&cur];
         if let Some(neighbors) = adj.get(&cur) {
-            for (next, step) in neighbors {
+            for (next, step, j) in neighbors {
                 if !rest.contains_key(next) {
                     rest.insert(*next, mul(&cur_xf, step));
+                    used_joints.push(*j);
                     queue.push_back(*next);
                 }
             }
         }
     }
-    rest
+    (rest, used_joints)
 }
 
 /// Which parts are skinned (for `has_bones`) and how each model's parts are
@@ -496,18 +499,41 @@ fn face_controls(doc: &Document, part: Ref) -> Vec<Ref> {
     doc.dom.descendants_of(part).filter(|i| i.class == "FaceControls").map(|i| i.referent()).collect()
 }
 
-/// Bumped when Bones, rigid joints or FaceControls are added, removed,
-/// renamed or re-pointed (scene.rs sees the marks): cached bone lookups
-/// are rebuilt after it.
+/// Bumped when Bones or FaceControls are added, removed, or moved (invalidates
+/// `RigIndex::bone_above`/`face_above`, which walks the whole document).
+static BONE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Bumped when rigid joints or Bones/FaceControls change topology (invalidates
+/// per-model joint groups and bone lookups without re-walking the whole DOM).
 static RIG_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 pub fn rig_changed() {
+    BONE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     RIG_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Rigid joint topology changed (no Bone/FaceControls added or moved): drop
+/// cached `ModelRig` groups and `LOOKUPS`, keeping `RigIndex::bone_above`.
+pub fn joints_changed() {
+    RIG_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Invalidates one part's cached bone lookup (e.g. a joint in its assembly
+/// changed `C0`/`C1`), without touching any other part or `RigIndex`.
+pub fn forget_lookup(part: Ref) {
+    if let Ok(mut m) = LOOKUPS.lock() {
+        m.remove(&part);
+    }
+}
+
+/// Whether instances of this class are Bone / FaceControls (affect `BONE_GEN`).
+pub fn bone_class(class: &str) -> bool {
+    matches!(class, "Bone" | "FaceControls")
 }
 
 /// Whether instances of this class change which Bones skin a part.
 pub fn rig_class(class: &str) -> bool {
-    matches!(class, "Bone" | "FaceControls") || rustudio_core::body::is_rigid_joint(class)
+    bone_class(class) || rustudio_core::body::is_rigid_joint(class)
 }
 
 /// What drives one mesh bone: a Bone instance, or a BasePart in the same
@@ -561,9 +587,10 @@ pub fn lookup(doc: &Document, part: Ref, base: &Base) -> Arc<Lookup> {
     // Walk the assembly's joints only when some mesh bone has no Bone on
     // `part` itself (the BFS over the model's joints is the costly part).
     let mut rest_map: HashMap<Ref, Xform> = HashMap::new();
+    let mut rest_joints: Vec<Ref> = Vec::new();
     let mut part_by_name: HashMap<&str, Ref> = HashMap::new();
     if base.skin.bones.iter().any(|b| !by_name.contains_key(b.name.as_str())) {
-        rest_map = assembly_rest_poses(doc, part);
+        (rest_map, rest_joints) = assembly_rest_poses(doc, part);
         if rest_map.len() > 1 {
             if let Some(i) = doc.dom.get_by_ref(part) {
                 part_by_name.insert(i.name.as_str(), part);
@@ -626,8 +653,15 @@ pub fn lookup(doc: &Document, part: Ref, base: &Base) -> Arc<Lookup> {
     // When another jointed BasePart drives this mesh, moving `part` itself
     // also changes `part_inv * other_part`, so `part` must re-skin on its own
     // CFrame change (otherwise scene.rs treats it as a rigid move).
-    if has_other_part && seen.insert(part) {
-        deps.push(part);
+    if has_other_part {
+        if seen.insert(part) {
+            deps.push(part);
+        }
+        for j in rest_joints {
+            if seen.insert(j) {
+                deps.push(j);
+            }
+        }
     }
     let l = Arc::new(Lookup { gen, doc: doc.id, bones, part_rest, deps, any });
     if let Ok(mut m) = LOOKUPS.lock() {

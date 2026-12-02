@@ -46,8 +46,8 @@ const TAG_IMPORT_RBXM: &str = "import_rbxm";
 const TAG_EXPORT_RBXM: &str = "export_rbxm";
 
 fn now_secs() -> f64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    rustudio_core::time::SystemTime::now()
+        .duration_since(rustudio_core::time::UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0)
 }

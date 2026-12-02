@@ -13,7 +13,7 @@
 
 use std::io::Write;
 use std::sync::{LazyLock, Mutex};
-use std::time::Instant;
+use crate::time::Instant;
 
 use glam::Vec3;
 use rbx_dom_weak::types::Variant;

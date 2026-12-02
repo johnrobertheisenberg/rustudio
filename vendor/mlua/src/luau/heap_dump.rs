@@ -18,6 +18,13 @@ pub struct HeapDump {
 impl HeapDump {
     /// Dumps the current Lua heap state.
     pub(crate) unsafe fn new(state: *mut ffi::lua_State) -> Option<Self> {
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        {
+            let _ = state;
+            return None;
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        {
         unsafe extern "C" fn category_name(state: *mut ffi::lua_State, cat: u8) -> *const c_char {
             (&*ExtraData::get(state))
                 .mem_categories
@@ -48,6 +55,7 @@ impl HeapDump {
         let buf = String::from_utf8(buf).ok()?.into_boxed_str();
         let data = json::parse(unsafe { mem::transmute::<&str, &'static str>(&buf) }).ok()?;
         Some(HeapDump { data, buf })
+        }
     }
 
     /// Returns the raw JSON representation of the heap dump.

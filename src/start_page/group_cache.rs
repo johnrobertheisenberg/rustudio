@@ -45,9 +45,21 @@ fn path(uid: u64) -> PathBuf {
 }
 
 pub fn load(uid: u64) -> Option<Vec<CachedGroup>> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let raw = web_sys::window()?
+            .local_storage()
+            .ok()??
+            .get_item(&format!("rustudio_start_groups_{uid}"))
+            .ok()??;
+        let f: File = serde_json::from_str(&raw).ok()?;
+        return (f.version == VERSION).then_some(f.groups);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     load_from(&path(uid))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn load_from(p: &std::path::Path) -> Option<Vec<CachedGroup>> {
     let f: File = serde_json::from_slice(&std::fs::read(p).ok()?).ok()?;
     (f.version == VERSION).then_some(f.groups)
@@ -57,9 +69,36 @@ fn load_from(p: &std::path::Path) -> Option<Vec<CachedGroup>> {
 /// A group whose page failed keeps its cached entry, so one refused
 /// request doesn't drop it from the next startup.
 pub fn save(uid: u64, groups: &[GroupInfo], pages: &[Result<(Vec<Experience>, bool), String>]) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let old = load(uid).unwrap_or_default();
+        let keep: Vec<CachedGroup> = groups
+            .iter()
+            .zip(pages)
+            .filter_map(|(g, r)| match r {
+                Ok((rows, _)) if rows.is_empty() => None,
+                Ok((rows, more)) => Some(CachedGroup {
+                    id: g.id,
+                    name: g.name.clone(),
+                    role: g.role.clone(),
+                    experiences: rows.clone(),
+                    more: *more,
+                }),
+                Err(_) => old.iter().find(|c| c.id == g.id).cloned(),
+            })
+            .collect();
+        if let Ok(text) = serde_json::to_string(&File { version: VERSION, groups: keep }) {
+            if let Some(s) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
+                let _ = s.set_item(&format!("rustudio_start_groups_{uid}"), &text);
+            }
+        }
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     save_to(&path(uid), groups, pages);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn save_to(p: &std::path::Path, groups: &[GroupInfo], pages: &[Result<(Vec<Experience>, bool), String>]) {
     let old = load_from(p).unwrap_or_default();
     let keep: Vec<CachedGroup> = groups

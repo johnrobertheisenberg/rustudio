@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::time::Instant;
+use rustudio_core::time::Instant;
 
 use egui::{Key, KeyboardShortcut, Modifiers, RichText};
 use egui_dock::{DockArea, DockState, TabViewer};
@@ -341,6 +341,8 @@ pub struct Editor {
     pub collaborate: crate::collaborate_ui::CollaborateState,
     /// Requests switching to the main viewport tab.
     pub switch_to_viewport: bool,
+    /// Opt-in customizable touch-first Mobile Studio UI & Edit fly pad.
+    pub mobile_ui: crate::mobile_ui::MobileUiState,
     /// In-flight yielding Command Bar evaluations `(play_side, eval_id)`.
     pub(crate) command_evals: Vec<(Option<rustudio_engine::runtime::Side>, u64)>,
     pub(crate) command_eval_seq: u64,
@@ -391,9 +393,12 @@ pub fn default_dock_for(choices: rustudio_core::rustudio_settings::BuiltinToolCh
     for t in [Tab::Explorer, Tab::Properties, Tab::Output] {
         crate::panels::place(&mut dock, t, &none);
     }
+    #[cfg(not(target_arch = "wasm32"))]
     if choices.use_native(rustudio_core::rustudio_settings::BuiltinTool::Toolbox) {
         crate::panels::place(&mut dock, Tab::Toolbox, &none);
     }
+    #[cfg(target_arch = "wasm32")]
+    let _ = choices;
     dock
 }
 
@@ -498,13 +503,43 @@ impl RustudioApp {
         harness: Harness,
         demo: bool,
     ) -> Self {
-        // (whether the cursor can truly lock: mouse_lock::platform_locks)
-        use eframe::egui_wgpu::wgpu::rwh::{HasWindowHandle, RawWindowHandle};
-        let wayland = cc.window_handle().ok().map(|h| matches!(h.as_raw(), RawWindowHandle::Wayland(_)));
+        #[cfg(not(target_arch = "wasm32"))]
+        let wayland = {
+            // (whether the cursor can truly lock: mouse_lock::platform_locks)
+            use eframe::egui_wgpu::wgpu::rwh::{HasWindowHandle, RawWindowHandle};
+            cc.window_handle().ok().map(|h| matches!(h.as_raw(), RawWindowHandle::Wayland(_)))
+        };
+        #[cfg(target_arch = "wasm32")]
+        let wayland = None;
         let mut app = Self::new_in(&cc.egui_ctx, cc.wgpu_render_state.clone(), wayland, open, harness, demo);
         app.ed.plugins.set_repaint_context(cc.egui_ctx.clone());
         rustudio_core::load_trace::mark("app created");
         app
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn new_web(cc: &eframe::CreationContext<'_>, demo: bool) -> Self {
+        if crate::android_bridge::detect_mobile_browser() {
+            rustudio_core::rustudio_settings::set_mobile_ui(true);
+        }
+        let harness = Harness {
+            run: RunHarness::default(),
+            selftest: None,
+            ui_shots: None,
+            open_roblox: None,
+            team_create: None,
+            roblox_picker: None,
+            roblox_settings: false,
+            ui_due: Vec::new(),
+            overlays: false,
+            plugin_files: Vec::new(),
+            installed_plugins: Vec::new(),
+            plugin_dirs: Vec::new(),
+            no_plugins: true,
+            plugins_started: false,
+            device: None,
+        };
+        Self::new(cc, None, harness, demo)
     }
 
     /// The app on an egui context and (optional) wgpu device of its own:
@@ -605,6 +640,7 @@ impl RustudioApp {
             game_settings: Default::default(),
             collaborate: Default::default(),
             switch_to_viewport: false,
+            mobile_ui: crate::mobile_ui::MobileUiState::default(),
             command_evals: Vec::new(),
             command_eval_seq: 0,
         };
@@ -624,6 +660,24 @@ impl RustudioApp {
         if let Some(path) = open {
             ed.open_path(path);
         } else if demo {
+            #[cfg(target_arch = "wasm32")]
+            {
+                let search = web_sys::window()
+                    .and_then(|w| w.location().search().ok())
+                    .unwrap_or_default();
+                let want_demo = search.contains("place=demo");
+                if !want_demo {
+                    if let Some(castle) = rustudio_core::assets::read_studio_file("templates/castle.rbxl") {
+                        ed.open_bytes("Castle", &castle);
+                        ed.game.doc.clear_history();
+                    } else {
+                        ed.build_demo();
+                    }
+                } else {
+                    ed.build_demo();
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
             ed.build_demo();
         }
         if !ed.harness.run.no_ui {
@@ -799,6 +853,12 @@ impl Editor {
 
     /// The plugin store's frame: startup loads, folder watching, Roblox jobs;
     /// its lines go to Output.
+    #[cfg(target_arch = "wasm32")]
+    pub fn plugins_tick(&mut self) {}
+
+    /// The plugin store's frame: startup loads, folder watching, Roblox jobs;
+    /// its lines go to Output.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn plugins_tick(&mut self) {
         let client = self.game.account.shared_client();
         let host_on = self.plugins.enabled();
@@ -862,6 +922,11 @@ impl Editor {
     }
 
     /// Manage Plugins, permission prompts, Publish as Plugin.
+    #[cfg(target_arch = "wasm32")]
+    pub fn plugins_ui(&mut self, _ctx: &egui::Context) {}
+
+    /// Manage Plugins, permission prompts, Publish as Plugin.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn plugins_ui(&mut self, ctx: &egui::Context) {
         let client = self.game.account.shared_client();
         let suite_dir = crate::plugin_host::source::rustudio_suite_plugins_dir();
@@ -971,6 +1036,7 @@ impl Editor {
         // A copy downloaded from Roblox (places/<id>/origin.json beside it):
         // assets are asked for in that place's context, as when opened from
         // Roblox. RUSTUDIO_PLACE_CONTEXT (harness) wins.
+        #[cfg(not(target_arch = "wasm32"))]
         if std::env::var_os("RUSTUDIO_PLACE_CONTEXT").is_none() {
             let origin = path.parent().map(|d| d.join("origin.json"));
             let place = origin
@@ -999,8 +1065,18 @@ impl Editor {
         }
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub fn open_folder(&mut self, _dir: PathBuf, _ask: bool) {}
+    #[cfg(target_arch = "wasm32")]
+    pub fn open_project(&mut self, _file: &std::path::Path) {}
+    #[cfg(target_arch = "wasm32")]
+    pub fn project_tick(&mut self) {}
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn save_project(&mut self) {}
+
     /// A project folder: its project file (asks which one when there are
     /// several and `ask`, else default.project.json or the first).
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn open_folder(&mut self, dir: PathBuf, ask: bool) {
         let files = crate::project::project_files(&dir);
         match files.len() {
@@ -1011,6 +1087,7 @@ impl Editor {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn open_project(&mut self, file: &std::path::Path) {
         match crate::project_sync::open(file) {
             Ok((doc, mut st)) => {
@@ -1044,6 +1121,7 @@ impl Editor {
     /// Once a frame: edits to synced instances go to their files, and files
     /// changed on disk come into the place (in edit mode; during Play they
     /// wait until Play stops).
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn project_tick(&mut self) {
         let Some(mut st) = self.project.take() else { return };
         let playing = self.game.play.is_some();
@@ -1090,6 +1168,7 @@ impl Editor {
     /// Ctrl+S with a project: synced instances are already in their files;
     /// the place file is written only when something outside the mapped
     /// paths changed (so an untouched project saves nothing).
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn save_project(&mut self) {
         let Some(mut st) = self.project.take() else { return };
         if self.game.play.is_none() {
@@ -1118,6 +1197,22 @@ impl Editor {
     /// A file dialog closed: act on its answer.
     pub fn poll_file_dialogs(&mut self) {
         use crate::file_dialog::Purpose;
+        #[cfg(target_arch = "wasm32")]
+        if let Some((purpose, file)) = self.dialogs.poll_bytes() {
+            if let Some((name, bytes)) = file {
+                match purpose {
+                    Purpose::OpenPlace => self.open_bytes(&name, &bytes),
+                    Purpose::InsertModel => {
+                        let parent = self.paste_target(false);
+                        let refs = self.game.doc.paste(&bytes, parent, "Insert from file");
+                        self.info(format!("Inserted {} object(s) from {name}", refs.len()));
+                        self.select(refs);
+                    }
+                    _ => {}
+                }
+            }
+            return;
+        }
         if let Some((purpose, paths)) = self.dialogs.poll_multi() {
             if !paths.is_empty() && purpose == Purpose::AssetManagerImport {
                 self.asset_manager_import_files(paths);
@@ -1210,6 +1305,7 @@ impl Editor {
             return self.save_project();
         }
         // A local copy of a Team Create place saves to a file.
+        #[cfg(not(target_arch = "wasm32"))]
         if self.game.doc.cloud.as_ref().is_some_and(|o| o.local_copy) {
             return match self.game.doc.path.clone() {
                 Some(p) => self.save_to(p),
@@ -1217,27 +1313,78 @@ impl Editor {
             };
         }
         // A place opened from Roblox: Ctrl+S is Save to Roblox, as in Studio.
+        #[cfg(not(target_arch = "wasm32"))]
         if self.game.doc.cloud.is_some() || self.live_team_create_ids().is_some() {
             return self.save_cloud(rustudio_account::VersionType::Saved, false);
         }
+        #[cfg(target_arch = "wasm32")]
+        {
+            return self.save_as();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         match self.game.doc.path.clone() {
             Some(p) => self.save_to(p),
             None => self.save_as(),
         }
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub fn open_bytes(&mut self, name: &str, bytes: &[u8]) {
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(".rbxm") || lower.ends_with(".rbxmx") {
+            let parent = self.paste_target(false);
+            let refs = self.game.doc.paste(bytes, parent, "Insert from file");
+            self.info(format!("Inserted {} object(s) from {name}", refs.len()));
+            self.select(refs);
+            return;
+        }
+        match Document::from_place_bytes(bytes, name.to_string()) {
+            Ok(d) => {
+                let n = d.dom.descendants().count();
+                self.set_document(d);
+                self.info(format!("Opened {name} ({n} instances)"));
+            }
+            Err(e) => self.error(format!("Could not open {name}: {e}")),
+        }
+    }
+
     pub fn save_as(&mut self) {
-        let (name, exts): (&str, &[&str]) = match self.game.doc.kind {
-            DocKind::Place => ("Roblox place", &["rbxl", "rbxlx"]),
-            DocKind::Model => ("Roblox model", &["rbxm", "rbxmx"]),
-        };
-        let default = match self.game.doc.kind {
-            DocKind::Place => "place.rbxl",
-            DocKind::Model => "model.rbxm",
-        };
-        use crate::file_dialog::{Kind, Purpose};
-        let d = rfd::AsyncFileDialog::new().add_filter(name, exts).set_file_name(default);
-        self.dialogs.start(Purpose::SaveAs, d, Kind::SaveFile);
+        #[cfg(target_arch = "wasm32")]
+        {
+            let filename = match self.game.doc.kind {
+                DocKind::Place => {
+                    if self.game.doc.title.ends_with(".rbxl") || self.game.doc.title.ends_with(".rbxlx") {
+                        self.game.doc.title.clone()
+                    } else {
+                        "place.rbxl".to_string()
+                    }
+                }
+                DocKind::Model => "model.rbxm".to_string(),
+            };
+            let xml = filename.ends_with(".rbxlx") || filename.ends_with(".rbxmx");
+            match self.game.doc.encode_all(xml) {
+                Ok(bytes) => {
+                    crate::file_dialog::download_bytes(&filename, &bytes);
+                    self.system(format!("Downloaded '{filename}' ({} bytes)", bytes.len()));
+                }
+                Err(e) => self.error(format!("Save failed: {e}")),
+            }
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (name, exts): (&str, &[&str]) = match self.game.doc.kind {
+                DocKind::Place => ("Roblox place", &["rbxl", "rbxlx"]),
+                DocKind::Model => ("Roblox model", &["rbxm", "rbxmx"]),
+            };
+            let default = match self.game.doc.kind {
+                DocKind::Place => "place.rbxl",
+                DocKind::Model => "model.rbxm",
+            };
+            use crate::file_dialog::{Kind, Purpose};
+            let d = rfd::AsyncFileDialog::new().add_filter(name, exts).set_file_name(default);
+            self.dialogs.start(Purpose::SaveAs, d, Kind::SaveFile);
+        }
     }
 
     pub fn save_to(&mut self, p: PathBuf) {
@@ -2443,6 +2590,74 @@ impl eframe::App for RustudioApp {
         }
     }
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        // Firefox / LibreWolf with `privacy.resistFingerprinting` spoofs
+        // `window.devicePixelRatio` (typically 2.0) while ResizeObserver's
+        // `devicePixelContentBoxSize` sizes the canvas in real physical pixels.
+        // eframe divides `canvas.width` by the spoofed DPR for `screen_rect`
+        // while mouse events remain in CSS px / zoom_factor, desyncing pointer
+        // coordinates by 2x. Recompute `native_pixels_per_point` and
+        // `screen_rect` from the canvas's actual physical/CSS pixel ratio.
+        #[cfg(target_arch = "wasm32")]
+        {
+            use wasm_bindgen::JsCast as _;
+            thread_local! {
+                static CANVAS: std::cell::RefCell<Option<web_sys::HtmlCanvasElement>> = const { std::cell::RefCell::new(None) };
+            }
+            let canvas = CANVAS.with(|cell| {
+                let mut slot = cell.borrow_mut();
+                if slot.is_none() {
+                    *slot = web_sys::window()
+                        .and_then(|w| w.document())
+                        .and_then(|d| d.get_element_by_id("rustudio_canvas"))
+                        .and_then(|el| el.dyn_into::<web_sys::HtmlCanvasElement>().ok());
+                }
+                slot.clone()
+            });
+            if let Some(canvas) = canvas {
+                let (mut css_w, mut css_h) = web_sys::window()
+                    .and_then(|w| js_sys::Reflect::get(&w, &"__rswCanvasCss".into()).ok())
+                    .and_then(|v| v.dyn_into::<js_sys::Array>().ok())
+                    .map(|a| {
+                        (
+                            a.get(0).as_f64().unwrap_or(0.0) as f32,
+                            a.get(1).as_f64().unwrap_or(0.0) as f32,
+                        )
+                    })
+                    .unwrap_or((0.0, 0.0));
+                if css_w <= 0.0 || css_h <= 0.0 {
+                    let rect = canvas.get_bounding_client_rect();
+                    css_w = rect.width() as f32;
+                    css_h = rect.height() as f32;
+                }
+                let phys_w = canvas.width() as f32;
+                let phys_h = canvas.height() as f32;
+                if css_w > 0.0 && css_h > 0.0 && phys_w > 0.0 && phys_h > 0.0 {
+                    let actual_dpr = (phys_w / css_w).clamp(0.25, 8.0);
+                    let zoom = ctx.zoom_factor().max(0.1);
+                    let ppp = actual_dpr * zoom;
+                    raw.viewports
+                        .entry(egui::ViewportId::ROOT)
+                        .or_default()
+                        .native_pixels_per_point = Some(actual_dpr);
+                    // Derive logical size directly from the canvas's physical
+                    // framebuffer dimensions so egui always covers 100% of the
+                    // GPU surface even during mobile URL-bar/keyboard resizes
+                    // or aspect/clamping transitions (preventing a dark bottom bar).
+                    raw.screen_rect = Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(phys_w / ppp, phys_h / ppp),
+                    ));
+                }
+                // Drain raw HTML5 Pointer Lock mouse deltas (CSS px) and inject
+                // them as `Event::MouseMoved` so Shift Lock, first-person, and
+                // right-drag orbit camera receive unclamped motion.
+                let (ldx, ldy) = rustudio_core::studio_vfs::take_pointer_lock_delta();
+                if ldx != 0.0 || ldy != 0.0 {
+                    let zoom = ctx.zoom_factor().max(0.1);
+                    raw.events.push(egui::Event::MouseMoved(egui::vec2(ldx / zoom, ldy / zoom)));
+                }
+            }
+        }
         // A scripted run's window on Windows sits on the real desktop: the
         // person's (or an idle session's) mouse pointer over it would hover
         // and click like the script (a ribbon tooltip in a screenshot). Linux
@@ -2633,6 +2848,12 @@ impl RustudioApp {
             ed.request(PendingAction::Open(Some(p)));
         }
         ed.poll_file_dialogs();
+        #[cfg(target_arch = "wasm32")]
+        {
+            if let Some(file) = ctx.input(|i| i.raw.dropped_files.first().cloned()) {
+                ed.dialogs.start_dropped(file);
+            }
+        }
         if let crate::update::Action::Restart = self.updater.show(&ctx) {
             ed.request(PendingAction::Restart);
         }
@@ -2771,6 +2992,28 @@ impl RustudioApp {
         self.watchdog.stage("scene synchronization", "dock UI and GPU viewport preparation");
         ed.shortcuts(&ctx);
 
+        if rustudio_core::rustudio_settings::mobile_ui() {
+            ed.mobile_editor_ui(ui, &ctx);
+            ed.mobile_plugin_widgets_ui(&ctx);
+            ed.insert_popup_ui(&ctx);
+            ed.about_ui(&ctx);
+            ed.plugins_ui(&ctx);
+            ed.studio_settings_ui(&ctx);
+            ed.user_screenshot_tick(&ctx);
+            rustudio_engine::runtime::domains::assets_cloud::capture::frame_tick(&ctx, ed.game.viewport_rect);
+            ed.confirm_ui(&ctx);
+            ed.account_window(&ctx);
+            if ed.builtin_tools.use_native(rustudio_core::rustudio_settings::BuiltinTool::RigBuilder) {
+                ed.character_builder_window(&ctx);
+            }
+            ed.cloud_windows(&ctx);
+            ed.mcp_windows(&ctx);
+            ed.file_sync_popover_ui(&ctx);
+            self.watchdog.stage("mobile UI", "harness and screenshot readback");
+            self.finish_frame(&ctx, frame_start, dt);
+            return;
+        }
+
         {
             let _p = rustudio_core::bench::scope("editor_chrome");
             egui::Panel::top("menu")
@@ -2783,6 +3026,9 @@ impl RustudioApp {
                     let _p = rustudio_core::bench::scope("menu_bar");
                     ed.studio_menu_bar(ui);
                 });
+            if ed.start.visible {
+                ctx.request_repaint();
+            }
             egui::Panel::top("testbar")
                 .frame(
                     egui::Frame::new()
@@ -3015,15 +3261,18 @@ impl RustudioApp {
         ed.last_work_ms = work_ms;
         if rustudio_core::profiler::active() {
             rustudio_player::profiler_counters::sample(&ed.game);
-            thread_local! { static TC: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) }; }
-            TC.with(|tc| {
-                let (mut s, mut r) = tc.get();
-                use std::sync::atomic::Ordering::Relaxed;
-                use rustudio_core::profiler::Cat;
-                rustudio_player::profiler_counters::rate_from_total("Team Create sent", Cat::Network, rustudio_net::rtcio::BYTES_SENT.load(Relaxed), &mut s);
-                rustudio_player::profiler_counters::rate_from_total("Team Create received", Cat::Network, rustudio_net::rtcio::BYTES_RECEIVED.load(Relaxed), &mut r);
-                tc.set((s, r));
-            });
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                thread_local! { static TC: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) }; }
+                TC.with(|tc| {
+                    let (mut s, mut r) = tc.get();
+                    use std::sync::atomic::Ordering::Relaxed;
+                    use rustudio_core::profiler::Cat;
+                    rustudio_player::profiler_counters::rate_from_total("Team Create sent", Cat::Network, rustudio_net::rtcio::BYTES_SENT.load(Relaxed), &mut s);
+                    rustudio_player::profiler_counters::rate_from_total("Team Create received", Cat::Network, rustudio_net::rtcio::BYTES_RECEIVED.load(Relaxed), &mut r);
+                    tc.set((s, r));
+                });
+            }
         }
         // RUSTUDIO_GPU_TIMING: resolve this frame's GPU timestamps, collect finished ones.
         if let Some(rs) = ed.game.render_state.as_ref().filter(|_| rustudio_render::gpu_timing::on()) {
@@ -3121,6 +3370,10 @@ impl RustudioApp {
 }
 
 impl Editor {
+    #[cfg(target_arch = "wasm32")]
+    pub fn finish_run(&mut self, _ctx: &egui::Context, _reason: &str) {}
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn finish_run(&mut self, ctx: &egui::Context, reason: &str) {
         if self.harness.run.finished {
             return;
@@ -3138,6 +3391,10 @@ impl Editor {
 // ------------------------------------------------------------------ harness
 
 impl Editor {
+    #[cfg(target_arch = "wasm32")]
+    fn harness_tick(&mut self, _ctx: &egui::Context) {}
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn harness_tick(&mut self, ctx: &egui::Context) {
         if self.harness.run.start_play && self.game.viewport_rect.is_positive() && self.game.frame_no >= 2 && !self.place_loading() {
             self.harness.run.start_play = false;
@@ -3182,6 +3439,10 @@ impl Editor {
 }
 
 impl Editor {
+    #[cfg(target_arch = "wasm32")]
+    pub fn harness_inject(&mut self, _raw: &mut egui::RawInput) {}
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn harness_inject(&mut self, raw: &mut egui::RawInput) {
         let mut input = std::mem::take(&mut self.harness.run.input);
         input.inject(self.game.viewport_rect, self.game.device.as_ref().map_or(1.0, |v| v.k), self.game.lock_center_held(), self.harness.run.now(), raw, |name, raw| {

@@ -211,7 +211,7 @@ struct BrushStroke {
     plane: Option<(Vec3, Vec3)>,
     plane_y: f32,
     snapshot: Option<Voxels>,
-    last: std::time::Instant,
+    last: rustudio_core::time::Instant,
     state: brush::StrokeState,
     applied: bool,
 }
@@ -552,7 +552,7 @@ impl Editor {
         let done = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (tx, rx) = std::sync::mpsc::channel();
         let worker_done = done.clone();
-        let spawned = std::thread::Builder::new().name("terrain-generate".into()).spawn(move || {
+        let spawned = rustudio_core::task::spawn_named("terrain-generate", move || {
             let mut v = Voxels::decode(&bytes).unwrap_or_else(|_| Voxels::empty());
             gen::generate_with_progress(&mut v, b.lo, b.size, &opts, Some(&worker_done));
             let _ = tx.send(v.encode());
@@ -777,7 +777,9 @@ impl Editor {
                 plane,
                 plane_y,
                 snapshot,
-                last: std::time::Instant::now() - std::time::Duration::from_secs(1),
+                last: rustudio_core::time::Instant::now()
+                    .checked_sub(std::time::Duration::from_secs(1))
+                    .unwrap_or_else(rustudio_core::time::Instant::now),
                 state: brush::StrokeState::default(),
                 applied: false,
             });
@@ -788,7 +790,7 @@ impl Editor {
         if down {
             let ticks = (stroke.last.elapsed().as_secs_f32() / brush::INTERVAL_S).floor().min(4.0) as usize;
             if let (true, Some((p, _))) = (ticks > 0, hit) {
-                stroke.last = std::time::Instant::now();
+                stroke.last = rustudio_core::time::Instant::now();
                 params.plane_y = stroke.plane_y;
                 let steps = if op == BrushOp::Flatten { ticks * brush::FLATTEN_STEPS_PER_FRAME } else { ticks.min(1) };
                 if let Some((id, r, mut v)) = self.game.terrain_drawn.take() {

@@ -17,42 +17,61 @@
 //!
 //! `src/main.rs` is the GUI entry point and calls [`run`].
 
+pub mod android_bridge;
 pub mod anim_editor;
+pub mod mobile_ui;
 pub mod command_bar;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod asset_manager;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod plugin_store;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod toolbox;
 pub mod ui_pointer;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod update;
 pub mod account_ui;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod char_builder;
 pub mod ribbon_quick;
 #[cfg(target_os = "macos")]
 pub mod macos;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod cloud_ui;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod collaborate_ui;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod game_settings_ui;
 pub mod join_ui;
 pub mod app;
+#[cfg(not(target_arch = "wasm32"))]
 mod native_loop;
 pub use rustudio_player::{account, asset_report, emote_wheel, game, game_view, keys, offscreen, run_harness, player_app, play};
+#[cfg(not(target_arch = "wasm32"))]
 pub mod frame_watchdog;
 pub mod class_icons;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod bin_dump;
 #[cfg(unix)]
 pub mod control;
 pub mod device_sim;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod coverage;
 pub mod explorer;
 pub mod file_dialog;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod hypr;
 pub mod studio_settings;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod fidelity;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod engine_tables;
 pub mod icons;
 pub mod live_drafts;
 pub mod live_sync;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod mcp;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod file_sync;
 pub mod layout_store;
 mod panel_cache;
@@ -63,16 +82,26 @@ pub mod props_layout;
 pub mod prop_slider;
 pub mod color_editors;
 pub mod number_sequence_editor;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod plugin_host;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod project;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod project_config;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod project_export;
+<<<<<<< HEAD
 mod mesh_export;
+=======
+#[cfg(not(target_arch = "wasm32"))]
+>>>>>>> upstream/main
 pub mod project_ui;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod project_sync;
 pub mod properties;
 pub mod save_to_roblox;
 pub mod script_editor;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod selftest;
 pub mod terrain_editor;
 pub mod terrain_ui;
@@ -80,18 +109,38 @@ pub mod terrain_brush;
 pub mod terrain_gen;
 pub mod studio_ui;
 pub mod studio_actions;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod studio_hooks;
 pub mod studio_ribbon;
 pub mod service_visibility;
 pub mod studio_panels;
 pub mod start_page;
 pub mod group_icons;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod ui_shots;
 pub mod viewport;
 pub mod viewport_menu;
 
+#[cfg(target_arch = "wasm32")]
+mod wasm_stubs;
+#[cfg(target_arch = "wasm32")]
+pub mod plugin_host {
+    pub use crate::wasm_stubs::plugin_host::*;
+    pub mod native;
+    pub mod builtin_suite;
+}
+#[cfg(target_arch = "wasm32")]
+pub use wasm_stubs::{
+    asset_manager, char_builder, cloud_ui, collaborate_ui, file_sync, frame_watchdog, game_settings_ui,
+    hypr, mcp, native_loop, plugin_store, project,
+    project_config, project_export, project_sync, project_ui, selftest, studio_hooks,
+    toolbox, ui_shots, update,
+};
+
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 
+#[cfg(not(target_arch = "wasm32"))]
 const USAGE: &str = "\
 rustudio — edit Roblox places (.rbxl/.rbxlx) and models (.rbxm/.rbxmx)
 
@@ -408,7 +457,7 @@ fn rerun_headless() -> Option<i32> {
     Some(code)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(not(target_os = "linux"), not(target_arch = "wasm32")))]
 fn rerun_headless() -> Option<i32> {
     None
 }
@@ -433,17 +482,19 @@ fn restore_parent_fds() {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(not(target_os = "linux"), not(target_arch = "wasm32")))]
 fn restore_parent_fds() {}
 
 /// A harness run that ends by itself (pictures, a self-test, a benchmark,
 /// a CI result, or a --no-ui run with --seconds): no window on screen.
+#[cfg(not(target_arch = "wasm32"))]
 fn is_test_run(argv: &[String]) -> bool {
     let has = |f: &str| argv.iter().any(|a| a == f);
     ["--screenshot", "--self-test", "--bench", "--profile-capture", "--ui-shots", "--result", "--fail-on-error"].iter().any(|f| has(f))
         || ((has("--no-ui") || has("--play-only")) && has("--seconds"))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn window_arg(argv: &[String]) -> Option<(u32, u32)> {
     let i = argv.iter().position(|a| a == "--window")?;
     let (w, h) = argv.get(i + 1)?.split_once('x')?;
@@ -452,6 +503,7 @@ fn window_arg(argv: &[String]) -> Option<(u32, u32)> {
 
 /// The whole program: parse the command line and run the editor, a tool
 /// command or a harness run (`src/main.rs` calls this).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn run() -> eframe::Result<()> {
     // `rustudio mcp`: the stdio MCP bridge to the open windows (src/mcp/
     // bridge.rs). No window, nothing else on stdout.

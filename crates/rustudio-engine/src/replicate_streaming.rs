@@ -17,7 +17,10 @@ use rustudio_core::{
 use crate::runtime::RepOp;
 
 const CELL: f32 = 64.0;
+#[cfg(not(target_arch = "wasm32"))]
 const INTERVAL: f64 = 0.1;
+#[cfg(target_arch = "wasm32")]
+const INTERVAL: f64 = 0.25;
 const REQUEST_HOLD: f64 = 5.0;
 const STREAM_OUT_GRACE: f64 = 5.0;
 const JUMP_PAUSE: f64 = 4.0 / 60.0;
@@ -134,6 +137,14 @@ fn cell_count(lo: CellKey, hi: CellKey) -> i64 {
 /// sends the whole Workspace as before streaming existed (an escape hatch if a
 /// place behaves worse with streaming on).
 pub fn enabled(d: &Document) -> bool {
+    // On wasm32, StreamingEnabled wipes Terrain.SmoothGrid & Workspace on Play
+    // start and re-streams / re-meshes 40k+ parts and 500k terrain triangles
+    // chunk-by-chunk, causing a huge WASM memory spike (iOS Safari Jetsam).
+    // Replicating the full Workspace once on start lets Edit <-> Play reuse
+    // GPU terrain chunks cleanly with zero part-by-part rebuild.
+    if cfg!(target_arch = "wasm32") {
+        return false;
+    }
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *OFF.get_or_init(|| std::env::var_os("RUSTUDIO_NO_STREAMING").is_some_and(|v| v == "1")) {
         return false;
@@ -168,12 +179,27 @@ fn assembly_joint(class: &str) -> bool {
 }
 
 fn bounds(d: &Document, r: Ref) -> Option<Bounds> {
-    let Variant::CFrame(cf) = d.prop(r, "CFrame")? else {
-        return None;
+    static CFRAME: std::sync::LazyLock<rbx_dom_weak::Ustr> = std::sync::LazyLock::new(|| rbx_dom_weak::ustr("CFrame"));
+    static SIZE_LOWER: std::sync::LazyLock<rbx_dom_weak::Ustr> = std::sync::LazyLock::new(|| rbx_dom_weak::ustr("size"));
+    static SIZE_UPPER: std::sync::LazyLock<rbx_dom_weak::Ustr> = std::sync::LazyLock::new(|| rbx_dom_weak::ustr("Size"));
+    let inst = d.dom.get_by_ref(r)?;
+    let cf = match inst.properties.get(&*CFRAME) {
+        Some(Variant::CFrame(cf)) => *cf,
+        _ => match d.prop_key(r, *CFRAME)? {
+            Variant::CFrame(cf) => cf,
+            _ => return None,
+        },
     };
     let center = Vec3::new(cf.position.x, cf.position.y, cf.position.z);
-    let half = match d.prop(r, "Size") {
-        Some(Variant::Vector3(v)) => {
+    let size = match inst.properties.get(&*SIZE_LOWER).or_else(|| inst.properties.get(&*SIZE_UPPER)) {
+        Some(Variant::Vector3(v)) => Some(*v),
+        _ => match d.prop_key(r, *SIZE_UPPER) {
+            Some(Variant::Vector3(v)) => Some(v),
+            _ => None,
+        },
+    };
+    let half = match size {
+        Some(v) => {
             let axes = cf.orientation;
             (Vec3::new(axes.x.x, axes.y.x, axes.z.x).abs() * v.x
                 + Vec3::new(axes.x.y, axes.y.y, axes.z.y).abs() * v.y
@@ -798,9 +824,13 @@ impl Streaming {
     }
 
     pub fn arrivals(&self, mapped: &rustudio_core::RefMap) -> Vec<Ref> {
+        self.arrivals_unseen(mapped, &FxHashSet::default())
+    }
+
+    pub fn arrivals_unseen(&self, mapped: &rustudio_core::RefMap, queued: &FxHashSet<Ref>) -> Vec<Ref> {
         let mut order = Vec::new();
         for (index, node) in self.nodes.iter().enumerate() {
-            if !self.visible[index] || mapped.contains_key(&node.id) {
+            if !self.visible[index] || mapped.contains_key(&node.id) || queued.contains(&node.id) {
                 continue;
             }
             let Some(parent) = node.parent else { continue };

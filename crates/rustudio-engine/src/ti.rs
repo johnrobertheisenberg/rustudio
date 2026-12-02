@@ -186,17 +186,16 @@ pub fn bundled_fonts() -> egui::FontDefinitions {
 /// Adds the icon fonts and Studio's Builder Sans to egui.
 pub fn install(ctx: &egui::Context) {
     let mut defs = bundled_fonts();
-    let fonts = rustudio_core::assets::content_dir().join("fonts");
     for (key, file, family) in [
         ("builder-sans", "BuilderSans-Regular.otf", FontFamily::Proportional),
         ("builder-sans-bold", "BuilderSans-Bold.otf", FontFamily::Name("bold".into())),
         // (the in-game menu's buttons and tabs are Builder Sans Medium)
         ("builder-sans-medium", "BuilderSans-Medium.otf", FontFamily::Name("medium".into())),
     ] {
-        if let Ok(bytes) = std::fs::read(fonts.join(file)) {
+        if let Some(bytes) = rustudio_core::assets::read_studio_file(&format!("content/fonts/{file}")) {
             defs.font_data.insert(
                 key.into(),
-                std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+                std::sync::Arc::new(egui::FontData::from_owned(bytes.as_ref().clone())),
             );
             let list = defs.families.entry(family).or_default();
             list.insert(0, key.into());
@@ -208,8 +207,11 @@ pub fn install(ctx: &egui::Context) {
         ("builder-mono", "BuilderMono-Regular.otf", FontFamily::Monospace),
         ("builder-mono-bold", "BuilderMono-Bold.otf", FontFamily::Name("mono-bold".into())),
     ] {
-        if let Ok(bytes) = std::fs::read(fonts.join(file)) {
-            defs.font_data.insert(key.into(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
+        if let Some(bytes) = rustudio_core::assets::read_studio_file(&format!("content/fonts/{file}")) {
+            defs.font_data.insert(
+                key.into(),
+                std::sync::Arc::new(egui::FontData::from_owned(bytes.as_ref().clone())),
+            );
             defs.families.entry(family).or_default().insert(0, key.into());
         }
     }

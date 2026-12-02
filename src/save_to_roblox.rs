@@ -13,8 +13,12 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use egui::{Align, Align2, Color32, Context, Id, Layout, RichText, Stroke, Vec2};
 use rbx_dom_weak::types::Ref;
 
-use rustudio_account::cloud::{AssetUploadRequest, UploadedAsset};
-use rustudio_account::{AccountConfig, Client, CloudApi, Endpoints, Session};
+#[cfg(not(target_arch = "wasm32"))]
+use rustudio_account::cloud::AssetUploadRequest;
+use rustudio_account::cloud::UploadedAsset;
+#[cfg(not(target_arch = "wasm32"))]
+use rustudio_account::{AccountConfig, Client};
+use rustudio_account::{CloudApi, Endpoints, Session};
 use rustudio_core::assets::AssetRef;
 use rustudio_core::doc::{self, Document};
 
@@ -706,13 +710,20 @@ fn open_session() -> Result<Session, String> {
             }
         }
     }
-    if std::env::var_os("RUSTUDIO_NO_SESSION").is_some() {
+    #[cfg(target_arch = "wasm32")]
+    {
         return Err("Sign in to your Roblox account to save assets to Roblox.".into());
     }
-    let config = AccountConfig::load().map_err(|e| e.0)?;
-    Client::open(config)
-        .map(|c| c.session.downloader())
-        .map_err(|why| why.describe())
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if std::env::var_os("RUSTUDIO_NO_SESSION").is_some() {
+            return Err("Sign in to your Roblox account to save assets to Roblox.".into());
+        }
+        let config = AccountConfig::load().map_err(|e| e.0)?;
+        Client::open(config)
+            .map(|c| c.session.downloader())
+            .map_err(|why| why.describe())
+    }
 }
 
 pub fn fetch_creators_with(api: &CloudApi) -> Vec<CreatorOption> {
@@ -725,6 +736,16 @@ pub fn fetch_creators_with(api: &CloudApi) -> Vec<CreatorOption> {
         .collect()
 }
 
+#[cfg(target_arch = "wasm32")]
+pub fn fetch_existing_with(
+    _api: &CloudApi,
+    _kind: SaveAssetKind,
+    _group_id: Option<u64>,
+) -> Result<Vec<ExistingAsset>, String> {
+    Err("Saving assets to Roblox is not supported on web yet.".into())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn fetch_existing_with(
     api: &CloudApi,
     kind: SaveAssetKind,
@@ -807,6 +828,12 @@ pub fn fetch_existing_with(
     Ok(items)
 }
 
+#[cfg(target_arch = "wasm32")]
+pub fn upload_with(_api: &CloudApi, _job: &UploadJob) -> Result<UploadedAsset, String> {
+    Err("Saving assets to Roblox is not supported on web yet.".into())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn upload_with(api: &CloudApi, job: &UploadJob) -> Result<UploadedAsset, String> {
     let title = job.title.trim();
     if title.is_empty() {

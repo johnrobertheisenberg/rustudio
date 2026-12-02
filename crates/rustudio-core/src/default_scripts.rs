@@ -62,8 +62,13 @@ use rbx_dom_weak::{InstanceBuilder, WeakDom};
 use crate::doc::Document;
 use crate::rig_type::RigType;
 
+const VFS_STUDIO_ROOT: &str = "/__studio_vfs__";
+
 /// The Studio install the default scripts are read from.
 pub fn studio_dir() -> Option<PathBuf> {
+    if crate::studio_vfs::is_loaded() {
+        return Some(PathBuf::from(VFS_STUDIO_ROOT));
+    }
     let has = |p: &Path| p.join("ExtraContent/scripts/PlayerScripts").is_dir();
     if let Ok(p) = std::env::var("RUSTUDIO_STUDIO_DIR") {
         let p = PathBuf::from(p);
@@ -133,7 +138,16 @@ pub fn own_character_sounds(doc: &Document, sp: Ref, sps: Ref) -> bool {
         || starter.is_some_and(|m| child_named(doc, m, "Sound").is_some())
 }
 
+fn vfs_rel(path: &Path) -> Option<String> {
+    let s = path.to_string_lossy();
+    s.strip_prefix(VFS_STUDIO_ROOT)
+        .map(|r| r.trim_start_matches('/').to_string())
+}
+
 fn read(path: &Path) -> Option<String> {
+    if let Some(rel) = vfs_rel(path) {
+        return crate::studio_vfs::read_studio_text(&rel);
+    }
     std::fs::read_to_string(path).ok()
 }
 
@@ -147,6 +161,35 @@ fn script(class: &str, name: &str, source: String) -> InstanceBuilder {
 /// ModuleScript with the folder's contents as children; a folder alone is a
 /// Folder. `*.spec.lua` test files are left out (Studio leaves them out too).
 fn module_children(dir: &Path) -> Vec<InstanceBuilder> {
+    if let Some(rel) = vfs_rel(dir) {
+        let entries = crate::studio_vfs::list_dir(&rel);
+        let mut out = Vec::new();
+        for (file, is_dir) in &entries {
+            if !is_dir {
+                let Some(stem) = file.strip_suffix(".lua") else {
+                    continue;
+                };
+                if stem.ends_with(".spec") {
+                    continue;
+                }
+                let child_path = dir.join(file);
+                let Some(src) = read(&child_path) else { continue };
+                let mut b = script("ModuleScript", stem, src);
+                let sub = dir.join(stem);
+                if crate::studio_vfs::has_studio_dir(&vfs_rel(&sub).unwrap_or_default()) {
+                    b = b.with_children(module_children(&sub));
+                }
+                out.push(b);
+            } else if !entries.iter().any(|(f, d)| !d && f == &format!("{file}.lua")) {
+                out.push(
+                    InstanceBuilder::new("Folder")
+                        .with_name(file)
+                        .with_children(module_children(&dir.join(file))),
+                );
+            }
+        }
+        return out;
+    }
     let Ok(rd) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -248,6 +291,38 @@ fn script_node(name: &str, class: &str, run_context: Option<u32>, source: String
 /// A file or folder of the project as an instance: a folder with an
 /// `init*.lua` is that script with the rest as children, else a Folder.
 fn path_node(p: &Path, name: &str) -> Option<Node> {
+    if let Some(rel) = vfs_rel(p) {
+        if crate::studio_vfs::read_studio(&rel).is_some() {
+            let (_, class, rc) = script_kind(p.file_name()?.to_str()?)?;
+            return Some(script_node(name, class, rc, read(p)?));
+        }
+        if !crate::studio_vfs::has_studio_dir(&rel) {
+            return None;
+        }
+        let entries = crate::studio_vfs::list_dir(&rel);
+        let init = entries.iter().find_map(|(f, is_dir)| {
+            if *is_dir { return None; }
+            let (stem, class, rc) = script_kind(f)?;
+            (stem == "init").then(|| (p.join(f), class, rc))
+        });
+        let mut node = match &init {
+            Some((file, class, rc)) => script_node(name, class, *rc, read(file)?),
+            None => Node::new(name, "Folder"),
+        };
+        for (f, is_dir) in &entries {
+            let child_path = p.join(f);
+            if init.as_ref().is_some_and(|(fp, _, _)| fp == &child_path) {
+                continue;
+            }
+            let child = if *is_dir {
+                path_node(&child_path, f)
+            } else {
+                script_kind(f).and_then(|(stem, _, _)| path_node(&child_path, stem))
+            };
+            node.children.extend(child);
+        }
+        return Some(node);
+    }
     if p.is_file() {
         let (_, class, rc) = script_kind(p.file_name()?.to_str()?)?;
         return Some(script_node(name, class, rc, read(p)?));
@@ -281,7 +356,12 @@ fn path_node(p: &Path, name: &str) -> Option<Node> {
 
 /// Read the instance tree from a Studio project, including standalone subtrees.
 fn project_tree(path: &Path) -> Result<serde_json::Value, String> {
-    let source = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let source = if let Some(rel) = vfs_rel(path) {
+        crate::studio_vfs::read_studio_text(&rel)
+            .ok_or_else(|| format!("{}: not in studio bundle", path.display()))?
+    } else {
+        std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?
+    };
     let mut json: serde_json::Value =
         serde_json::from_str(&source).map_err(|e| format!("{}: {e}", path.display()))?;
     json.pointer_mut("/instanceHierarchy/tree")
@@ -450,7 +530,11 @@ fn insert_player_scripts_from(doc: &mut Document, root_dir: &Path) -> Result<Vec
     let create_default = doc.prop(sp, "CreateDefaultPlayerModule") != Some(Variant::Bool(false));
     if input_action_system_on(doc) {
         let project = base.join("PlayerScripts.rbxp");
-        let present = project.try_exists().map_err(|e| format!("{}: {e}", project.display()))?;
+        let present = if let Some(rel) = vfs_rel(&project) {
+            crate::studio_vfs::read_studio(&rel).is_some()
+        } else {
+            project.try_exists().map_err(|e| format!("{}: {e}", project.display()))?
+        };
         if present {
             let tree = project_starter_player(&project, &base)?;
             for child in tree.children {
@@ -515,7 +599,12 @@ fn insert_player_scripts_from(doc: &mut Document, root_dir: &Path) -> Result<Vec
 
 /// Reads a model file (binary or XML) into its own DOM.
 fn read_model(path: &Path) -> Option<WeakDom> {
-    Document::decode(&std::fs::read(path).ok()?).ok()
+    let bytes = if let Some(rel) = vfs_rel(path) {
+        crate::studio_vfs::read_studio(&rel)?.as_ref().clone()
+    } else {
+        std::fs::read(path).ok()?
+    };
+    Document::decode(&bytes).ok()
 }
 
 /// Moves the model file's top-level instance named `name` into `parent`.

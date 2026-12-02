@@ -12,7 +12,8 @@
 //! Laser Tag view model's Trim pieces, welded to its animated Body, stayed in
 //! the rest pose while the Body swung through Reload.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use rbx_dom_weak::types::{Ref, Variant};
 use rbx_dom_weak::{Instance, Ustr};
@@ -99,6 +100,14 @@ pub struct ClientJoints {
     /// poses in a row it is posed untracked (every frame, as before) for a
     /// while, then tried again.
     tracks: rustc_hash::FxHashMap<Ref, RigTrack>,
+    /// Camera position used on `wasm32` to distance-LOD distant animated NPC rigs.
+    cam_pos: Option<glam::Vec3>,
+    /// Rigs that have been posed at least once (so LOD never leaves a distant rig in T-pose).
+    posed_once: HashSet<Ref>,
+    /// Joints and parts read by `solve_rest`: when no journal mark touches any
+    /// of these (and no tree mark arrives), `solve_rest` is an O(1) no-op.
+    rest_reads: HashSet<Ref>,
+    rest_solved: bool,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -144,6 +153,10 @@ fn anchored(d: &Document, p: Ref) -> bool {
 }
 
 impl ClientJoints {
+    pub fn set_camera_pos(&mut self, pos: glam::Vec3) {
+        self.cam_pos = Some(pos);
+    }
+
     /// Places the client-only parts of `cd` (the client's DataModel) from
     /// their joints. `c2s` maps client instances the server also has.
     pub fn solve(&mut self, cd: &mut Document, c2s: &rustudio_core::RefMap) {
@@ -228,20 +241,31 @@ impl ClientJoints {
             false
         };
         let wanted = |cd: &Document, r: Ref| !c2s.contains_key(&r) && is_joint(cd, r) && in_world(cd, r);
+        let mut rest_dirty = !self.rest_solved;
         match marks {
             doc::Marks::Some(marks) if cd.id == self.doc_id => {
                 for m in marks {
-                    let doc::Mark::Tree(t) = m else { continue };
-                    for r in cd.subtree(t) {
-                        if wanted(cd, r) {
-                            self.joints.insert(r);
-                        } else {
-                            self.joints.remove(&r);
+                    match m {
+                        doc::Mark::Tree(t) => {
+                            rest_dirty = true;
+                            for r in cd.subtree(t) {
+                                if wanted(cd, r) {
+                                    self.joints.insert(r);
+                                } else {
+                                    self.joints.remove(&r);
+                                }
+                            }
+                        }
+                        doc::Mark::Prop(r, _) => {
+                            if !rest_dirty && self.rest_reads.contains(&r) {
+                                rest_dirty = true;
+                            }
                         }
                     }
                 }
             }
             _ => {
+                rest_dirty = true;
                 self.doc_id = cd.id;
                 self.joints = cd
                     .dom
@@ -256,18 +280,27 @@ impl ClientJoints {
             self.welds.retain(|j, _| cd.dom.get_by_ref(*j).is_some());
         }
         if self.joints.is_empty() {
+            self.rest_reads.clear();
+            self.rest_solved = true;
             return;
         }
+        if !rest_dirty {
+            return;
+        }
+        self.rest_reads.clear();
         // (joint, part0, part1, C0 · Transform, C1)
         let mut edges: Vec<(Ref, Ref, Xform, Xform)> = Vec::new();
-        let mut by_part: HashMap<Ref, Vec<usize>> = HashMap::new();
+        let mut by_part: HashMap<Ref, Vec<usize>> = HashMap::default();
         let joints: Vec<Ref> = self.joints.iter().copied().collect();
         rustudio_core::bench::add("cj_joints", 0.0, joints.len() as u64);
         for j in joints {
+            self.rest_reads.insert(j);
             let Some(joint) = cd.dom.get_by_ref(j) else { continue };
             let Some((p0, p1, c0, c1)) = self.frames(cd, joint) else {
                 continue;
             };
+            self.rest_reads.insert(p0);
+            self.rest_reads.insert(p1);
             let is_part = |r: Ref| {
                 cd.dom
                     .get_by_ref(r)
@@ -283,6 +316,7 @@ impl ClientJoints {
             by_part.entry(p0).or_default().push(i);
             by_part.entry(p1).or_default().push(i);
         }
+        self.rest_solved = true;
         // Outward from each anchored part, and from each part the server
         // has (its place comes from the server's simulation and
         // replication; a client-only part welded to it rides along, as a
@@ -290,7 +324,7 @@ impl ClientJoints {
         // game's aura clones and FakeHead accessories welded to the
         // character's limbs from a client script). Parts with neither in
         // their assembly would fall in Studio and are left where they are.
-        let mut placed: HashMap<Ref, Xform> = HashMap::new();
+        let mut placed: HashMap<Ref, Xform> = HashMap::default();
         let mut queue: VecDeque<Ref> = VecDeque::new();
         for &p in by_part.keys() {
             if anchored(cd, p) || c2s.contains_key(&p) {
@@ -300,7 +334,7 @@ impl ClientJoints {
                 }
             }
         }
-        let mut moved: HashSet<Ref> = HashSet::new();
+        let mut moved: HashSet<Ref> = HashSet::default();
         while let Some(p) = queue.pop_front() {
             let at = placed[&p];
             for &i in by_part.get(&p).map(|v| v.as_slice()).unwrap_or(&[]) {
@@ -382,6 +416,7 @@ impl ClientJoints {
                 self.rig_joints.clear();
                 self.joint_rig.clear();
                 self.posed.clear();
+                self.posed_once.clear();
                 self.read_by.clear();
                 self.reads_of.clear();
                 return;
@@ -391,12 +426,16 @@ impl ClientJoints {
             return;
         }
         if !self.posed.is_empty() {
+            let mut to_unpose = Vec::new();
             for m in list {
                 let (doc::Mark::Prop(r, _) | doc::Mark::Tree(r)) = *m;
                 if let Some(models) = self.read_by.get(&r) {
-                    for model in models.clone() {
-                        self.unpose(model);
-                    }
+                    to_unpose.extend_from_slice(models);
+                }
+            }
+            for model in to_unpose {
+                if self.posed.contains_key(&model) {
+                    self.unpose(model);
                 }
             }
         }
@@ -464,7 +503,7 @@ impl ClientJoints {
         let rigs = std::mem::take(&mut self.rigs);
         let (mut kept_count, mut joint_count) = (0u64, 0u64);
         let check = check_kept();
-        for &root in &rigs {
+        for (rig_idx, &root) in rigs.iter().enumerate() {
             let Some(model) = cd.dom.get_by_ref(root).map(|i| i.parent()) else {
                 continue;
             };
@@ -477,6 +516,28 @@ impl ClientJoints {
                 continue;
             }
             let Some(at) = cframe(cd, root, ukey!("CFrame")) else { continue };
+            // On single-threaded wasm32, distance-LOD distant animated NPC rigs
+            // so mobs across the map don't pose + write DOM CFrames 4x/frame.
+            #[cfg(target_arch = "wasm32")]
+            if let Some(cam) = self.cam_pos {
+                if self.posed_once.contains(&model) {
+                    let d2 = (at.pos - cam).length_squared();
+                    let stride = if d2 > 220.0 * 220.0 {
+                        6
+                    } else if d2 > 100.0 * 100.0 {
+                        3
+                    } else {
+                        1
+                    };
+                    if stride > 1 && (self.frame + rig_idx as u64) % stride != 0 {
+                        continue;
+                    }
+                } else {
+                    self.posed_once.insert(model);
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            let _ = rig_idx;
             let kept = self.posed.get(&model) == Some(&root);
             if kept {
                 kept_count += 1;

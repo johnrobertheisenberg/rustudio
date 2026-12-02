@@ -179,6 +179,12 @@ pub fn load() -> String {
     format!("Roblox client flags: {n} ({note})")
 }
 
+#[cfg(target_arch = "wasm32")]
+fn fetch() -> Result<Vec<u8>, String> {
+    Err("client flags fetch skipped on web".into())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn fetch() -> Result<Vec<u8>, String> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(10)))

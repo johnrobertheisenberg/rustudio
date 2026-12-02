@@ -1,3 +1,4 @@
+#![cfg_attr(target_arch = "wasm32", allow(dead_code, unused_imports, unused_variables))]
 //! HttpService:CreateWebStreamClient's connections. Each client runs on its
 //! own thread (tungstenite for the WebSocket type, ureq's streaming body for
 //! SSE / RawStream); the services domain drains `poll` once a frame and fires
@@ -103,6 +104,7 @@ struct Cancel {
     fired: AtomicBool,
     /// The WebSocket handshake finished (the worker loop serves Close).
     opened: AtomicBool,
+    #[cfg(not(target_arch = "wasm32"))]
     agent: Mutex<Option<ureq::Agent>>,
     /// Tests: the transport's next writes fail (as a reset connection's).
     /// (Set only by `break_writes_for`, which studio's plugin-host test calls:
@@ -114,6 +116,7 @@ struct Cancel {
 impl Cancel {
     fn fire(&self) {
         self.fired.store(true, Ordering::SeqCst);
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(a) = self.agent.lock().unwrap().take() {
             a.shutdown();
         }
@@ -123,6 +126,7 @@ impl Cancel {
         self.fired.load(Ordering::SeqCst)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn set_agent(&self, a: &ureq::Agent) -> bool {
         let mut g = self.agent.lock().unwrap();
         if self.fired() {
@@ -193,6 +197,7 @@ pub fn break_writes_for(part: &str) -> usize {
 }
 
 /// `ws.send`, or (tests) the injected transport failure.
+#[cfg(not(target_arch = "wasm32"))]
 fn ws_send<S: std::io::Read + std::io::Write>(
     ws: &mut tungstenite::WebSocket<S>,
     m: tungstenite::Message,
@@ -229,6 +234,14 @@ pub fn start(req: Request, repaint: Option<egui::Context>) -> u64 {
     let (tx, rx) = mpsc::channel();
     let cancel = Arc::new(Cancel::default());
     table().lock().unwrap().insert(id, Entry { events: VecDeque::new(), repaint, tx, cancel: cancel.clone(), done: false, closing: false });
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (req, rx);
+        push(id, Event::Error(0, "HttpError: ConnectFail".into()));
+        return id;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
     workers().lock().unwrap().insert(id, req.url.clone());
     let spawned = std::thread::Builder::new().name("rustudio-webstream".into()).spawn(move || {
         let _guard = WorkerGuard(id);
@@ -242,6 +255,7 @@ pub fn start(req: Request, repaint: Option<egui::Context>) -> u64 {
         push(id, Event::Error(0, "HttpError: Unknown".into()));
     }
     id
+    }
 }
 
 /// The events since the last call, in order.
@@ -298,6 +312,9 @@ pub fn forget(id: u64) {
 }
 
 /// Response headers as one string, a "Name: value" line each (CRLF).
+#[cfg(not(target_arch = "wasm32"))]
+mod native_workers {
+use super::*;
 fn header_text<'a>(h: impl Iterator<Item = (&'a str, String)>) -> String {
     h.map(|(k, v)| format!("{k}: {v}\r\n")).collect()
 }
@@ -352,7 +369,7 @@ impl std::io::Write for Tick {
     }
 }
 
-fn ws_run(id: u64, req: Request, rx: Receiver<Cmd>, cancel: &Cancel) {
+pub(super) fn ws_run(id: u64, req: Request, rx: Receiver<Cmd>, cancel: &Cancel) {
     use tungstenite::client::IntoClientRequest;
     use tungstenite::handshake::HandshakeError;
     use tungstenite::http::{HeaderName, HeaderValue};
@@ -555,7 +572,7 @@ fn ws_error(e: &tungstenite::Error) -> (i64, String) {
 
 // ------------------------------------------------------------------ SSE / RawStream
 
-fn stream_run(id: u64, req: Request, rx: Receiver<Cmd>, cancel: &Cancel) {
+pub(super) fn stream_run(id: u64, req: Request, rx: Receiver<Cmd>, cancel: &Cancel) {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_resolve(Some(CONNECT_TIMEOUT))
         .timeout_connect(Some(CONNECT_TIMEOUT))
@@ -584,7 +601,7 @@ fn stream_run(id: u64, req: Request, rx: Receiver<Cmd>, cancel: &Cancel) {
     }
     let resp = match resp {
         Ok(Ok(r)) => r,
-        Ok(Err(e)) => return push(id, Event::Error(0, super::http::describe(e))),
+        Ok(Err(e)) => return push(id, Event::Error(0, super::super::http::describe(e))),
         Err(_) => return push(id, Event::Error(0, "HttpError: InvalidUrl".into())),
     };
     let status = resp.status();
@@ -1042,3 +1059,6 @@ mod tests {
         forget(id);
     }
 }
+}
+#[cfg(not(target_arch = "wasm32"))]
+use native_workers::{stream_run, ws_run};

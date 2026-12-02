@@ -1099,7 +1099,7 @@ fn ensure_buf(
             usage: usage | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        if let Some(err) = crate::gpu_caps::block_on(oom.pop()) {
+        if let Some(err) = crate::gpu_caps::pop_error_scope(oom) {
             crate::gpu_health::mark_oom("world gui / effects", &err.to_string());
             None
         } else {
@@ -1816,7 +1816,7 @@ impl WorldGuiPass {
                         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
                         view_formats: &[],
                     });
-                    if let Some(err) = crate::gpu_caps::block_on(oom.pop()) {
+                    if let Some(err) = crate::gpu_caps::pop_error_scope(oom) {
                         crate::gpu_health::mark_oom("world gui effect texture", &err.to_string());
                         return tex.create_view(&Default::default());
                     }
@@ -1990,7 +1990,7 @@ impl WorldGuiPass {
                                 usage: key.usage,
                                 view_formats: &[],
                             });
-                            if let Some(err) = crate::gpu_caps::block_on(oom.pop()) {
+                            if let Some(err) = crate::gpu_caps::pop_error_scope(oom) {
                                 crate::gpu_health::mark_oom("world gui effect texture", &err.to_string());
                                 return;
                             }
@@ -2021,7 +2021,7 @@ impl WorldGuiPass {
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
                 ],
             });
-            if crate::gpu_caps::block_on(val.pop()).is_some() {
+            if crate::gpu_caps::pop_error_scope(val).is_some() {
                 return Some(this.white.clone());
             }
             this.tex_groups.insert((id, wrap), (tex, bg.clone(), frame));
@@ -2291,7 +2291,7 @@ impl WorldGuiPass {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
         });
-        if let Some(err) = crate::gpu_caps::block_on(oom.pop()) {
+        if let Some(err) = crate::gpu_caps::pop_error_scope(oom) {
             crate::gpu_health::mark_oom("world gui effects buffer", &err.to_string());
             None
         } else {

@@ -56,6 +56,10 @@ pub struct ClientSim {
     /// it's held, since the hand moving their held end is no contact or write that
     /// would wake them (a hanging lantern stayed hanging where it fell asleep).
     keep_awake: Vec<Ref>,
+    /// Client Document journal cursor for incremental detection of client-owned
+    /// unanchored BaseParts before `self.physics` is lazily created.
+    scan_pos: u64,
+    scanned: bool,
 }
 
 impl ClientSim {
@@ -132,6 +136,59 @@ impl ClientSim {
             return StepResult::default();
         }
         self.frame += 1;
+        // Skip constructing a second full Physics world (including terrain
+        // trimesh colliders) until the client actually owns at least one
+        // non-replicated BasePart in Workspace that needs client simulation or
+        // static client-link collision (unanchored or colliding). Use the
+        // document journal incrementally after the initial scan to avoid
+        // periodically walking 100k+ Workspace instances.
+        if self.physics.is_none() {
+            let is_local_part = |r: Ref| -> bool {
+                !c2s.contains_key(&r)
+                    && cd.class_of(r).is_some_and(|c| doc::is_a(&c, "BasePart") && c != "Terrain")
+                    && (!matches!(cd.prop(r, "Anchored"), Some(Variant::Bool(true)))
+                        || !matches!(cd.prop(r, "CanCollide"), Some(Variant::Bool(false))))
+            };
+            let has_local_part = if !self.scanned {
+                self.scanned = true;
+                self.scan_pos = cd.journal_end();
+                cd.workspace().is_some_and(|ws| {
+                    cd.dom.descendants_of(ws).any(|i| is_local_part(i.referent()))
+                })
+            } else {
+                let vel_hit = !vel.is_empty()
+                    && cd.workspace().is_some_and(|ws| {
+                        vel.iter().any(|(r, _)| cd.is_ancestor(ws, *r) && is_local_part(*r))
+                    });
+                let end = cd.journal_end();
+                let journal_hit = !vel_hit
+                    && end != self.scan_pos
+                    && match cd.marks_since(self.scan_pos) {
+                        Some(marks) => cd.workspace().is_some_and(|ws| {
+                            marks.iter().any(|m| match *m {
+                                doc::Mark::Tree(t) => {
+                                    cd.is_ancestor(ws, t)
+                                        && cd.dom.descendants_of(t).any(|i| is_local_part(i.referent()))
+                                }
+                                doc::Mark::Prop(r, key)
+                                    if key.as_str() == "Anchored" || key.as_str() == "CanCollide" =>
+                                {
+                                    cd.is_ancestor(ws, r) && is_local_part(r)
+                                }
+                                _ => false,
+                            })
+                        }),
+                        None => cd.workspace().is_some_and(|ws| {
+                            cd.dom.descendants_of(ws).any(|i| is_local_part(i.referent()))
+                        }),
+                    };
+                self.scan_pos = end;
+                vel_hit || journal_hit
+            };
+            if !has_local_part {
+                return StepResult::default();
+            }
+        }
         let p = self.physics.get_or_insert_with(|| {
             // Everything replicated stays out until a client body comes near.
             let skip: HashSet<Ref> = match cd.workspace() {

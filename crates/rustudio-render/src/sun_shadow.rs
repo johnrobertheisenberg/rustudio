@@ -308,6 +308,11 @@ struct Drawn {
 pub struct SunShadows {
     pub atlas_view: wgpu::TextureView,
     temp_view: wgpu::TextureView,
+    /// Integer downscale divisor when `max_texture_dimension_2d < 3200` (e.g.
+    /// WebGL2 / RFP contexts capped at 2048): atlas `[3200, 2048]` and tiles
+    /// `[384, 768, 1024, 2048]` divide cleanly by 2 or 4 while keeping
+    /// identical normalized UV rects in `Cascade::rect()`.
+    scale: u32,
     pass_buf: wgpu::Buffer,
     /// Group 1 of the depth pipelines: the cascade's SunPass.
     pub pass_layout: wgpu::BindGroupLayout,
@@ -322,13 +327,32 @@ pub struct SunShadows {
 
 impl SunShadows {
     /// `depth`: the square depth map the cascades are drawn into one at a
-    /// time (at least the largest tile across).
+    /// time (at least the largest scaled tile across).
     pub fn new(device: &wgpu::Device, depth: &wgpu::TextureView) -> Self {
+        let max_dim = device.limits().max_texture_dimension_2d.max(1);
+        let max_atlas = mech::SUN_SHADOW_ATLAS[0].max(mech::SUN_SHADOW_ATLAS[1]);
+        let mut scale = if max_atlas <= max_dim {
+            1
+        } else if max_atlas / 2 <= max_dim {
+            2
+        } else {
+            4
+        };
+        #[cfg(target_arch = "wasm32")]
+        {
+            if rustudio_core::rustudio_settings::mobile_ui() {
+                // 1/16th VRAM (800x512 + 512x512 = ~5 MB instead of ~86 MB) on mobile WebGL2.
+                scale = scale.max(4);
+            } else {
+                // 1/4th VRAM (1600x1024 + 1024x1024 = ~20 MB instead of ~82 MB) on desktop WebGL2/WASM.
+                scale = scale.max(2);
+            }
+        }
         let tex = |label: &str, [w, h]: [u32; 2]| {
             device
                 .create_texture(&wgpu::TextureDescriptor {
                     label: Some(label),
-                    size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                    size: wgpu::Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 },
                     mip_level_count: 1,
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
@@ -338,8 +362,12 @@ impl SunShadows {
                 })
                 .create_view(&Default::default())
         };
-        let side = mech::SUN_CASCADE_TILES.iter().copied().max().unwrap_or(1);
-        let atlas_view = tex("sun shadow atlas", mech::SUN_SHADOW_ATLAS);
+        let side = (mech::SUN_CASCADE_TILES.iter().copied().max().unwrap_or(1) / scale).max(1);
+        let atlas_size = [
+            (mech::SUN_SHADOW_ATLAS[0] / scale).max(1),
+            (mech::SUN_SHADOW_ATLAS[1] / scale).max(1),
+        ];
+        let atlas_view = tex("sun shadow atlas", atlas_size);
         let temp_view = tex("sun shadow blur", [side, side]);
         let pass_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("sun shadow passes"),
@@ -471,7 +499,12 @@ impl SunShadows {
         };
         let h_pipe = pipe("sun shadow blur across", "fs_h", &[Some(&h_layout)]);
         let v_pipe = pipe("sun shadow blur down", "fs_v", &[Some(&pass_layout), Some(&v_layout)]);
-        SunShadows { atlas_view, temp_view, pass_buf, pass_layout, pass_bg, h_bg, v_bg, h_pipe, v_pipe, drawn: [None; CASCADES], frame: 0 }
+        SunShadows { atlas_view, temp_view, scale, pass_buf, pass_layout, pass_bg, h_bg, v_bg, h_pipe, v_pipe, drawn: [None; CASCADES], frame: 0 }
+    }
+
+    /// Scaled square tile size in texels for cascade `tile`.
+    pub fn tile_side(&self, tile: u32) -> u32 {
+        (tile / self.scale).max(1)
     }
 
     /// The cascades to redraw this frame. Cascade 0 follows the camera, so
@@ -484,8 +517,20 @@ impl SunShadows {
         let f = self.frame;
         std::array::from_fn(|i| {
             let now = Drawn { cascade: cascades[i], scene };
-            let turn = moving && [true, f % 2 == 0, f % 4 == 1, f % 8 == 3][i];
-            let due = i == 0 || turn || self.drawn[i] != Some(now);
+            let due = if cfg!(target_arch = "wasm32") {
+                // Always redraw whenever a cascade's camera-relative projection
+                // or static scene changed so the shadow map never desyncs from
+                // the shader's cascade matrices when moving the camera (which
+                // caused shading flicker). Still stagger periodic moving-caster
+                // refreshes while stationary to save WebGL2 draw calls.
+                let prev = self.drawn[i];
+                let moved_or_edited = prev != Some(now);
+                let turn = moving && [f % 2 == 0, f % 4 == 1, f % 8 == 3, f % 16 == 7][i];
+                moved_or_edited || turn
+            } else {
+                let turn = moving && [true, f % 2 == 0, f % 4 == 1, f % 8 == 3][i];
+                i == 0 || turn || self.drawn[i] != Some(now)
+            };
             if due {
                 self.drawn[i] = Some(now);
             }
@@ -502,10 +547,14 @@ impl SunShadows {
     pub fn upload(&self, queue: &wgpu::Queue, cascades: &[Cascade; CASCADES]) {
         let mut data = vec![0u8; (CASCADES as u64 * PASS_STRIDE) as usize];
         for (i, c) in cascades.iter().enumerate() {
-            let k = (c.level as usize).clamp(1, EVSM_H_WEIGHTS.len()) - 1;
+            let scaled_level = ((c.level + self.scale / 2) / self.scale).max(1);
+            let k = (scaled_level as usize).clamp(1, EVSM_H_WEIGHTS.len()) - 1;
+            let tile = self.tile_side(c.tile);
+            let ox = c.origin[0] / self.scale;
+            let oy = c.origin[1] / self.scale;
             let mut raw = PassRaw {
                 vp: c.view_proj().to_cols_array_2d(),
-                rect: [c.tile as f32, 0.0, c.origin[0] as f32, c.origin[1] as f32],
+                rect: [tile as f32, 0.0, ox as f32, oy as f32],
                 hw: [0.0; 12],
                 vw: [0.0; 8],
                 vo: EVSM_V_OFFSETS[k],
@@ -528,7 +577,10 @@ impl SunShadows {
     /// in its atlas tile.
     pub fn blur(&self, encoder: &mut wgpu::CommandEncoder, c: &Cascade, i: usize) {
         let offset = [(i as u64 * PASS_STRIDE) as u32];
-        let t = c.tile as f32;
+        let tile = self.tile_side(c.tile);
+        let ox = c.origin[0] / self.scale;
+        let oy = c.origin[1] / self.scale;
+        let t = tile as f32;
         fn begin<'a>(encoder: &'a mut wgpu::CommandEncoder, view: &wgpu::TextureView) -> wgpu::RenderPass<'a> {
             encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("sun shadow blur"),
@@ -547,14 +599,14 @@ impl SunShadows {
         {
             let mut pass = begin(encoder, &self.temp_view);
             pass.set_viewport(0.0, 0.0, t, t, 0.0, 1.0);
-            pass.set_scissor_rect(0, 0, c.tile, c.tile);
+            pass.set_scissor_rect(0, 0, tile, tile);
             pass.set_pipeline(&self.h_pipe);
             pass.set_bind_group(0, &self.h_bg, &offset);
             pass.draw(0..3, 0..1);
         }
         let mut pass = begin(encoder, &self.atlas_view);
-        pass.set_viewport(c.origin[0] as f32, c.origin[1] as f32, t, t, 0.0, 1.0);
-        pass.set_scissor_rect(c.origin[0], c.origin[1], c.tile, c.tile);
+        pass.set_viewport(ox as f32, oy as f32, t, t, 0.0, 1.0);
+        pass.set_scissor_rect(ox, oy, tile, tile);
         pass.set_pipeline(&self.v_pipe);
         pass.set_bind_group(0, &self.pass_bg, &offset);
         pass.set_bind_group(1, &self.v_bg, &[]);

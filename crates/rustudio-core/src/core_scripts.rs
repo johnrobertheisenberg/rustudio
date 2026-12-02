@@ -94,6 +94,18 @@ fn intern_bytecode_in(map: &mut BytecodeInternMap, bytes: &[u8]) -> Bytecode {
 
 /// The patch file of the Studio install default_scripts reads, when there.
 pub fn patch_path() -> Option<PathBuf> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let cached = PATCH_CACHE
+            .lock()
+            .ok()
+            .is_some_and(|g| g.is_some());
+        if cached || crate::studio_vfs::has_core_patch() {
+            return Some(PathBuf::from("vfs://DataModelPatch.rbxm"));
+        }
+        return None;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     crate::default_scripts::studio_dir()
         .map(|d| d.join(PATCH))
         .filter(|p| p.is_file())
@@ -146,25 +158,40 @@ static PATCH_CACHE: Mutex<Option<CachedPatch>> = Mutex::new(None);
 /// Reads (or reuses the process-wide decoded cache of) `path` and installs it
 /// into `doc`. Returns `(installed, from_cache)`.
 pub fn install_cached(doc: &mut Document, path: &Path) -> Result<(Installed, bool), String> {
-    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mtime = meta.modified().ok();
-    let len = meta.len();
-    let mut guard = PATCH_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    let hit = guard
-        .as_ref()
-        .is_some_and(|c| c.path == path && c.mtime == mtime && c.len == len);
-    if !hit {
-        let patch = read(path)?;
-        *guard = Some(CachedPatch {
-            path: path.to_path_buf(),
-            mtime,
-            len,
-            patch,
-        });
+    #[cfg(target_arch = "wasm32")]
+    {
+        // On wasm32 (especially iOS Safari's strict ~1 GB Jetsam ceiling), avoid
+        // holding a second ~95 MB decoded WeakDom in PATCH_CACHE alongside the
+        // client DataModel: keep only the 17 MB compressed bytes in studio_vfs,
+        // decode straight into a temporary Patch, and move it into `doc`.
+        let _ = path;
+        let patch = crate::studio_vfs::with_core_patch(decode)
+            .ok_or_else(|| "DataModelPatch.rbxm not loaded yet".to_string())??;
+        let installed = install(doc, patch)?;
+        return Ok((installed, false));
     }
-    let cached = guard.as_ref().expect("just populated");
-    let installed = install_cloned(doc, &cached.patch)?;
-    Ok((installed, hit))
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mtime = meta.modified().ok();
+        let len = meta.len();
+        let mut guard = PATCH_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let hit = guard
+            .as_ref()
+            .is_some_and(|c| c.path == path && c.mtime == mtime && c.len == len);
+        if !hit {
+            let patch = read(path)?;
+            *guard = Some(CachedPatch {
+                path: path.to_path_buf(),
+                mtime,
+                len,
+                patch,
+            });
+        }
+        let cached = guard.as_ref().expect("just populated");
+        let installed = install_cloned(doc, &cached.patch)?;
+        Ok((installed, hit))
+    }
 }
 
 pub fn read(path: &Path) -> Result<Patch, String> {
@@ -180,6 +207,7 @@ const BC_PROP: &str = "__rs_bc";
 pub fn decode(file: &[u8]) -> Result<Patch, String> {
     let (rewritten, sources) = protected_to_marks(file)?;
     let mut dom = rbx_binary::from_reader(&rewritten[..]).map_err(|e| e.to_string())?;
+    drop(rewritten);
     let mut bytecode = HashMap::with_capacity(sources.len());
     let key = rbx_dom_weak::ustr(BC_PROP);
     let refs: Vec<Ref> = dom.descendants().map(|i| i.referent()).collect();
@@ -685,11 +713,11 @@ mod tests {
     #[test]
     fn cached_install_reuses_decoded_patch() {
         let Some(path) = patch_path() else { return };
-        let t0 = std::time::Instant::now();
+        let t0 = crate::time::Instant::now();
         let mut d1 = Document::empty();
         let (i1, hit1) = install_cached(&mut d1, &path).unwrap();
         let cold_ms = t0.elapsed().as_millis();
-        let t1 = std::time::Instant::now();
+        let t1 = crate::time::Instant::now();
         let mut d2 = Document::empty();
         let (i2, hit2) = install_cached(&mut d2, &path).unwrap();
         let warm_ms = t1.elapsed().as_millis();

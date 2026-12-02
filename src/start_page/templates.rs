@@ -128,6 +128,7 @@ pub fn parse_list(text: &str) -> Result<Vec<TemplateInfo>, String> {
     Ok(out)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn get(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
     use std::io::Read;
     let mut r = agent.get(url).call().map_err(|e| e.to_string())?;
@@ -146,13 +147,27 @@ fn get(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
 }
 
 /// The template list from Roblox (public; no sign-in needed).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn fetch_list(develop: &str) -> Result<Vec<TemplateInfo>, String> {
     let agent = rustudio_account::session::session_agent();
     let bytes = get(&agent, &format!("{develop}/v1/gametemplates"))?;
     parse_list(&String::from_utf8_lossy(&bytes))
 }
 
+#[cfg(target_arch = "wasm32")]
+pub async fn fetch_list_async(develop: &str) -> Result<Vec<TemplateInfo>, String> {
+    let url = format!("{develop}/v1/gametemplates");
+    let r = rustudio_account::web::web_http::rbx_fetch("GET", &url, None, None, None, None)
+        .await
+        .map_err(|e| e.0)?;
+    if r.status != 200 {
+        return Err(format!("{url}: HTTP {}", r.status));
+    }
+    parse_list(&String::from_utf8_lossy(&r.bytes))
+}
+
 /// Each universe's game icon (PNG bytes), as Studio's tiles show them.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn fetch_icons(thumbnails: &str, universes: &[u64]) -> Vec<(u64, Vec<u8>)> {
     let agent = rustudio_account::session::session_agent();
     let mut out = Vec::new();
@@ -173,6 +188,42 @@ pub fn fetch_icons(thumbnails: &str, universes: &[u64]) -> Vec<(u64, Vec<u8>)> {
             }
             if let Ok(png) = get(&agent, url) {
                 out.push((id, png));
+            }
+        }
+    }
+    out
+}
+
+#[cfg(target_arch = "wasm32")]
+pub async fn fetch_icons_async(thumbnails: &str, universes: &[u64]) -> Vec<(u64, Vec<u8>)> {
+    let mut out = Vec::new();
+    for chunk in universes.chunks(50) {
+        let ids: Vec<String> = chunk.iter().map(|i| i.to_string()).collect();
+        let url = format!(
+            "{thumbnails}/v1/games/icons?universeIds={}&size=256x256&format=Png&isCircular=false",
+            ids.join(",")
+        );
+        let Ok(r) = rustudio_account::web::web_http::rbx_fetch("GET", &url, None, None, None, None).await else {
+            continue;
+        };
+        if r.status != 200 {
+            continue;
+        }
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(&r.bytes) else { continue };
+        for t in v.get("data").and_then(|d| d.as_array()).into_iter().flatten() {
+            let (Some(id), Some(img_url)) = (
+                t.get("targetId").and_then(|x| x.as_u64()),
+                t.get("imageUrl").and_then(|x| x.as_str()),
+            ) else {
+                continue;
+            };
+            if t.get("state").and_then(|s| s.as_str()) != Some("Completed") {
+                continue;
+            }
+            if let Ok(ir) = rustudio_account::web::web_http::rbx_fetch("GET", img_url, None, None, None, None).await {
+                if ir.status == 200 && !ir.bytes.is_empty() {
+                    out.push((id, ir.bytes));
+                }
             }
         }
     }
@@ -242,6 +293,7 @@ fn store(place_id: u64, version: u64, bytes: &[u8]) {
 /// The template's place file: the newest version from Roblox (unless the
 /// cache holds it already), else a cached copy. Err says why neither was
 /// possible.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn fetch_place(api: Option<&rustudio_account::CloudApi>, place_id: u64) -> Result<(Vec<u8>, Source), String> {
     let cache = cached(place_id);
     let why = match api {
@@ -267,6 +319,29 @@ pub fn fetch_place(api: Option<&rustudio_account::CloudApi>, place_id: u64) -> R
         Some((v, bytes)) => Ok((bytes, Source::Cached(v))),
         None => Err(why),
     }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub async fn fetch_place_async(
+    api: Option<&rustudio_account::CloudApi>,
+    place_id: u64,
+) -> Result<(Vec<u8>, Source), String> {
+    if let Some(api) = api {
+        if let Ok((bytes, v)) = api.download_place_async(place_id, None).await {
+            return Ok((bytes, Source::Downloaded(v)));
+        }
+    }
+    // Bundled Castle template fallback when signed out on web.
+    if place_id == 203810088 {
+        if let Some(bytes) = rustudio_core::assets::read_studio_file("templates/castle.rbxl") {
+            return Ok((bytes.to_vec(), Source::BuiltIn));
+        }
+    }
+    Err(if api.is_some() {
+        "couldn't download template from Roblox".into()
+    } else {
+        "sign in to Roblox to download this template".into()
+    })
 }
 
 // ---------------------------------------------------------- built-in places

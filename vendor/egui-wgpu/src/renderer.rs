@@ -627,7 +627,9 @@ impl Renderer {
     ) {
         profiling::function_scope!();
         // (rustudio: RUSTUDIO_ATLAS_TRACE reports slow texture updates)
+        #[cfg(not(target_arch = "wasm32"))]
         struct Slow(std::time::Instant, [usize; 2], bool, bool);
+        #[cfg(not(target_arch = "wasm32"))]
         impl Drop for Slow {
             fn drop(&mut self) {
                 let ms = self.0.elapsed().as_secs_f64() * 1000.0;
@@ -636,6 +638,7 @@ impl Renderer {
                 }
             }
         }
+        #[cfg(not(target_arch = "wasm32"))]
         let _slow = Slow(std::time::Instant::now(), image_delta.image.size(), image_delta.pos.is_none(), image_delta.grown.is_some());
 
         let width = image_delta.image.width() as u32;
@@ -1487,14 +1490,29 @@ impl ScissorRect {
 }
 
 /// Synchronously poll a `wgpu::ErrorScopeGuard::pop()` future on native backends.
+///
+/// On `wasm32`, `WebGL2` (`wgpu-core`) resolves on the first poll, while
+/// `BrowserWebGpu`'s `GPUDevice.popErrorScope()` returns an async JS Promise
+/// that cannot resolve while the main thread blocks — so poll once and return
+/// `None` if pending instead of spinning forever.
 fn pop_error_scope(scope: wgpu::ErrorScopeGuard) -> Option<wgpu::Error> {
     let mut fut = std::pin::pin!(scope.pop());
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-    loop {
-        if let std::task::Poll::Ready(v) = std::future::Future::poll(fut.as_mut(), &mut cx) {
-            return v;
+    #[cfg(target_arch = "wasm32")]
+    {
+        match std::future::Future::poll(fut.as_mut(), &mut cx) {
+            std::task::Poll::Ready(v) => v,
+            std::task::Poll::Pending => None,
         }
-        std::thread::yield_now();
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        loop {
+            if let std::task::Poll::Ready(v) = std::future::Future::poll(fut.as_mut(), &mut cx) {
+                return v;
+            }
+            std::thread::yield_now();
+        }
     }
 }
 

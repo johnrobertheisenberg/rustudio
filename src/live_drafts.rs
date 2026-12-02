@@ -1,10 +1,10 @@
-//! Local Team Create script drafts. Files are private and replaced atomically.
+//! Local Team Create script drafts. Files are private and replaced atomically
+//! on native targets, and persisted in `localStorage` on `wasm32`.
+use rustudio_core::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::{HashMap, HashSet},
-    path::PathBuf,
-    time::{Duration, Instant},
-};
+use std::collections::{HashMap, HashSet};
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::PathBuf;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Draft {
@@ -17,7 +17,10 @@ pub struct Draft {
 }
 
 pub struct DraftStore {
+    #[cfg(not(target_arch = "wasm32"))]
     root: PathBuf,
+    #[cfg(target_arch = "wasm32")]
+    place: u64,
     keys: HashMap<u64, String>,
     sources: HashMap<u64, String>,
     drafts: HashMap<u64, Draft>,
@@ -27,9 +30,24 @@ pub struct DraftStore {
 
 impl DraftStore {
     pub fn for_place(place: u64) -> Self {
-        let base = rustudio_core::paths::state();
-        Self::new(base.join("rustudio/script-drafts").join(place.to_string()))
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let base = rustudio_core::paths::state();
+            Self::new(base.join("rustudio/script-drafts").join(place.to_string()))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            Self {
+                place,
+                keys: HashMap::new(),
+                sources: HashMap::new(),
+                drafts: HashMap::new(),
+                dirty: HashSet::new(),
+                flushed: Instant::now(),
+            }
+        }
     }
+    #[cfg(not(target_arch = "wasm32"))]
     fn new(root: PathBuf) -> Self {
         Self {
             root,
@@ -39,6 +57,12 @@ impl DraftStore {
             dirty: HashSet::new(),
             flushed: Instant::now(),
         }
+    }
+    #[cfg(target_arch = "wasm32")]
+    fn storage_key(&self, id: u64) -> Option<String> {
+        self.keys
+            .get(&id)
+            .map(|key| format!("rustudio_tc_draft_{}_{}", self.place, key))
     }
     pub fn register(&mut self, id: u64, guid: Option<&str>, source: String) -> Result<(), String> {
         if self.keys.contains_key(&id) {
@@ -56,22 +80,43 @@ impl DraftStore {
             .unwrap_or_else(|| format!("ref-{id}"));
         self.keys.insert(id, key);
         self.sources.insert(id, source.clone());
-        let path = self.path(id).unwrap();
-        match std::fs::read(&path) {
-            Ok(bytes) => {
-                let mut draft: Draft = serde_json::from_slice(&bytes).map_err(|_| {
-                    "A saved script draft could not be read; its recovery file was preserved"
-                })?;
-                if draft.text == source {
-                    self.dirty.insert(id);
-                } else {
-                    // A sent draft can still need recovery after a disconnect.
-                    draft.submitted = false;
-                    self.drafts.insert(id, draft);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let path = self.path(id).unwrap();
+            match std::fs::read(&path) {
+                Ok(bytes) => {
+                    let mut draft: Draft = serde_json::from_slice(&bytes).map_err(|_| {
+                        "A saved script draft could not be read; its recovery file was preserved"
+                    })?;
+                    if draft.text == source {
+                        self.dirty.insert(id);
+                    } else {
+                        // A sent draft can still need recovery after a disconnect.
+                        draft.submitted = false;
+                        self.drafts.insert(id, draft);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err("A saved script draft could not be opened".into()),
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            if let (Some(storage), Some(skey)) = (
+                web_sys::window().and_then(|w| w.local_storage().ok().flatten()),
+                self.storage_key(id),
+            ) {
+                if let Ok(Some(raw)) = storage.get_item(&skey) {
+                    if let Ok(mut draft) = serde_json::from_str::<Draft>(&raw) {
+                        if draft.text == source {
+                            self.dirty.insert(id);
+                        } else {
+                            draft.submitted = false;
+                            self.drafts.insert(id, draft);
+                        }
+                    }
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return Err("A saved script draft could not be opened".into()),
         }
         Ok(())
     }
@@ -176,6 +221,7 @@ impl DraftStore {
         self.dirty.insert(id);
         self.sources.get(&id).cloned()
     }
+    #[cfg(not(target_arch = "wasm32"))]
     fn path(&self, id: u64) -> Option<PathBuf> {
         self.keys
             .get(&id)
@@ -189,6 +235,7 @@ impl DraftStore {
             Ok(())
         }
     }
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn flush(&mut self) -> Result<(), String> {
         if self.dirty.is_empty() {
             return Ok(());
@@ -232,6 +279,27 @@ impl DraftStore {
                     Ok(()) => {}
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                     Err(_) => return Err("Could not remove the script draft recovery file".into()),
+                }
+            }
+            self.dirty.remove(&id);
+        }
+        self.flushed = Instant::now();
+        Ok(())
+    }
+    #[cfg(target_arch = "wasm32")]
+    pub fn flush(&mut self) -> Result<(), String> {
+        if self.dirty.is_empty() {
+            return Ok(());
+        }
+        let storage = web_sys::window().and_then(|w| w.local_storage().ok().flatten());
+        for id in self.dirty.iter().copied().collect::<Vec<_>>() {
+            if let (Some(storage), Some(skey)) = (storage.as_ref(), self.storage_key(id)) {
+                if let Some(draft) = self.drafts.get(&id) {
+                    if let Ok(json) = serde_json::to_string(draft) {
+                        let _ = storage.set_item(&skey, &json);
+                    }
+                } else {
+                    let _ = storage.remove_item(&skey);
                 }
             }
             self.dirty.remove(&id);

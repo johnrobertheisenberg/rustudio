@@ -76,7 +76,7 @@ pub fn studio_headers(mut h: Vec<(String, String)>, place_id: i64) -> Vec<(Strin
     }
     h.push(("Roblox-Id".into(), place_id.to_string()));
     let r = |n: usize| -> String {
-        let mut x = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0) as u64
+        let mut x = rustudio_core::time::SystemTime::now().duration_since(rustudio_core::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0) as u64
             ^ NEXT.load(Ordering::Relaxed).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         (0..n)
             .map(|i| {
@@ -93,6 +93,16 @@ pub fn studio_headers(mut h: Vec<(String, String)>, place_id: i64) -> Vec<(Strin
 
 pub fn start(req: Request) -> u64 {
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    #[cfg(target_arch = "wasm32")]
+    {
+        wasm_bindgen_futures::spawn_local(async move {
+            let r = run_wasm(req, false).await;
+            done().lock().unwrap().insert(id, r);
+        });
+        return id;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
     std::thread::Builder::new()
         .name("rustudio-http".into())
         .spawn(move || {
@@ -104,6 +114,7 @@ pub fn start(req: Request) -> u64 {
         })
         .ok();
     id
+    }
 }
 
 /// Starts an internal Studio/CoreScript HTTP request (`HttpService:RequestInternal`,
@@ -111,6 +122,16 @@ pub fn start(req: Request) -> u64 {
 /// `*.roblox.com` URLs when signed in, falling back to unauthenticated HTTP.
 pub fn start_internal(req: Request) -> u64 {
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    #[cfg(target_arch = "wasm32")]
+    {
+        wasm_bindgen_futures::spawn_local(async move {
+            let r = run_wasm(req, true).await;
+            done().lock().unwrap().insert(id, r);
+        });
+        return id;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
     std::thread::Builder::new()
         .name("rustudio-http-internal".into())
         .spawn(move || {
@@ -122,8 +143,132 @@ pub fn start_internal(req: Request) -> u64 {
         })
         .ok();
     id
+    }
 }
 
+#[cfg(target_arch = "wasm32")]
+async fn run_wasm(req: Request, internal: bool) -> Result<Response, String> {
+    let is_rbx = is_roblox_domain(&req.url);
+    if is_rbx {
+        let cookie = if internal {
+            rustudio_core::assets::session_client()
+                .and_then(|c| {
+                    c.lock()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|cl| cl.session.downloader().cookie_value()))
+                })
+                .or_else(rustudio_account::session::load_active_cookie)
+        } else {
+            None
+        };
+        let mut content_type: Option<String> = None;
+        let mut extra_owned: Vec<(String, String)> = Vec::new();
+        for (k, v) in &req.headers {
+            if k.eq_ignore_ascii_case("content-type") {
+                content_type = Some(v.clone());
+            } else {
+                extra_owned.push((k.clone(), v.clone()));
+            }
+        }
+        let extra: Vec<(&str, &str)> = extra_owned
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let mut resp = rustudio_account::web::web_http::rbx_fetch_with_headers(
+            &req.method,
+            &req.url,
+            cookie.as_deref(),
+            None,
+            content_type.as_deref(),
+            req.body.as_deref(),
+            &extra,
+        )
+        .await
+        .map_err(|e| format!("HttpError: ConnectFail ({e})"))?;
+        if internal && resp.status == 403 {
+            if let Some(tok) = resp.csrf.as_deref() {
+                resp = rustudio_account::web::web_http::rbx_fetch_with_headers(
+                    &req.method,
+                    &req.url,
+                    cookie.as_deref(),
+                    Some(tok),
+                    content_type.as_deref(),
+                    req.body.as_deref(),
+                    &extra,
+                )
+                .await
+                .map_err(|e| format!("HttpError: ConnectFail ({e})"))?;
+            }
+        }
+        let status = resp.status;
+        return Ok(Response {
+            status,
+            status_message: status_phrase(status).to_string(),
+            headers: resp.headers.into_iter().collect(),
+            body: resp.bytes,
+        });
+    }
+    // External (non-Roblox) URL: direct browser fetch (requires CORS on target).
+    let win = web_sys::window().ok_or_else(|| "HttpError: ConnectFail".to_string())?;
+    let init = web_sys::RequestInit::new();
+    init.set_method(&req.method);
+    if let Some(body) = req.body.as_deref() {
+        if !matches!(req.method.as_str(), "GET" | "HEAD") {
+            let arr = js_sys::Uint8Array::from(body);
+            init.set_body(&arr.into());
+        }
+    }
+    if let Ok(hdrs) = web_sys::Headers::new() {
+        for (k, v) in &req.headers {
+            if !restricted_header(k) {
+                let _ = hdrs.append(k, v);
+            }
+        }
+        init.set_headers(&hdrs.into());
+    }
+    let promise = win.fetch_with_str_and_init(&req.url, &init);
+    let val = wasm_bindgen_futures::JsFuture::from(promise)
+        .await
+        .map_err(|_| "HttpError: ConnectFail".to_string())?;
+    let resp: web_sys::Response = wasm_bindgen::JsCast::dyn_into(val)
+        .map_err(|_| "HttpError: ConnectFail".to_string())?;
+    let status = resp.status();
+    let ab = wasm_bindgen_futures::JsFuture::from(
+        resp.array_buffer()
+            .map_err(|_| "HttpError: ConnectFail".to_string())?,
+    )
+    .await
+    .map_err(|_| "HttpError: ConnectFail".to_string())?;
+    let arr = js_sys::Uint8Array::new(&ab);
+    let mut body = vec![0u8; arr.length() as usize];
+    arr.copy_to(&mut body);
+    Ok(Response {
+        status,
+        status_message: status_phrase(status).to_string(),
+        headers: Vec::new(),
+        body,
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+fn status_phrase(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        _ => "",
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn run_internal(req: Request) -> Result<Response, String> {
     let dbg = std::env::var_os("RUSTUDIO_HTTP_DEBUG").is_some();
     let method = req.method.clone();
@@ -159,6 +304,7 @@ pub fn poll(id: u64) -> Option<Result<Response, String>> {
     done().lock().unwrap().remove(&id)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn run(req: Request) -> Result<Response, String> {
     // Studio talks HTTP/2 over TLS where the server offers it, and HTTP/2
     // has no reason phrase (StatusMessage "", "HTTP 404"); plain http is
@@ -208,6 +354,7 @@ fn run(req: Request) -> Result<Response, String> {
 }
 
 /// Studio's wording for transport failures.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn describe(e: ureq::Error) -> String {
     match e {
         ureq::Error::HostNotFound => "HttpError: DnsResolve".into(),

@@ -5,10 +5,11 @@
 <h1 align="center">rustudio</h1>
 
 <p align="center">
+  <a href="https://web.rustudio.org"><img src="https://img.shields.io/badge/Web-web.rustudio.org-26bdfd?logo=webassembly&logoColor=white" alt="Open Rustudio Web"></a>
   <a href="https://discord.gg/pdVZpADpWr"><img src="https://img.shields.io/badge/Discord-join%20the%20server-5865F2?logo=discord&logoColor=white" alt="Join the rustudio Discord"></a>
 </p>
 
-**A native Linux/Windows/macOS Roblox Studio, written in Rust.** Open, edit and save
+**A native Linux/Windows/macOS & Web Roblox Studio, written in Rust.** Open, edit and save
 Roblox places, press Play and run them with real Luau, physics, characters
 and GUIs, without Wine.
 
@@ -62,6 +63,9 @@ Download the latest build from the
 - **macOS 11+ (Apple Silicon and Intel):** unzip, move `rustudio.app` to
   Applications, and the first time right-click it > **Open** (it isn't
   notarized).
+- **Web (desktop & mobile browsers):** try it at
+  [web.rustudio.org](https://web.rustudio.org), or download `rustudio-web.tar.gz`
+  and run `./start.sh` to self-host ([docs/WEB.md](docs/WEB.md)).
 - **Android:** see the recommended Android fork,
   [GoyDevv/Rustudio-Android](https://github.com/GoyDevv/Rustudio-Android).
 
@@ -107,9 +111,10 @@ export RUSTUDIO_STUDIO_DIR=~/.var/app/org.vinegarhq.Vinegar/data/vinegar/version
 | Linux ARM64 | Should build; untested |
 | macOS 11+ (Apple Silicon and Intel) | Builds and runs (tested on Apple Silicon) |
 | Windows x86_64 (MSVC) | Builds and runs (tested on Windows 11) |
+| Web (WASM — WebGPU / WebGL2) | Supported ([web.rustudio.org](https://web.rustudio.org) & self-hosted; desktop + mobile browsers) |
 | Android | Recommended fork: [GoyDevv/Rustudio-Android](https://github.com/GoyDevv/Rustudio-Android) |
 
-CI builds and tests on Linux, Windows and macOS (ARM and Intel).
+CI builds and tests on Linux, Windows, macOS (ARM and Intel), and Web (`wasm32`).
 
 - **Windows:** data and caches live in `%LOCALAPPDATA%\rustudio`, settings
   in `%APPDATA%\rustudio`. Video playback is off, and native crashes don't
@@ -122,12 +127,15 @@ CI builds and tests on Linux, Windows and macOS (ARM and Intel).
 
 Everything above works signed out. To open your own places or private
 assets, use the account button at the top right and choose **Sign in with
-your browser**, or paste your `.ROBLOSECURITY` cookie. rustudio keeps the
-session in your system keyring (the Keychain on macOS). See
-[docs/AUTH.md](docs/AUTH.md).
+your browser**, or paste your `.ROBLOSECURITY` cookie. On desktop, rustudio
+keeps the session in your system keyring (the Keychain on macOS); on hosted
+[web.rustudio.org](https://web.rustudio.org), sign in with `.ROBLOSECURITY`
+(stored locally in browser storage). See [docs/AUTH.md](docs/AUTH.md) and
+[docs/WEB.md](docs/WEB.md).
 
 ## Docs
 
+- [WEB.md](docs/WEB.md): browser build (WASM), self-hosting, and `web.rustudio.org` architecture
 - [DEVELOPING.md](docs/DEVELOPING.md): workspace layout, command-line options and tests
 - [MECHANICS.md](docs/MECHANICS.md): every tuning number and where it comes from
 - [ENGINE-GAPS.md](docs/ENGINE-GAPS.md): engine API that's still missing

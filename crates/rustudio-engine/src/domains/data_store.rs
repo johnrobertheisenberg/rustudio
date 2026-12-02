@@ -16,6 +16,7 @@ struct Jobs {
 fn error(s: impl Into<String>) -> mlua::Error {
     mlua::Error::RuntimeError(s.into())
 }
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn session() -> Result<Arc<rustudio_account::Session>, String> {
     static CACHE: Mutex<Option<(String, Arc<rustudio_account::Session>)>> = Mutex::new(None);
     let config = rustudio_account::AccountConfig::load().map_err(|e| e.to_string())?;
@@ -101,7 +102,7 @@ pub fn install(lua: &Lua, local_mode: bool) -> mlua::Result<()> {
     )?;
     wire.set(
         "begin",
-        lua.create_function(|lua, (json, players): (String, usize)| {
+        lua.create_function(|lua, (json, players): (String, usize)| -> mlua::Result<u64> {
             let request: Request = serde_json::from_str(&json).map_err(|e| error(e.to_string()))?;
             let w = lua
                 .app_data_ref::<World>()
@@ -125,15 +126,39 @@ pub fn install(lua: &Lua, local_mode: bool) -> mlua::Result<()> {
             let id = jobs.next;
             jobs.pending.insert(id, rx);
             drop(jobs);
-            std::thread::spawn(move || {
-                let response = (|| {
-                    let s = session()?;
-                    let r = request.execute(&s, context).map_err(|e| e.to_string())?;
-                    serde_json::to_string(&r).map_err(|e| e.to_string())
-                })();
-                let _ = tx.send(response);
-            });
-            Ok(id)
+            #[cfg(target_arch = "wasm32")]
+            {
+                let cookie = rustudio_core::assets::session_client()
+                    .and_then(|c| {
+                        c.lock()
+                            .ok()
+                            .and_then(|g| g.as_ref().map(|cl| cl.session.downloader().cookie_value()))
+                    })
+                    .or_else(rustudio_account::session::load_active_cookie);
+                wasm_bindgen_futures::spawn_local(async move {
+                    let response = match cookie {
+                        Some(ck) if !ck.is_empty() => match request.execute_async(&ck, context).await {
+                            Ok(r) => serde_json::to_string(&r).map_err(|e| e.to_string()),
+                            Err(e) => Err(e.to_string()),
+                        },
+                        _ => Err("signed out".to_string()),
+                    };
+                    let _ = tx.send(response);
+                });
+                Ok(id)
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                std::thread::spawn(move || {
+                    let response = (|| {
+                        let s = session()?;
+                        let r = request.execute(&s, context).map_err(|e| e.to_string())?;
+                        serde_json::to_string(&r).map_err(|e| e.to_string())
+                    })();
+                    let _ = tx.send(response);
+                });
+                Ok(id)
+            }
         })?,
     )?;
     wire.set(
@@ -405,6 +430,12 @@ pub fn bind_context(lua: &Lua) -> mlua::Result<()> {
     let universe = match cached {
         Some(u) => u,
         None => {
+            #[cfg(target_arch = "wasm32")]
+            {
+                return Err(error("signed out"));
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
             let s = session().map_err(error)?;
             let (status, body) = s
                 .get(&format!(
@@ -426,6 +457,7 @@ pub fn bind_context(lua: &Lua) -> mlua::Result<()> {
                 *held = Some((place, u))
             };
             u
+            }
         }
     };
     let mut w = lua.app_data_mut::<World>().unwrap();

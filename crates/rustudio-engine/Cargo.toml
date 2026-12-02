@@ -9,13 +9,6 @@ license.workspace = true
 rustudio-core = { path = "../rustudio-core" }
 rustudio-physics = { path = "../rustudio-physics" }
 rustudio-render = { path = "../rustudio-render" }
-# The web-backed domains (avatar's appearance fetch, assets_cloud, web_social,
-# data_messaging) and the account session go through it. No cycle: account is
-# a leaf.
-rustudio-account = { path = "../rustudio-account" }
-# luau-jit: Luau's code generator for --!native scripts (vendor mlua: only
-# those, as Roblox; RUSTUDIO_NO_NATIVE=1 turns it off).
-mlua = { version = "0.12", features = ["luau", "luau-jit"] }
 # theme.rs's dock_style and gui.rs's paint callback take egui's (and the dock's)
 # types; gui.rs hands the renderer egui_wgpu's RenderState.
 egui = "0.36"
@@ -33,22 +26,36 @@ rustc-hash = "2"
 # EditableImage / EditableMesh texel and mesh reads, media_misc's image decode.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 flate2 = "1"
-# services domain: HttpService (real HTTP), EncodingService (zstd, hashes).
-ureq = "3"
-# HttpService:CreateWebStreamClient (WebSocket type).
-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
-zstd = "0.13"
 sha2 = "0.10"
 sha1 = "0.10"
 md-5 = "0.10"
 blake2 = "0.10"
 blake3 = "1"
 chrono = { version = "0.4.35", default-features = false, features = ["clock"] }
+zstd = "0.13"
+# geometry_ops' convex hull (rapier's parry).
+rapier3d = { version = "0.36", features = ["parallel", "profiler"] }
+rustudio-account = { path = "../rustudio-account" }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# luau-jit: Luau's code generator for --!native scripts (vendor mlua: only
+# those, as Roblox; RUSTUDIO_NO_NATIVE=1 turns it off).
+mlua = { version = "0.12", features = ["luau", "luau-jit"] }
+# services domain: HttpService (real HTTP), EncodingService (zstd, hashes).
+ureq = "3"
+# HttpService:CreateWebStreamClient (WebSocket type).
+tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
 # audio / audio_capture / audio_dsp.
 rodio = { version = "0.23", default-features = false, features = ["playback", "vorbis", "mp3", "wav", "flac"] }
 libc = "0.2"
-# geometry_ops' convex hull (rapier's parry).
-rapier3d = { version = "0.36", features = ["parallel", "profiler"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+chrono = { version = "0.4.35", default-features = false, features = ["clock", "wasmbind"] }
+mlua = { version = "0.12", features = ["luau"] }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = ["Headers", "RequestInit", "Response", "Window"] }
 
 [dev-dependencies]
 rustudio-physics = { path = "../rustudio-physics", features = ["test-support"] }

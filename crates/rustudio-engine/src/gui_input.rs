@@ -709,7 +709,10 @@ impl Gui {
             ppp,
         };
         let was = std::mem::replace(&mut self.cache_with, now);
-        if let Some(rs) = render_state {
+        // Skip speculative font-atlas prewarming on mobile wasm32: pre-allocating
+        // doubled atlas + mip textures burns 16-32 MB of GPU memory up front.
+        let skip_prewarm = cfg!(target_arch = "wasm32") && rustudio_core::rustudio_settings::mobile_ui();
+        if let Some(rs) = render_state.filter(|_| !skip_prewarm) {
             // Large first-use clears can hold wgpu's submission lock while
             // the driver allocates backing pages, even on the prewarm worker.
             // Prepare the starting atlas and its first doubling. Larger
@@ -836,7 +839,6 @@ impl Gui {
     pub fn draw(&mut self, ctx: &egui::Context, painter: &egui::Painter, mut inp: DrawIn<'_>) {
         self.vf_live.clear();
         self.hits.clear();
-        self.world_batches.clear();
         self.poll_images(ctx);
         self.cache_check(ctx, inp.doc, inp.render_state);
         let verify = debug_env(DebugEnv::Verify);
@@ -1813,22 +1815,87 @@ impl Gui {
             );
         }
         // The world SurfaceGuis' triangles, then every world root's in order.
+        // Reuse the previous frame's projected `world_batches` when the camera,
+        // atlas, and every SurfaceGui job are identical (common on still frames).
         {
-            let _p = (!surface_jobs.is_empty()).then(|| rustudio_core::bench::scope("gui_project_surfaces"));
-            let mut done = surface_view.project_all(&surface_jobs);
-            for o in &done {
-                triangle_counts[1] += o.n_in;
-                triangle_counts[2] += o.n_out;
-            }
-            for part in world_parts {
-                let batches = match part {
-                    WorldPart::Batches(b) => b,
-                    WorldPart::Job(i) => std::mem::take(&mut done[i].batches),
-                };
-                for b in batches {
-                    let Some(texture) = b.texture else { continue };
-                    rustudio_render::world_gui::push(&mut self.world_batches, texture, b.vertices, &b.indices);
+            let only_surface_jobs = !world_parts.is_empty()
+                && world_parts.iter().all(|p| matches!(p, WorldPart::Job(_)));
+            let cache_hash = if only_surface_jobs && !verify {
+                use std::hash::{Hash, Hasher};
+                let mut h = rustc_hash::FxHasher::default();
+                atlas.hash(&mut h);
+                for f in surface_view.view_proj.to_cols_array() { f.to_bits().hash(&mut h); }
+                for f in surface_view.view_proj_rz.to_cols_array() { f.to_bits().hash(&mut h); }
+                for f in surface_view.cam_pos.to_array() { f.to_bits().hash(&mut h); }
+                for f in [rect.min.x, rect.min.y, rect.max.x, rect.max.y, ppp_out] { f.to_bits().hash(&mut h); }
+                surface_jobs.len().hash(&mut h);
+                for j in &surface_jobs {
+                    for f in j.tl.to_array().into_iter().chain(j.tr.to_array()).chain(j.bl.to_array()).chain(j.canvas).chain([j.light]) {
+                        f.to_bits().hash(&mut h);
+                    }
+                    j.items.len().hash(&mut h);
+                    for (b, m) in &j.items {
+                        for f in [b.min.x, b.min.y, b.max.x, b.max.y] { f.to_bits().hash(&mut h); }
+                        (Arc::as_ptr(m) as usize).hash(&mut h);
+                        m.vertices.len().hash(&mut h);
+                        m.indices.len().hash(&mut h);
+                    }
                 }
+                Some(h.finish())
+            } else {
+                None
+            };
+            if let (Some(h), Some((prev_h, prev_in, prev_out))) = (cache_hash, self.world_batches_key) {
+                if h == prev_h {
+                    triangle_counts[1] += prev_in;
+                    triangle_counts[2] += prev_out;
+                } else {
+                    self.world_batches.clear();
+                    let _p = (!surface_jobs.is_empty()).then(|| rustudio_core::bench::scope("gui_project_surfaces"));
+                    let mut done = surface_view.project_all(&surface_jobs);
+                    let mut n_in = 0u64;
+                    let mut n_out = 0u64;
+                    for o in &done {
+                        n_in += o.n_in;
+                        n_out += o.n_out;
+                    }
+                    triangle_counts[1] += n_in;
+                    triangle_counts[2] += n_out;
+                    for part in world_parts {
+                        let batches = match part {
+                            WorldPart::Batches(b) => b,
+                            WorldPart::Job(i) => std::mem::take(&mut done[i].batches),
+                        };
+                        for b in batches {
+                            let Some(texture) = b.texture else { continue };
+                            rustudio_render::world_gui::push(&mut self.world_batches, texture, b.vertices, &b.indices);
+                        }
+                    }
+                    self.world_batches_key = Some((h, n_in, n_out));
+                }
+            } else {
+                self.world_batches.clear();
+                let _p = (!surface_jobs.is_empty()).then(|| rustudio_core::bench::scope("gui_project_surfaces"));
+                let mut done = surface_view.project_all(&surface_jobs);
+                let mut n_in = 0u64;
+                let mut n_out = 0u64;
+                for o in &done {
+                    n_in += o.n_in;
+                    n_out += o.n_out;
+                }
+                triangle_counts[1] += n_in;
+                triangle_counts[2] += n_out;
+                for part in world_parts {
+                    let batches = match part {
+                        WorldPart::Batches(b) => b,
+                        WorldPart::Job(i) => std::mem::take(&mut done[i].batches),
+                    };
+                    for b in batches {
+                        let Some(texture) = b.texture else { continue };
+                        rustudio_render::world_gui::push(&mut self.world_batches, texture, b.vertices, &b.indices);
+                    }
+                }
+                self.world_batches_key = cache_hash.map(|h| (h, n_in, n_out));
             }
         }
         // (RUSTUDIO_GUI_BATCH_HASH: print a hash of the frame's world GUI
@@ -1958,6 +2025,273 @@ impl Gui {
         self.events.push(GuiEvent::Fire(t.r, "InputEnded", vec![GuiArg::Input { button: 1, began: false, x, y }]));
     }
 
+    /// Real multi-touch input (simultaneous fingers on phones / tablets):
+    /// each finger independently hit-tests GUI objects and fires Touch
+    /// InputObjects + button/TextBox activation, returning `(touch_id, hit_gui)`.
+    pub fn input_touches(
+        &mut self,
+        ctx: &egui::Context,
+        rect: Rect,
+        touches: &[(u32, u8, Pos2)],
+    ) -> Vec<(u32, bool)> {
+        let map = self.pointer_map;
+        let bounds = self.device.map_or(rect, |f| f.screen);
+        let inset = self.input_inset.unwrap_or(mech::GUI_TOP_INSET);
+        let gui_xy = |p: Pos2| (p.x - rect.left(), p.y - rect.top() - inset);
+        let mut results = Vec::with_capacity(touches.len());
+        let mut any_sink = false;
+        for &(id, phase, raw_pos) in touches {
+            let p = map.map_or(raw_pos, |m| m * raw_pos);
+            let in_bounds = bounds.contains(p);
+            let under: Vec<Hit> = if in_bounds {
+                self.hits
+                    .iter()
+                    .filter(|h| {
+                        point_in_quad(&h.quad, p) && h.clip.is_none_or(|c| point_in_quad(&c, p))
+                    })
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let top = under.iter().rev().find(|h| h.sink).cloned();
+            let top_scroll = under
+                .iter()
+                .rev()
+                .find(|h| {
+                    h.scrolling
+                        && self.layout.get(&h.r).is_none_or(|b| {
+                            let win = b.window.unwrap_or(b.size);
+                            b.canvas.is_none_or(|c| c[0] > win[0] + 1.0 || c[1] > win[1] + 1.0)
+                        })
+                })
+                .or_else(|| under.iter().rev().find(|h| h.scrolling))
+                .cloned();
+            // Stop GUI input dispatch at the topmost sinking/scrolling element so overlays
+            // (e.g., Roblox SettingsHub, modal frames, ScrollingFrames) never leak touches
+            // through to TouchGui / DynamicThumbstick underneath.
+            let sink_start = under
+                .iter()
+                .rposition(|h| h.sink || h.scrolling)
+                .unwrap_or(0);
+            let visible_under = &under[sink_start..];
+            let (x, y) = gui_xy(p);
+            let input = GuiArg::Touch {
+                id,
+                state: phase,
+                x,
+                y,
+            };
+            match phase {
+                0 => {
+                    // Began
+                    let mut thumb_grab = false;
+                    if let Some(sf) = &top_scroll {
+                        let max_x = sf.quad.iter().map(|q| q.x).fold(f32::NEG_INFINITY, f32::max);
+                        let max_y = sf.quad.iter().map(|q| q.y).fold(f32::NEG_INFINITY, f32::max);
+                        let mode = if let Some(b) = self.layout.get(&sf.r) {
+                            let win = b.window.unwrap_or(b.size);
+                            let canvas = b.canvas.unwrap_or(win);
+                            if canvas[1] > win[1] + 1.0 && p.x >= max_x - 24.0 {
+                                thumb_grab = true;
+                                TouchScrollMode::ThumbY((canvas[1] / win[1].max(1.0)).clamp(1.0, 20.0))
+                            } else if canvas[0] > win[0] + 1.0 && p.y >= max_y - 24.0 {
+                                thumb_grab = true;
+                                TouchScrollMode::ThumbX((canvas[0] / win[0].max(1.0)).clamp(1.0, 20.0))
+                            } else {
+                                TouchScrollMode::Content
+                            }
+                        } else {
+                            TouchScrollMode::Content
+                        };
+                        self.touch_scroll.insert(
+                            id,
+                            TouchScroll {
+                                sf: sf.r,
+                                start: p,
+                                last: p,
+                                dragging: thumb_grab,
+                                mode,
+                            },
+                        );
+                    }
+                    let hit_sink = top.is_some() || top_scroll.is_some();
+                    any_sink |= hit_sink;
+                    if let Some(f) = self
+                        .focus
+                        .filter(|f| top.as_ref().is_none_or(|t| t.r != *f))
+                    {
+                        let mut sh = super::share();
+                        sh.focus_events.push((f, false, false, Some((1, x, y))));
+                        sh.focus = None;
+                        sh.tb_cursor.insert(f, -1);
+                        sh.tb_sel.insert(f, -1);
+                        self.focus = None;
+                        self.tb_cursor = -1;
+                        self.tb_sel = -1;
+                        self.tb_selecting = None;
+                        self.tb_held_key = None;
+                    }
+                    for h in visible_under {
+                        self.events
+                            .push(GuiEvent::Fire(h.r, "InputBegan", vec![input.clone()]));
+                    }
+                    if !thumb_grab {
+                        if let Some(t) = &top {
+                            self.touch_pressed.insert(id, (t.r, t.button));
+                            super::share().pressed = Some(t.r);
+                            self.events.push(GuiEvent::GuiStateChanged(t.r));
+                            if t.button {
+                                self.events.push(GuiEvent::Fire(
+                                    t.r,
+                                    "MouseButton1Down",
+                                    vec![GuiArg::Num(x as f64), GuiArg::Num(y as f64)],
+                                ));
+                            }
+                            if t.textbox {
+                                let now_s = ui_time(ctx);
+                                let click_pos = self.textbox_pos_from_screen(t.r, p);
+                                self.tb_blink = now_s;
+                                if self.focus != Some(t.r) {
+                                    self.focus = Some(t.r);
+                                    let pos = click_pos.unwrap_or(1);
+                                    self.tb_cursor = pos as i32;
+                                    self.tb_sel = -1;
+                                    self.tb_held_key = None;
+                                    let mut sh = super::share();
+                                    sh.tb_focus_click = click_pos.map(|cp| (t.r, cp));
+                                    sh.focus_events.push((t.r, true, false, Some((1, x, y))));
+                                    sh.focus = Some(t.r);
+                                    sh.tb_cursor.insert(t.r, self.tb_cursor);
+                                    sh.tb_sel.insert(t.r, -1);
+                                }
+                            }
+                        }
+                    }
+                    results.push((id, hit_sink));
+                }
+                1 => {
+                    // Moved
+                    let mut scroll_delta: Option<(Ref, [f32; 2])> = None;
+                    let mut cancel_press = false;
+                    let mut scrolling_now = false;
+                    if let Some(ts) = self.touch_scroll.get_mut(&id) {
+                        scrolling_now = true;
+                        let step = p - ts.last;
+                        match ts.mode {
+                            TouchScrollMode::ThumbY(ratio) => {
+                                if step.y.abs() > 0.01 {
+                                    scroll_delta = Some((ts.sf, [0.0, step.y * ratio]));
+                                }
+                                ts.dragging = true;
+                            }
+                            TouchScrollMode::ThumbX(ratio) => {
+                                if step.x.abs() > 0.01 {
+                                    scroll_delta = Some((ts.sf, [step.x * ratio, 0.0]));
+                                }
+                                ts.dragging = true;
+                            }
+                            TouchScrollMode::Content => {
+                                if !ts.dragging {
+                                    let total = p - ts.start;
+                                    if total.length() >= 6.0 {
+                                        ts.dragging = true;
+                                        cancel_press = true;
+                                        scroll_delta = Some((ts.sf, [-total.x, -total.y]));
+                                    }
+                                } else if step.x.abs() > 0.01 || step.y.abs() > 0.01 {
+                                    scroll_delta = Some((ts.sf, [-step.x, -step.y]));
+                                }
+                            }
+                        }
+                        ts.last = p;
+                    }
+                    if cancel_press {
+                        if let Some((pr, _)) = self.touch_pressed.remove(&id) {
+                            if self.touch_pressed.is_empty() {
+                                super::share().pressed = None;
+                            }
+                            self.events.push(GuiEvent::GuiStateChanged(pr));
+                            self.events.push(GuiEvent::Fire(
+                                pr,
+                                "InputEnded",
+                                vec![GuiArg::Touch { id, state: 2, x, y }],
+                            ));
+                        }
+                    }
+                    if let Some((sf, d)) = scroll_delta {
+                        self.events.push(GuiEvent::TouchScroll(sf, d));
+                    }
+                    let pressed_r = self.touch_pressed.get(&id).map(|&(r, _)| r);
+                    let hit_sink = pressed_r.is_some() || top.is_some() || scrolling_now;
+                    any_sink |= hit_sink;
+                    let mut fired_pressed = false;
+                    for h in visible_under {
+                        if Some(h.r) == pressed_r {
+                            fired_pressed = true;
+                        }
+                        self.events
+                            .push(GuiEvent::Fire(h.r, "InputChanged", vec![input.clone()]));
+                    }
+                    if let Some(pr) = pressed_r {
+                        if !fired_pressed {
+                            self.events
+                                .push(GuiEvent::Fire(pr, "InputChanged", vec![input.clone()]));
+                        }
+                    }
+                    results.push((id, hit_sink));
+                }
+                _ => {
+                    // Ended / Cancelled
+                    let scroll_entry = self.touch_scroll.remove(&id);
+                    let was_scrolling = scroll_entry.is_some_and(|s| s.dragging);
+                    let pressed_entry = self.touch_pressed.remove(&id);
+                    let pressed_r = pressed_entry.map(|(r, _)| r);
+                    let pressed_is_button = pressed_entry.is_some_and(|(_, b)| b);
+                    let hit_sink = pressed_r.is_some() || top.is_some() || scroll_entry.is_some();
+                    any_sink |= hit_sink;
+                    let mut fired_pressed = false;
+                    for h in visible_under {
+                        if Some(h.r) == pressed_r {
+                            fired_pressed = true;
+                        }
+                        self.events
+                            .push(GuiEvent::Fire(h.r, "InputEnded", vec![input.clone()]));
+                    }
+                    if let Some(pr) = pressed_r {
+                        if !fired_pressed {
+                            self.events
+                                .push(GuiEvent::Fire(pr, "InputEnded", vec![input.clone()]));
+                        }
+                        if self.touch_pressed.is_empty() {
+                            super::share().pressed = None;
+                        }
+                        self.events.push(GuiEvent::GuiStateChanged(pr));
+                        if !was_scrolling && (pressed_is_button || self.hits.iter().any(|h| h.r == pr && h.button)) {
+                            self.events.push(GuiEvent::Fire(
+                                pr,
+                                "MouseButton1Up",
+                                vec![GuiArg::Num(x as f64), GuiArg::Num(y as f64)],
+                            ));
+                            if top.as_ref().is_some_and(|t| t.r == pr) {
+                                self.events.push(GuiEvent::Fire(pr, "MouseButton1Click", vec![]));
+                                self.events.push(GuiEvent::Fire(
+                                    pr,
+                                    "Activated",
+                                    vec![input.clone(), GuiArg::Num(1.0)],
+                                ));
+                                self.last_click = Some(pr);
+                            }
+                        }
+                    }
+                    results.push((id, hit_sink));
+                }
+            }
+        }
+        self.last_over_sink = any_sink || !self.touch_pressed.is_empty() || !self.touch_scroll.is_empty();
+        results
+    }
+
     pub fn input(&mut self, ctx: &egui::Context, resp: &egui::Response, rect: Rect) -> bool {
         let from = self.events.len();
         let took = self.input_pointer(ctx, resp, rect);
@@ -2012,7 +2346,9 @@ impl Gui {
         let touching = self.touch_id.is_none()
             || ctx.input(|i| i.pointer.primary_down() || i.pointer.primary_released() || i.pointer.primary_pressed());
         let bounds = self.device.map_or(rect, |f| f.screen);
-        let pointer = self.pointer_override.or(resp.hover_pos())
+        let pointer = self.pointer_override
+            .or(resp.hover_pos())
+            .or_else(|| self.touch_id.and_then(|_| ctx.input(|i| i.pointer.latest_pos())))
             .map(|p| map.map_or(p, |m| m * p))
             .filter(|p| bounds.contains(*p) && touching);
         let under: Vec<Hit> = match pointer {
@@ -3672,7 +4008,7 @@ impl SurfaceView {
         let total: usize = verts.iter().sum();
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).saturating_sub(1).clamp(1, 4);
         let parts = (total / per_thread).clamp(1, threads);
-        if parts == 1 || std::env::var_os("RUSTUDIO_GUI_ONE_THREAD").is_some() {
+        if cfg!(target_arch = "wasm32") || parts == 1 || std::env::var_os("RUSTUDIO_GUI_ONE_THREAD").is_some() {
             return jobs.iter().map(|j| self.project(j)).collect();
         }
         // Contiguous runs of jobs, cut where the running vertex count passes

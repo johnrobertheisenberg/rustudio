@@ -1,0 +1,47 @@
+name: Web Check
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md', 'docs/**']
+  pull_request:
+    paths-ignore: ['**.md', 'docs/**']
+
+permissions:
+  contents: read
+
+jobs:
+  wasm-check:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: Cache wasi-sdk 34.0 (for Luau wasm32 build)
+        id: wasi-sdk
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/wasi-sdk
+          key: wasi-sdk-34.0-x86_64-linux
+      - name: Install wasi-sdk 34.0
+        if: steps.wasi-sdk.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/.local
+          curl -fsSL https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-34/wasi-sdk-34.0-x86_64-linux.tar.gz \
+            | tar -xz -C ~/.local
+          mv ~/.local/wasi-sdk-34.0-x86_64-linux ~/.local/wasi-sdk
+      - name: Check rustudio-web (wasm32-unknown-unknown)
+        run: WASI_SDK_PATH="$HOME/.local/wasi-sdk" cargo check -p rustudio-web --target wasm32-unknown-unknown --locked
+      - name: Guard against wasm32 runtime panics
+        run: python3 tools/web/check-wasm-panics.py
+      - name: Test Team Create UDP relay hardening
+        run: |
+          node --check scripts/serve-web.mjs
+          node --check scripts/tc-udp-relay.mjs
+          node --test scripts/tc-udp-relay.test.mjs
+      - name: Test Cloudflare Worker proxy
+        working-directory: proxy
+        run: npm test

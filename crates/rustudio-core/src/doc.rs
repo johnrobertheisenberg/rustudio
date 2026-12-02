@@ -3,7 +3,7 @@
 
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use crate::time::{Duration, Instant};
 
 use glam::Vec3;
 use rbx_dom_weak::types::{CFrame, Color3uint8, Enum, Ref, Variant, Vector3};
@@ -179,6 +179,25 @@ pub struct Command {
     display: Option<String>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use rustudio_account::CloudOrigin;
+
+#[cfg(target_arch = "wasm32")]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct CloudOrigin {
+    pub universe_id: u64,
+    pub place_id: u64,
+    pub version: u64,
+    pub name: String,
+    #[serde(default)]
+    pub experience: String,
+    #[serde(default)]
+    pub root_place_id: u64,
+    pub creator_id: u64,
+    #[serde(default)]
+    pub creator_type: u32,
+}
+
 pub struct Document {
     pub dom: WeakDom,
     /// Removed instances wait here so undo can bring them back with the same refs.
@@ -188,7 +207,7 @@ pub struct Document {
     pub title: String,
     /// The place on Roblox this document is (opened from Roblox, round 27):
     /// Ctrl+S saves a new version there, Play reports its ids.
-    pub cloud: Option<rustudio_account::CloudOrigin>,
+    pub cloud: Option<CloudOrigin>,
     undo: Vec<Command>,
     redo: Vec<Command>,
     /// Bumped on every change; the renderer and panels cache against it.
@@ -568,6 +587,111 @@ pub fn xform_of(doc: &Document, r: Ref) -> Option<Xform> {
 pub fn is_a(class: &str, base: &str) -> bool {
     if class == base {
         return true;
+    }
+    // Fast O(1) paths for the hottest class queries in Play Mode, avoiding
+    // thread_local RefCell borrow + double string hash lookups.
+    match base {
+        "HandleAdornment" => {
+            return matches!(
+                class,
+                "BoxHandleAdornment"
+                    | "ConeHandleAdornment"
+                    | "CylinderHandleAdornment"
+                    | "ImageHandleAdornment"
+                    | "LineHandleAdornment"
+                    | "PyramidHandleAdornment"
+                    | "SphereHandleAdornment"
+                    | "WireframeHandleAdornment"
+            );
+        }
+        "HandlesBase" => {
+            return matches!(class, "Handles" | "ArcHandles");
+        }
+        "BaseScript" => {
+            return matches!(class, "Script" | "LocalScript" | "CoreScript");
+        }
+        "BasePart" => {
+            match class {
+                "Part"
+                | "MeshPart"
+                | "WedgePart"
+                | "CornerWedgePart"
+                | "TrussPart"
+                | "SpawnLocation"
+                | "Seat"
+                | "VehicleSeat"
+                | "UnionOperation"
+                | "NegateOperation"
+                | "IntersectOperation"
+                | "Terrain"
+                | "FlagStand"
+                | "SkateboardPlatform"
+                | "PartOperation"
+                | "FormFactorPart"
+                | "TriangleMeshPart" => return true,
+                "Model"
+                | "Folder"
+                | "Script"
+                | "LocalScript"
+                | "ModuleScript"
+                | "Humanoid"
+                | "Motor6D"
+                | "Weld"
+                | "WeldConstraint"
+                | "Attachment"
+                | "Decal"
+                | "Texture"
+                | "SpecialMesh"
+                | "SurfaceGui"
+                | "BillboardGui"
+                | "ScreenGui"
+                | "Frame"
+                | "TextLabel"
+                | "TextButton"
+                | "ImageLabel"
+                | "ImageButton"
+                | "ScrollingFrame"
+                | "Sound"
+                | "PointLight"
+                | "SpotLight"
+                | "SurfaceLight"
+                | "ParticleEmitter"
+                | "Beam"
+                | "Trail"
+                | "Highlight"
+                | "Animator"
+                | "Animation"
+                | "Accessory"
+                | "Hat"
+                | "Shirt"
+                | "Pants"
+                | "BodyColors"
+                | "NumberValue"
+                | "IntValue"
+                | "StringValue"
+                | "BoolValue"
+                | "ObjectValue"
+                | "CFrameValue"
+                | "Vector3Value"
+                | "Color3Value"
+                | "RemoteEvent"
+                | "RemoteFunction"
+                | "BindableEvent"
+                | "BindableFunction"
+                | "Tool"
+                | "Configuration"
+                | "UICorner"
+                | "UIStroke"
+                | "UIGradient"
+                | "UIListLayout"
+                | "UIGridLayout"
+                | "UIPadding"
+                | "UIAspectRatioConstraint"
+                | "HumanoidDescription" => return false,
+                _ => {}
+            }
+        }
+        _ => {}
     }
     // Memoized: engine code asks this per part per frame in places, and
     // every script property read or method call asks it many times (each
@@ -1503,36 +1627,50 @@ impl Document {
 
     /// `prop` by an already interned name (the runtime's member routes).
     pub fn prop_key(&self, r: Ref, key: rbx_dom_weak::Ustr) -> Option<Variant> {
-        let name = key.as_str();
+        static SPECIAL_KEYS: std::sync::OnceLock<[Ustr; 7]> = std::sync::OnceLock::new();
+        let [k_enabled, k_disabled, k_ignore_gui_inset, k_screen_insets, k_material_colors, k_lighting_style, k_prioritize_lighting_quality] =
+            *SPECIAL_KEYS.get_or_init(|| {
+                [
+                    ustr("Enabled"),
+                    ustr("Disabled"),
+                    ustr("IgnoreGuiInset"),
+                    ustr("ScreenInsets"),
+                    ustr("MaterialColors"),
+                    ustr("LightingStyle"),
+                    ustr("PrioritizeLightingQuality"),
+                ]
+            });
         let inst = self.dom.get_by_ref(r)?;
-        if inst.class == "ScreenGui" && matches!(name, "IgnoreGuiInset" | "ScreenInsets") {
-            return Some(screen_insets_read(inst, name));
-        }
-        if inst.class == "WeldConstraint" && name == "Enabled" {
-            return Some(Variant::Bool(crate::body::joint_enabled(self, r)));
-        }
-        if is_a(&inst.class, "BaseScript") && name == "Enabled" {
-            return Some(Variant::Bool(
-                !matches!(inst.properties.get(&ustr("Disabled")), Some(Variant::Bool(true)))
-                    && !matches!(inst.properties.get(&ustr("Enabled")), Some(Variant::Bool(false))),
-            ));
+        if key == k_enabled {
+            if inst.class == "WeldConstraint" {
+                return Some(Variant::Bool(crate::body::joint_enabled(self, r)));
+            }
+            if is_a(&inst.class, "BaseScript") {
+                return Some(Variant::Bool(
+                    !matches!(inst.properties.get(&k_disabled), Some(Variant::Bool(true)))
+                        && !matches!(inst.properties.get(&k_enabled), Some(Variant::Bool(false))),
+                ));
+            }
+        } else if (key == k_ignore_gui_inset || key == k_screen_insets) && inst.class == "ScreenGui" {
+            return Some(screen_insets_read(inst, key.as_str()));
         }
         if let Some(v) = inst.properties.get(&key) {
             return Some(v.clone());
         }
         // Reflection's Terrain.MaterialColors default describes the legacy
         // palette. A modern place with no saved blob uses the 2022 tints.
-        if inst.class == "Terrain" && name == "MaterialColors" && use_2022_materials(self) {
+        if key == k_material_colors && inst.class == "Terrain" && use_2022_materials(self) {
             return Some(Variant::MaterialColors(crate::terrain_mat::default_colors_2022()));
         }
-        if inst.class == "Lighting" && matches!(name, "LightingStyle" | "PrioritizeLightingQuality") {
+        if (key == k_lighting_style || key == k_prioritize_lighting_quality) && inst.class == "Lighting" {
             let (style, quality) = lighting_style_default(inst);
-            return Some(if name == "LightingStyle" {
+            return Some(if key == k_lighting_style {
                 Variant::Enum(rbx_dom_weak::types::Enum::from_u32(style))
             } else {
                 Variant::Bool(quality)
             });
         }
+        let name = key.as_str();
         // What doesn't depend on the instance (aliases, class defaults) is
         // worked out once per (class, name): the reflection walks it takes
         // were ~50 µs a part when a 50k-part map was cloned in.
@@ -3298,7 +3436,7 @@ pub fn new_script_guid() -> String {
     let mut word = || {
         let mut h = std::collections::hash_map::RandomState::new().build_hasher();
         h.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
-        h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
+        h.write_u128(crate::time::SystemTime::now().duration_since(crate::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
         h.finish()
     };
     let mut b = [0u8; 16];

@@ -9,32 +9,62 @@
 //!
 //! Place saves and publishes also use the signed-in session.
 
+pub mod config;
+
+#[cfg(not(target_arch = "wasm32"))]
 pub mod api;
+#[cfg(not(target_arch = "wasm32"))]
 mod asset_upload;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod assets_cloud;
 pub mod avatar;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod characters;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod cloud;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod collaborators;
-pub mod config;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod data;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod game_settings;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod mock;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod plugins;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod quick_login;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod session;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod store;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod web_social;
 
+#[cfg(target_arch = "wasm32")]
+pub mod web;
+#[cfg(target_arch = "wasm32")]
+pub use web::{api, cloud, data, quick_login, session, store};
+
 pub use api::{
-    headshots, public_asset, Client, PlaceInfo, PublishResult, SignedOut, UniverseInfo, VersionType,
+    Client, SignedOut, VersionType,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use api::{headshots, public_asset, PlaceInfo, PublishResult, UniverseInfo};
+#[cfg(target_arch = "wasm32")]
+pub use web::api::{headshots_async, public_asset_async};
+
 pub use cloud::{
-    open_mode, parse_place_ref, CloudApi, CloudOrigin, CreatorKind, Endpoints, Experience, ExperienceSource, PlaceCache,
-    OpenMode, SaveOutcome, TeamCreateStatus,
+    parse_place_ref, CloudApi, CloudOrigin, CreatorKind, Endpoints, Experience, ExperienceSource, PlaceCache,
+    TeamCreateStatus,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use cloud::{open_mode, OpenMode, SaveOutcome};
+
 pub use config::{AccountConfig, Bookmark, SavedAccount};
-pub use session::{Cookie, CookieSource, Profile, ProfileCache, Session};
+pub use session::{CookieSource, Profile, ProfileCache, Session};
+#[cfg(not(target_arch = "wasm32"))]
+pub use session::Cookie;
 pub use store::PublishKeyStore;
 
 /// Errors produced by the account layer. Kept as plain strings so they can be
@@ -65,11 +95,11 @@ macro_rules! impl_from {
 }
 impl_from!(
     std::io::Error,
-    ureq::Error,
     serde_json::Error,
     toml::de::Error,
-    toml::ser::Error,
-    keyring::Error
+    toml::ser::Error
 );
+#[cfg(not(target_arch = "wasm32"))]
+impl_from!(ureq::Error, keyring::Error);
 
 pub type Result<T> = std::result::Result<T, Error>;

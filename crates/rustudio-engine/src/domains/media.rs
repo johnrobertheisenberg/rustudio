@@ -453,6 +453,13 @@ fn decode_jobs() -> &'static std::sync::mpsc::Sender<DecodeJob> {
 }
 
 fn decode(id: &str, bytes: Arc<Vec<u8>>, eager: bool) -> Got {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (id, bytes, eager);
+        return Got::Failed("audio decoding not yet enabled on wasm32".into());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
     // AudioPlayer keeps the small-file fast path. Legacy Sound readiness
     // is polled by the frame loop. A compressed track can take a long time
     // to decode even when the file is small.
@@ -472,6 +479,7 @@ fn decode(id: &str, bytes: Arc<Vec<u8>>, eager: bool) -> Got {
         Ok(()) => Got::Pending(Load::Decode(rx)),
         Err(_) => Got::Failed("decoder stopped".into()),
     }
+    }
 }
 
 /// Audio is script-readable (GetWaveformAsync, AudioAnalyzer), and a
@@ -488,6 +496,9 @@ fn start_load(id: &str, eager: bool) -> Got {
     }
     if let Some(p) = pcm_cached(id) {
         return Got::Ready(p);
+    }
+    if let Some(b) = rustudio_core::studio_vfs::read_uri(id) {
+        return decode(id, b, eager);
     }
     if let Some(path) = rustudio_core::assets::resolve(id, None) {
         return match std::fs::read(&path) {
@@ -1155,6 +1166,7 @@ fn connected_wires(lua: &Lua, this: Ref, args: &MultiValue) -> mlua::Result<Mult
     let pin = match arg(args, 1) {
         Value::String(s) => s.to_str()?.to_string(),
         Value::Number(n) => n.to_string(),
+        Value::Integer(n) => n.to_string(),
         v => {
             return Err(rt_err(format!(
                 "Argument 1 missing or nil"

@@ -1,0 +1,1506 @@
+//! Browser (`wasm32`) Roblox account & Cloud API backend.
+//!
+//! Talks to Roblox through the same-origin `/__rbx/<host>/<path>` relay in
+//! `scripts/serve-web.mjs` (via `window.__rswRbxFetch`) so real `.ROBLOSECURITY`
+//! cookies, Quick Sign-in, avatar headshots, experiences, groups, templates,
+//! and place downloads work natively in the browser without CORS blocks.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::config::AccountConfig;
+use crate::{Error, Result};
+
+// ---------------------------------------------------------------------------
+// Low-level async JS bridge (`window.__rswRbxFetch` & `window.__rswSleep`)
+// ---------------------------------------------------------------------------
+
+pub mod web_http {
+    use super::{Error, Result};
+    use wasm_bindgen::JsCast as _;
+    use wasm_bindgen::JsValue;
+
+    #[derive(Debug, Clone)]
+    pub struct WebResp {
+        pub status: u16,
+        pub csrf: Option<String>,
+        pub set_cookie: Option<String>,
+        pub challenge: Option<String>,
+        pub content_type: String,
+        pub headers: std::collections::BTreeMap<String, String>,
+        pub bytes: Vec<u8>,
+    }
+
+    impl WebResp {
+        pub fn text(&self) -> String {
+            String::from_utf8_lossy(&self.bytes).into_owned()
+        }
+        pub fn json(&self) -> Result<serde_json::Value> {
+            Ok(serde_json::from_slice(&self.bytes)?)
+        }
+    }
+
+    pub async fn sleep_ms(ms: u32) {
+        let Some(win) = web_sys::window() else { return };
+        let Ok(fn_val) = js_sys::Reflect::get(&win, &JsValue::from_str("__rswSleep")) else { return };
+        let Ok(func) = fn_val.dyn_into::<js_sys::Function>() else { return };
+        if let Ok(p) = func.call1(&JsValue::NULL, &JsValue::from(ms)) {
+            if let Ok(promise) = p.dyn_into::<js_sys::Promise>() {
+                let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+            }
+        }
+    }
+
+    pub async fn rbx_fetch(
+        method: &str,
+        url: &str,
+        cookie: Option<&str>,
+        csrf: Option<&str>,
+        content_type: Option<&str>,
+        body: Option<&[u8]>,
+    ) -> Result<WebResp> {
+        rbx_fetch_with_headers(method, url, cookie, csrf, content_type, body, &[]).await
+    }
+
+    pub async fn rbx_fetch_with_headers(
+        method: &str,
+        url: &str,
+        cookie: Option<&str>,
+        csrf: Option<&str>,
+        content_type: Option<&str>,
+        body: Option<&[u8]>,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<WebResp> {
+        let win = web_sys::window().ok_or_else(|| Error("no browser window".into()))?;
+        let fn_val = js_sys::Reflect::get(&win, &JsValue::from_str("__rswRbxFetch"))
+            .map_err(|_| Error("__rswRbxFetch bridge missing".into()))?;
+        let func = fn_val
+            .dyn_into::<js_sys::Function>()
+            .map_err(|_| Error("__rswRbxFetch is not a function".into()))?;
+
+        let args = js_sys::Array::new();
+        args.push(&JsValue::from_str(method));
+        args.push(&JsValue::from_str(url));
+        args.push(&cookie.map(JsValue::from_str).unwrap_or(JsValue::NULL));
+        args.push(&csrf.map(JsValue::from_str).unwrap_or(JsValue::NULL));
+        args.push(&content_type.map(JsValue::from_str).unwrap_or(JsValue::NULL));
+        if let Some(b) = body {
+            let arr = js_sys::Uint8Array::from(b);
+            args.push(&arr.into());
+        } else {
+            args.push(&JsValue::NULL);
+        }
+        if extra_headers.is_empty() {
+            args.push(&JsValue::NULL);
+        } else {
+            let hdrs = js_sys::Object::new();
+            for (k, v) in extra_headers {
+                let _ = js_sys::Reflect::set(&hdrs, &JsValue::from_str(k), &JsValue::from_str(v));
+            }
+            args.push(&hdrs.into());
+        }
+
+        let promise_val = func
+            .apply(&JsValue::NULL, &args)
+            .map_err(|e| Error(format!("fetch invoke failed: {e:?}")))?;
+        let promise = promise_val
+            .dyn_into::<js_sys::Promise>()
+            .map_err(|_| Error("__rswRbxFetch did not return a Promise".into()))?;
+        let obj = wasm_bindgen_futures::JsFuture::from(promise)
+            .await
+            .map_err(|e| Error(format!("network error: {e:?}")))?;
+
+        let get_str = |k: &str| -> String {
+            js_sys::Reflect::get(&obj, &JsValue::from_str(k))
+                .ok()
+                .and_then(|v| v.as_string())
+                .unwrap_or_default()
+        };
+        let status = js_sys::Reflect::get(&obj, &JsValue::from_str("status"))
+            .ok()
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0) as u16;
+        let csrf = Some(get_str("csrf")).filter(|s| !s.is_empty());
+        let set_cookie = Some(get_str("setCookie")).filter(|s| !s.is_empty());
+        let challenge = Some(get_str("challenge")).filter(|s| !s.is_empty());
+        let content_type = get_str("contentType");
+        let mut headers = std::collections::BTreeMap::new();
+        if let Ok(hdrs_val) = js_sys::Reflect::get(&obj, &JsValue::from_str("headers")) {
+            if hdrs_val.is_object() && !hdrs_val.is_null() {
+                let obj_hdrs: js_sys::Object = hdrs_val.unchecked_into();
+                let keys = js_sys::Object::keys(&obj_hdrs);
+                for i in 0..keys.length() {
+                    if let Some(k) = keys.get(i).as_string() {
+                        if let Ok(v) = js_sys::Reflect::get(&obj_hdrs, &JsValue::from_str(&k)) {
+                            if let Some(vs) = v.as_string() {
+                                headers.insert(k.to_ascii_lowercase(), vs);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let bytes_val = js_sys::Reflect::get(&obj, &JsValue::from_str("bytes"))
+            .map_err(|_| Error("missing response bytes".into()))?;
+        let arr = js_sys::Uint8Array::new(&bytes_val);
+        let mut bytes = vec![0u8; arr.length() as usize];
+        arr.copy_to(&mut bytes);
+
+        Ok(WebResp {
+            status,
+            csrf,
+            set_cookie,
+            challenge,
+            content_type,
+            headers,
+            bytes,
+        })
+    }
+
+    pub async fn post_csrf_with_headers(
+        url: &str,
+        content_type: &str,
+        body: &[u8],
+        cookie: Option<&str>,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<WebResp> {
+        let r = rbx_fetch_with_headers("POST", url, cookie, None, Some(content_type), Some(body), extra_headers).await?;
+        if r.status == 403 {
+            if let Some(tok) = r.csrf.as_deref() {
+                return rbx_fetch_with_headers(
+                    "POST",
+                    url,
+                    cookie,
+                    Some(tok),
+                    Some(content_type),
+                    Some(body),
+                    extra_headers,
+                )
+                .await;
+            }
+        }
+        Ok(r)
+    }
+
+    pub async fn post_json_csrf(url: &str, body: &serde_json::Value, cookie: Option<&str>) -> Result<WebResp> {
+        let payload = body.to_string();
+        post_csrf_with_headers(url, "application/json", payload.as_bytes(), cookie, &[]).await
+    }
+
+    pub fn roblox_error(text: &str) -> Option<String> {
+        let v: serde_json::Value = serde_json::from_str(text).ok()?;
+        v.get("errors")?.get(0)?.get("message")?.as_str().map(str::to_owned)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// localStorage secret/cookie store
+// ---------------------------------------------------------------------------
+
+pub mod store {
+    use super::Result;
+
+    const PREFIX: &str = "rustudio_rbx_sec_";
+
+    fn storage() -> Option<web_sys::Storage> {
+        web_sys::window().and_then(|w| w.local_storage().ok().flatten())
+    }
+
+    pub(crate) fn load_str(key: &str) -> Option<String> {
+        storage()?.get_item(&format!("{PREFIX}{key}")).ok().flatten().filter(|s| !s.is_empty())
+    }
+
+    pub(crate) fn save_str(key: &str, val: &str) {
+        if let Some(s) = storage() {
+            let _ = s.set_item(&format!("{PREFIX}{key}"), val);
+        }
+    }
+
+    pub(crate) fn delete_str(key: &str) {
+        if let Some(s) = storage() {
+            let _ = s.remove_item(&format!("{PREFIX}{key}"));
+        }
+    }
+
+    pub struct PublishKeyStore;
+
+    impl PublishKeyStore {
+        pub fn save(key: &str) -> Result<()> {
+            save_str("open_cloud_key", key.trim());
+            Ok(())
+        }
+        pub fn load() -> Result<Option<String>> {
+            Ok(load_str("open_cloud_key"))
+        }
+        pub fn clear() -> Result<()> {
+            delete_str("open_cloud_key");
+            Ok(())
+        }
+        pub fn forget_oauth_tokens() {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Session, Profile, CookieSource
+// ---------------------------------------------------------------------------
+
+pub mod session {
+    use super::*;
+
+    const ACTIVE_COOKIE_KEY: &str = "active_cookie";
+    const PROFILE_CACHE_KEY: &str = "profile_cache";
+    static PLACE_CONTEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    pub fn set_place_context(place_id: u64) {
+        PLACE_CONTEXT.store(place_id, Ordering::Relaxed);
+    }
+
+    pub fn place_context() -> u64 {
+        PLACE_CONTEXT.load(Ordering::Relaxed)
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CookieSource {
+        Keyring,
+        File { imported: bool },
+    }
+
+    pub fn clean_cookie(raw: &str) -> String {
+        let s = raw.trim().trim_matches('"').trim_matches('\'').trim();
+        let s = s.strip_prefix(".ROBLOSECURITY=").unwrap_or(s);
+        let s = s.split(';').next().unwrap_or(s).trim();
+        s.to_string()
+    }
+
+    pub fn cookie_file() -> PathBuf {
+        PathBuf::from("browser storage")
+    }
+
+    #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+    pub struct Profile {
+        pub id: u64,
+        pub name: String,
+        #[serde(rename = "displayName")]
+        pub display_name: String,
+    }
+
+    impl Profile {
+        pub fn display(&self) -> String {
+            if self.display_name.is_empty() || self.display_name == self.name {
+                format!("@{}", self.name)
+            } else {
+                format!("{} (@{})", self.display_name, self.name)
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+    pub struct ProfileCache {
+        pub profile: Profile,
+    }
+
+    impl ProfileCache {
+        pub fn cached_profile() -> Option<Profile> {
+            let raw = store::load_str(PROFILE_CACHE_KEY)?;
+            serde_json::from_str::<Profile>(&raw).ok()
+        }
+        pub fn save_profile(p: &Profile) {
+            if let Ok(s) = serde_json::to_string(p) {
+                store::save_str(PROFILE_CACHE_KEY, &s);
+            }
+        }
+        pub fn clear() {
+            store::delete_str(PROFILE_CACHE_KEY);
+        }
+    }
+
+    #[derive(Clone)]
+    pub struct Session {
+        cookie: Arc<Mutex<String>>,
+        pub profile: Profile,
+    }
+
+    impl Session {
+        pub fn new(cookie: String, profile: Profile) -> Self {
+            Self {
+                cookie: Arc::new(Mutex::new(cookie)),
+                profile,
+            }
+        }
+        pub fn cookie_value(&self) -> String {
+            self.cookie.lock().map(|g| g.clone()).unwrap_or_default()
+        }
+        pub fn user_id(&self) -> u64 {
+            self.profile.id
+        }
+        pub fn downloader(&self) -> Self {
+            self.clone()
+        }
+        pub async fn download_asset_async(&self, asset_id: u64, version: Option<u64>) -> Result<Vec<u8>> {
+            let cookie = self.cookie_value();
+            let place = place_context();
+            let place_s = place.to_string();
+            let extra: Vec<(&str, &str)> = if place != 0 {
+                vec![("Roblox-Place-Id", place_s.as_str())]
+            } else {
+                Vec::new()
+            };
+            // Match desktop session.rs: ask assetdelivery v2 first to obtain the
+            // signed CDN download location, then fetch bytes without Cookie.
+            let v2_url = match version {
+                Some(v) => format!("https://assetdelivery.roblox.com/v2/assetId/{asset_id}/version/{v}"),
+                None => format!("https://assetdelivery.roblox.com/v2/assetId/{asset_id}"),
+            };
+            if let Ok(r) = web_http::rbx_fetch_with_headers("GET", &v2_url, Some(&cookie), None, None, None, &extra).await {
+                if let Ok(v) = r.json() {
+                    if let Some(loc) = v.pointer("/locations/0/location").and_then(|l| l.as_str()) {
+                        let br = web_http::rbx_fetch("GET", loc, None, None, None, None).await?;
+                        if (200..300).contains(&br.status) && !br.bytes.is_empty() {
+                            return Ok(br.bytes);
+                        }
+                    }
+                }
+            }
+            // Fallback to v1 direct redirect endpoint.
+            let url = match version {
+                Some(v) => format!("https://assetdelivery.roblox.com/v1/asset/?id={asset_id}&version={v}"),
+                None => format!("https://assetdelivery.roblox.com/v1/asset/?id={asset_id}"),
+            };
+            let r = web_http::rbx_fetch_with_headers("GET", &url, Some(&cookie), None, None, None, &extra).await?;
+            if !(200..300).contains(&r.status) {
+                return Err(Error(format!("Asset {asset_id} HTTP {}", r.status)));
+            }
+            Ok(r.bytes)
+        }
+        pub async fn get_text_async(&self, url: &str) -> Result<(u16, String)> {
+            let cookie = self.cookie_value();
+            let r = web_http::rbx_fetch("GET", url, Some(&cookie), None, None, None).await?;
+            Ok((r.status, r.text()))
+        }
+        pub async fn post_json_async(&self, url: &str, body: &serde_json::Value) -> Result<(u16, String)> {
+            let cookie = self.cookie_value();
+            let r = web_http::post_json_csrf(url, body, Some(&cookie)).await?;
+            Ok((r.status, r.text()))
+        }
+        pub async fn post_csrf_async(
+            &self,
+            url: &str,
+            content_type: &str,
+            body: &[u8],
+            extra_headers: &[(&str, &str)],
+        ) -> Result<(u16, String)> {
+            let cookie = self.cookie_value();
+            let r = web_http::post_csrf_with_headers(url, content_type, body, Some(&cookie), extra_headers).await?;
+            Ok((r.status, r.text()))
+        }
+        pub async fn validate_async(cookie: String) -> Result<Self> {
+            let r = web_http::rbx_fetch(
+                "GET",
+                "https://users.roblox.com/v1/users/authenticated",
+                Some(&cookie),
+                None,
+                None,
+                None,
+            )
+            .await?;
+            if r.status != 200 {
+                return Err(Error(format!("sign-in validation failed: HTTP {}", r.status)));
+            }
+            let profile: Profile = serde_json::from_slice(&r.bytes)?;
+            Ok(Self::new(cookie, profile))
+        }
+    }
+
+    pub fn load_active_cookie() -> Option<String> {
+        store::load_str(ACTIVE_COOKIE_KEY)
+    }
+    pub fn save_active_cookie(c: &str) {
+        store::save_str(ACTIVE_COOKIE_KEY, c);
+    }
+    pub fn clear_active_cookie() {
+        store::delete_str(ACTIVE_COOKIE_KEY);
+    }
+    pub fn load_account_cookie(id: u64) -> Option<String> {
+        store::load_str(&format!("u_{id}"))
+    }
+    pub fn save_account_cookie(id: u64, c: &str) {
+        store::save_str(&format!("u_{id}"), c);
+    }
+    pub fn delete_account_cookie(id: u64) {
+        store::delete_str(&format!("u_{id}"));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Quick Sign-in (cross-device login)
+// ---------------------------------------------------------------------------
+
+pub mod quick_login {
+    use super::*;
+
+    pub const CONFIRM_URL: &str = "https://www.roblox.com/crossdevicelogin/ConfirmCode";
+    const CREATE: &str = "https://apis.roblox.com/auth-token-service/v1/login/create";
+    const STATUS: &str = "https://apis.roblox.com/auth-token-service/v1/login/status";
+    const LOGIN: &str = "https://auth.roblox.com/v2/login";
+
+    pub struct QuickLogin {
+        pub code: String,
+        private_key: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum QuickStatus {
+        Created,
+        UserLinked(Option<String>),
+        Validated,
+        Cancelled,
+        Expired,
+    }
+
+    impl QuickLogin {
+        pub async fn start() -> Result<QuickLogin> {
+            let r = web_http::post_json_csrf(CREATE, &serde_json::json!({}), None).await?;
+            let text = r.text();
+            if r.status != 200 {
+                return Err(Error(format!(
+                    "Roblox didn't give a sign-in code (HTTP {}{})",
+                    r.status,
+                    web_http::roblox_error(&text).map(|m| format!(": {m}")).unwrap_or_default()
+                )));
+            }
+            let v: Value = serde_json::from_str(&text)?;
+            let field = |k: &str| v.get(k).and_then(|x| x.as_str()).filter(|s| !s.is_empty()).map(str::to_owned);
+            match (field("code"), field("privateKey")) {
+                (Some(code), Some(private_key)) => Ok(QuickLogin { code, private_key }),
+                _ => Err(Error("Roblox's sign-in code reply had no code".into())),
+            }
+        }
+
+        fn body(&self) -> Value {
+            serde_json::json!({ "code": self.code, "privateKey": self.private_key })
+        }
+
+        pub async fn status(&self) -> Result<QuickStatus> {
+            let r = web_http::post_json_csrf(STATUS, &self.body(), None).await?;
+            if r.status == 400 || r.status == 404 {
+                return Ok(QuickStatus::Expired);
+            }
+            if r.status != 200 {
+                return Err(Error(format!("Roblox's sign-in check failed (HTTP {})", r.status)));
+            }
+            let v: Value = r.json()?;
+            Ok(match v.get("status").and_then(|s| s.as_str()).unwrap_or("") {
+                "UserLinked" => QuickStatus::UserLinked(
+                    v.get("accountName")
+                        .and_then(|s| s.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                ),
+                "Validated" => QuickStatus::Validated,
+                "Cancelled" => QuickStatus::Cancelled,
+                "Created" => QuickStatus::Created,
+                _ => QuickStatus::Expired,
+            })
+        }
+
+        pub async fn finish(&self) -> Result<String> {
+            let body = serde_json::json!({
+                "ctype": "AuthToken",
+                "cvalue": self.code,
+                "password": self.private_key
+            });
+            let payload = body.to_string();
+            let mut csrf: Option<String> = None;
+            for _ in 0..2 {
+                let r = web_http::rbx_fetch(
+                    "POST",
+                    LOGIN,
+                    None,
+                    csrf.as_deref(),
+                    Some("application/json"),
+                    Some(payload.as_bytes()),
+                )
+                .await?;
+                if let Some(c) = r.set_cookie {
+                    return Ok(c);
+                }
+                let challenged = r.challenge.is_some();
+                if r.status == 403 && r.csrf.is_some() && r.csrf != csrf && !challenged {
+                    csrf = r.csrf;
+                    continue;
+                }
+                if challenged {
+                    return Err(Error(
+                        "Roblox wants an extra verification step for this sign-in; paste the cookie instead".into(),
+                    ));
+                }
+                let text = r.text();
+                return Err(Error(format!(
+                    "Roblox didn't sign in (HTTP {}{})",
+                    r.status,
+                    web_http::roblox_error(&text).map(|m| format!(": {m}")).unwrap_or_default()
+                )));
+            }
+            Err(Error("Roblox didn't return a session cookie".into()))
+        }
+
+        pub async fn wait(
+            &self,
+            stop: Arc<AtomicBool>,
+            mut on_status: impl FnMut(QuickStatus),
+        ) -> Result<Option<String>> {
+            let mut last: Option<QuickStatus> = None;
+            let mut retries = 0u32;
+            loop {
+                if stop.load(Ordering::Relaxed) {
+                    return Ok(None);
+                }
+                let st = match self.status().await {
+                    Ok(s) => {
+                        retries = 0;
+                        s
+                    }
+                    Err(e) => {
+                        retries += 1;
+                        if retries > 5 {
+                            return Err(e);
+                        }
+                        web_http::sleep_ms(2000).await;
+                        continue;
+                    }
+                };
+                if last.as_ref() != Some(&st) {
+                    on_status(st.clone());
+                    last = Some(st.clone());
+                }
+                match st {
+                    QuickStatus::Validated => return Ok(Some(self.finish().await?)),
+                    QuickStatus::Cancelled | QuickStatus::Expired => return Ok(None),
+                    QuickStatus::Created | QuickStatus::UserLinked(_) => {
+                        for _ in 0..10 {
+                            if stop.load(Ordering::Relaxed) {
+                                return Ok(None);
+                            }
+                            web_http::sleep_ms(200).await;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Authenticated API Client & Headshots
+// ---------------------------------------------------------------------------
+
+pub mod api {
+    use super::session::{
+        clean_cookie, clear_active_cookie, delete_account_cookie, load_account_cookie, load_active_cookie,
+        save_account_cookie, save_active_cookie, CookieSource, Profile, ProfileCache, Session,
+    };
+    use super::*;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum VersionType {
+        Saved,
+        Published,
+    }
+
+    #[derive(Debug, Clone)]
+    pub enum SignedOut {
+        NoCookie,
+        Rejected(String),
+    }
+
+    impl SignedOut {
+        pub fn describe(&self) -> String {
+            match self {
+                SignedOut::NoCookie => "signed out".into(),
+                SignedOut::Rejected(why) => why.clone(),
+            }
+        }
+    }
+
+    pub struct Client {
+        pub config: AccountConfig,
+        pub session: Session,
+        pub source: CookieSource,
+    }
+
+    async fn fetch_authenticated_profile(cookie: &str) -> std::result::Result<Profile, SignedOut> {
+        let r = web_http::rbx_fetch(
+            "GET",
+            "https://users.roblox.com/v1/users/authenticated",
+            Some(cookie),
+            None,
+            None,
+            None,
+        )
+        .await
+        .map_err(|e| SignedOut::Rejected(format!("Could not reach Roblox: {e}")))?;
+
+        if r.status == 401 || r.status == 403 {
+            return Err(SignedOut::Rejected(
+                "Roblox rejected the session cookie (expired or invalid).".into(),
+            ));
+        }
+        if r.status != 200 {
+            return Err(SignedOut::Rejected(format!("Roblox auth check failed (HTTP {})", r.status)));
+        }
+        serde_json::from_slice::<Profile>(&r.bytes)
+            .map_err(|e| SignedOut::Rejected(format!("Invalid profile from Roblox: {e}")))
+    }
+
+    impl Client {
+        pub fn profile(&self) -> &Profile {
+            &self.session.profile
+        }
+
+        pub fn user_id(&self) -> u64 {
+            self.session.profile.id
+        }
+
+        pub async fn avatar_json_async(&self) -> Result<Value> {
+            let (status, text) = self
+                .session
+                .get_text_async("https://avatar.roblox.com/v1/avatar")
+                .await?;
+            if status != 200 {
+                return Err(Error(format!("avatar.roblox.com/v1/avatar HTTP {status}")));
+            }
+            Ok(serde_json::from_str(&text)?)
+        }
+
+        pub fn cached_profile() -> Option<ProfileCache> {
+            ProfileCache::cached_profile().map(|profile| ProfileCache { profile })
+        }
+
+        pub fn remember_account(&self) -> Result<()> {
+            save_account_cookie(self.session.profile.id, &self.session.cookie_value());
+            Ok(())
+        }
+
+        pub async fn restore_async(mut cfg: AccountConfig) -> std::result::Result<Client, SignedOut> {
+            if cfg.signed_out {
+                return Err(SignedOut::NoCookie);
+            }
+            let Some(cookie) = load_active_cookie() else {
+                return Err(SignedOut::NoCookie);
+            };
+            let profile = fetch_authenticated_profile(&cookie).await?;
+            ProfileCache::save_profile(&profile);
+            save_account_cookie(profile.id, &cookie);
+            cfg.remember(&profile);
+            let _ = cfg.save();
+            Ok(Client {
+                config: cfg,
+                session: Session::new(cookie, profile),
+                source: CookieSource::Keyring,
+            })
+        }
+
+        pub async fn sign_in_with_async(mut cfg: AccountConfig, raw: &str) -> std::result::Result<Client, SignedOut> {
+            let cookie = clean_cookie(raw);
+            if cookie.is_empty() {
+                return Err(SignedOut::Rejected("Empty cookie".into()));
+            }
+            let profile = fetch_authenticated_profile(&cookie).await?;
+            save_active_cookie(&cookie);
+            save_account_cookie(profile.id, &cookie);
+            ProfileCache::save_profile(&profile);
+            cfg.signed_out = false;
+            cfg.remember(&profile);
+            let _ = cfg.save();
+            Ok(Client {
+                config: cfg,
+                session: Session::new(cookie, profile),
+                source: CookieSource::Keyring,
+            })
+        }
+
+        pub async fn switch_account_async(mut cfg: AccountConfig, id: u64) -> std::result::Result<Client, SignedOut> {
+            let Some(cookie) = load_account_cookie(id) else {
+                return Err(SignedOut::Rejected(
+                    "Saved session for this account is missing; sign in again.".into(),
+                ));
+            };
+            let profile = fetch_authenticated_profile(&cookie).await?;
+            save_active_cookie(&cookie);
+            ProfileCache::save_profile(&profile);
+            cfg.signed_out = false;
+            cfg.remember(&profile);
+            let _ = cfg.save();
+            Ok(Client {
+                config: cfg,
+                session: Session::new(cookie, profile),
+                source: CookieSource::Keyring,
+            })
+        }
+
+        pub fn forget_account(id: u64) {
+            delete_account_cookie(id);
+        }
+
+        pub fn sign_out(mut cfg: AccountConfig) -> Result<()> {
+            clear_active_cookie();
+            ProfileCache::clear();
+            cfg.signed_out = true;
+            cfg.save()
+        }
+    }
+
+    pub async fn headshots_async(ids: &[u64]) -> Result<Vec<(u64, Vec<u8>)>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let joined = ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+        let url = format!(
+            "https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds={joined}&size=150x150&format=Png&isCircular=false"
+        );
+        let r = web_http::rbx_fetch("GET", &url, None, None, None, None).await?;
+        if r.status != 200 {
+            return Ok(Vec::new());
+        }
+        let v: Value = r.json()?;
+        let mut out = Vec::new();
+        if let Some(arr) = v.get("data").and_then(|d| d.as_array()) {
+            for item in arr {
+                let Some(id) = item.get("targetId").and_then(|x| x.as_u64()) else { continue };
+                let Some(img_url) = item.get("imageUrl").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                if let Ok(ir) = web_http::rbx_fetch("GET", img_url, None, None, None, None).await {
+                    if ir.status == 200 && !ir.bytes.is_empty() {
+                        out.push((id, ir.bytes));
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn public_asset_async(asset_id: u64) -> Result<Vec<u8>> {
+        let v2_url = format!("https://assetdelivery.roblox.com/v2/assetId/{asset_id}");
+        if let Ok(r) = web_http::rbx_fetch("GET", &v2_url, None, None, None, None).await {
+            if let Ok(v) = r.json() {
+                if let Some(loc) = v.pointer("/locations/0/location").and_then(|l| l.as_str()) {
+                    let br = web_http::rbx_fetch("GET", loc, None, None, None, None).await?;
+                    if (200..300).contains(&br.status) && !br.bytes.is_empty() {
+                        return Ok(br.bytes);
+                    }
+                }
+            }
+        }
+        let url = format!("https://assetdelivery.roblox.com/v1/asset/?id={asset_id}");
+        let r = web_http::rbx_fetch("GET", &url, None, None, None, None).await?;
+        if !(200..300).contains(&r.status) {
+            return Err(Error(format!("Asset {asset_id} HTTP {}", r.status)));
+        }
+        Ok(r.bytes)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cloud API (Experiences, Groups, Icons, Place Download)
+// ---------------------------------------------------------------------------
+
+pub mod cloud {
+    use super::session::Session;
+    use super::*;
+
+    #[derive(Debug, Clone)]
+    pub struct Endpoints {
+        pub apis: String,
+        pub develop: String,
+        pub games: String,
+        pub groups: String,
+        pub thumbnails: String,
+        pub assetdelivery: String,
+        pub voice: String,
+        pub publish: String,
+        pub economy: String,
+        pub badges: String,
+    }
+
+    impl Default for Endpoints {
+        fn default() -> Self {
+            Endpoints {
+                apis: "https://apis.roblox.com".into(),
+                develop: "https://develop.roblox.com".into(),
+                games: "https://games.roblox.com".into(),
+                groups: "https://groups.roblox.com".into(),
+                thumbnails: "https://thumbnails.roblox.com".into(),
+                assetdelivery: "https://assetdelivery.roblox.com".into(),
+                voice: "https://voice.roblox.com".into(),
+                publish: "https://publish.roblox.com".into(),
+                economy: "https://economy.roblox.com".into(),
+                badges: "https://badges.roblox.com".into(),
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum ExperienceSource {
+        Mine,
+        Shared,
+        Group(u64),
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+    pub enum CreatorKind {
+        #[default]
+        User,
+        Group,
+    }
+
+    impl CreatorKind {
+        pub fn parse(s: &str) -> CreatorKind {
+            if s.eq_ignore_ascii_case("group") {
+                CreatorKind::Group
+            } else {
+                CreatorKind::User
+            }
+        }
+        pub fn as_str(self) -> &'static str {
+            match self {
+                CreatorKind::User => "User",
+                CreatorKind::Group => "Group",
+            }
+        }
+        pub fn enum_value(self) -> u32 {
+            match self {
+                CreatorKind::User => 0,
+                CreatorKind::Group => 1,
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+    pub struct CloudOrigin {
+        pub universe_id: u64,
+        pub place_id: u64,
+        pub version: u64,
+        pub name: String,
+        #[serde(default)]
+        pub experience: String,
+        #[serde(default)]
+        pub root_place_id: u64,
+        pub creator_id: u64,
+        pub creator_type: CreatorKind,
+        #[serde(default)]
+        pub creator_name: String,
+        #[serde(default)]
+        pub team_create: Option<bool>,
+        #[serde(default)]
+        pub local_copy: bool,
+    }
+
+    impl CloudOrigin {
+        pub fn creator_label(&self) -> String {
+            match (self.creator_type, self.creator_name.is_empty()) {
+                (CreatorKind::User, false) => format!("@{}", self.creator_name),
+                (CreatorKind::Group, false) => format!("{} (group)", self.creator_name),
+                (k, true) => format!("{} {}", k.as_str(), self.creator_id),
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct Experience {
+        pub id: u64,
+        pub name: String,
+        pub root_place_id: Option<u64>,
+        pub creator_type: CreatorKind,
+        pub creator_id: u64,
+        pub creator_name: String,
+        pub updated: String,
+        pub team_create: Option<bool>,
+    }
+
+    impl Experience {
+        fn from_json(v: &Value) -> Option<Experience> {
+            let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+            Some(Experience {
+                id: v.get("id")?.as_u64()?,
+                name: s("name"),
+                root_place_id: v.get("rootPlaceId").and_then(|x| x.as_u64()),
+                creator_type: CreatorKind::parse(&s("creatorType")),
+                creator_id: v.get("creatorTargetId").and_then(|x| x.as_u64()).unwrap_or(0),
+                creator_name: s("creatorName"),
+                updated: s("updated"),
+                team_create: v.get("isTeamCreateEnabled").and_then(|x| x.as_bool()),
+            })
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct GroupInfo {
+        pub id: u64,
+        pub name: String,
+        pub role: String,
+        pub can_edit: Option<bool>,
+    }
+
+    #[derive(Debug, Clone, Default, PartialEq)]
+    pub struct TeamCreateStatus {
+        pub enabled: Option<bool>,
+        pub can_collaborate: Option<bool>,
+        pub reason: Option<String>,
+        pub can_manage: Option<bool>,
+        pub can_cloud_edit: Option<bool>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct PlaceRef {
+        pub place_id: u64,
+        pub universe_id: Option<u64>,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct RecentPlace {
+        pub origin: CloudOrigin,
+        /// Unix seconds.
+        pub opened_at: u64,
+    }
+
+    #[derive(Debug, Clone, Default)]
+    pub struct PlaceCache {
+        pub root: PathBuf,
+    }
+
+    impl PlaceCache {
+        pub fn dir(&self, _place_id: u64) -> PathBuf {
+            PathBuf::new()
+        }
+        pub fn recent(&self) -> Vec<RecentPlace> {
+            let Some(raw) = store::load_str("recent_cloud_places_v2") else {
+                return Vec::new();
+            };
+            serde_json::from_str(&raw).unwrap_or_default()
+        }
+        pub fn remember_recent(&self, origin: CloudOrigin) {
+            let mut list = self.recent();
+            list.retain(|o| o.origin.place_id != origin.place_id);
+            let now = (js_sys::Date::now() / 1000.0).max(0.0) as u64;
+            list.insert(0, RecentPlace { origin, opened_at: now });
+            list.truncate(24);
+            if let Ok(s) = serde_json::to_string(&list) {
+                store::save_str("recent_cloud_places_v2", &s);
+            }
+        }
+        pub fn forget(&self, place_id: u64) -> Result<()> {
+            let mut list = self.recent();
+            list.retain(|o| o.origin.place_id != place_id);
+            if let Ok(s) = serde_json::to_string(&list) {
+                store::save_str("recent_cloud_places_v2", &s);
+            }
+            Ok(())
+        }
+    }
+
+    /// Parses a bare place ID or Roblox place URL into `PlaceRef`.
+    pub fn parse_place_ref(raw: &str) -> std::result::Result<PlaceRef, String> {
+        let s = raw.trim().trim_matches(|c| c == '<' || c == '>' || c == '"');
+        if s.is_empty() {
+            return Err("Enter a Roblox place ID or URL.".into());
+        }
+        if let Ok(id) = s.parse::<u64>() {
+            return if id > 0 {
+                Ok(PlaceRef { place_id: id, universe_id: None })
+            } else {
+                Err("Place ID must be positive.".into())
+            };
+        }
+        let no_scheme = s
+            .strip_prefix("https://")
+            .or_else(|| s.strip_prefix("http://"))
+            .unwrap_or(s);
+        let host = no_scheme.split('/').next().unwrap_or("");
+        if !host.ends_with("roblox.com") {
+            return Err("Not a Roblox URL or place ID.".into());
+        }
+        // Check ?placeId=...
+        if let Some(q) = no_scheme.split('?').nth(1) {
+            for pair in q.split('&') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    if k.eq_ignore_ascii_case("placeid") {
+                        if let Ok(id) = v.split('#').next().unwrap_or("").parse::<u64>() {
+                            if id > 0 {
+                                return Ok(PlaceRef { place_id: id, universe_id: None });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Check /games/<id> or /places/<id>
+        let path = no_scheme.split('?').next().unwrap_or("").split('#').next().unwrap_or("");
+        let segs: Vec<&str> = path.split('/').collect();
+        let mut universe_id = None;
+        for w in segs.windows(2) {
+            if w[0] == "experiences" {
+                if let Ok(u) = w[1].parse::<u64>() {
+                    if u > 0 {
+                        universe_id = Some(u);
+                    }
+                }
+            }
+        }
+        for w in segs.windows(2) {
+            if matches!(w[0], "games" | "places") {
+                if let Ok(id) = w[1].parse::<u64>() {
+                    if id > 0 {
+                        return Ok(PlaceRef { place_id: id, universe_id });
+                    }
+                }
+            }
+        }
+        Err("Could not find a place ID in that URL.".into())
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct UploadedAsset {
+        pub asset_id: u64,
+        pub revision_id: Option<u64>,
+        pub image_asset_id: Option<u64>,
+    }
+
+    pub struct CloudApi {
+        pub session: Session,
+        pub ep: Endpoints,
+    }
+
+    impl CloudApi {
+        pub fn new(session: Session, ep: Endpoints, _cache: Option<PlaceCache>) -> Self {
+            Self { session, ep }
+        }
+
+        async fn get_json(&self, url: &str, what: &str) -> Result<Value> {
+            let cookie = self.session.cookie_value();
+            let r = web_http::rbx_fetch("GET", url, Some(&cookie), None, None, None).await?;
+            if r.status == 401 || r.status == 403 {
+                return Err(Error(format!("{what}: unauthorized (HTTP {})", r.status)));
+            }
+            if r.status != 200 {
+                return Err(Error(format!("{what}: HTTP {}", r.status)));
+            }
+            r.json()
+        }
+
+        pub async fn groups_async(&self) -> Result<Vec<GroupInfo>> {
+            let uid = self.session.user_id();
+            let url = format!("{}/v2/users/{uid}/groups/roles", self.ep.groups);
+            let v = self.get_json(&url, "groups").await?;
+            let mut out = Vec::new();
+            if let Some(arr) = v.get("data").and_then(|d| d.as_array()) {
+                for row in arr {
+                    let Some(g) = row.get("group") else { continue };
+                    let Some(id) = g.get("id").and_then(|x| x.as_u64()) else { continue };
+                    let name = g.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    let role = row
+                        .get("role")
+                        .and_then(|r| r.get("name"))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let rank = row.get("role").and_then(|r| r.get("rank")).and_then(|x| x.as_u64()).unwrap_or(0);
+                    out.push(GroupInfo {
+                        id,
+                        name,
+                        role,
+                        can_edit: if rank >= 255 { Some(true) } else { None },
+                    });
+                }
+            }
+            // Also ask develop canmanage to identify editable groups accurately.
+            let can_url = format!("{}/v1/user/groups/canmanage", self.ep.develop);
+            if let Ok(cv) = self.get_json(&can_url, "canmanage").await {
+                if let Some(arr) = cv.get("data").and_then(|d| d.as_array()) {
+                    let manage_ids: std::collections::HashSet<u64> =
+                        arr.iter().filter_map(|x| x.get("id").and_then(|i| i.as_u64())).collect();
+                    for g in &mut out {
+                        g.can_edit = Some(manage_ids.contains(&g.id));
+                    }
+                }
+            }
+            out.retain(|g| g.can_edit.unwrap_or(true));
+            Ok(out)
+        }
+
+        pub async fn experiences_page_async(
+            &self,
+            src: ExperienceSource,
+            page: u32,
+            page_size: u32,
+        ) -> Result<(Vec<Experience>, bool)> {
+            let uid = self.session.user_id();
+            let (creator_type, target) = match src {
+                ExperienceSource::Mine => ("User", uid),
+                ExperienceSource::Shared => ("Team", uid),
+                ExperienceSource::Group(gid) => ("Group", gid),
+            };
+            let url = format!(
+                "{}/universes/v1/search?creatorType={creator_type}&creatorTargetId={target}&isArchived=false&sortParam=LastUpdated&sortOrder=Desc&pageSize={page_size}&surface=StudioStartPage&PageIndex={page}",
+                self.ep.apis
+            );
+            let v = self.get_json(&url, "universes/v1/search").await?;
+            let list: Vec<Experience> = v
+                .get("data")
+                .and_then(|d| d.as_array())
+                .map(|arr| arr.iter().filter_map(Experience::from_json).collect())
+                .unwrap_or_default();
+            let more = list.len() >= page_size as usize;
+            Ok((list, more))
+        }
+
+        pub async fn icon_urls_async(&self, ids: &[u64]) -> Result<Vec<(u64, String)>> {
+            if ids.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut out = Vec::new();
+            for chunk in ids.chunks(50) {
+                let joined = chunk.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+                let url = format!(
+                    "{}/v1/games/icons?universeIds={joined}&size=150x150&format=Png&isCircular=false",
+                    self.ep.thumbnails
+                );
+                let Ok(v) = self.get_json(&url, "game icons").await else { continue };
+                if let Some(arr) = v.get("data").and_then(|d| d.as_array()) {
+                    for item in arr {
+                        let Some(id) = item.get("targetId").and_then(|x| x.as_u64()) else { continue };
+                        let Some(img) = item.get("imageUrl").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) else {
+                            continue;
+                        };
+                        out.push((id, img.to_string()));
+                    }
+                }
+            }
+            Ok(out)
+        }
+
+        pub async fn image_async(&self, url: &str) -> Result<Vec<u8>> {
+            let r = web_http::rbx_fetch("GET", url, None, None, None, None).await?;
+            if r.status != 200 {
+                return Err(Error(format!("image HTTP {}", r.status)));
+            }
+            Ok(r.bytes)
+        }
+
+        pub async fn place_origin_async(&self, place_id: u64, version: u64) -> CloudOrigin {
+            let mut name = format!("Place {place_id}");
+            let mut universe_id = 0u64;
+            let mut experience = String::new();
+            let mut creator_name = String::new();
+            let mut creator_id = 0u64;
+            let mut creator_type = CreatorKind::User;
+
+            if let Ok(v) = self
+                .get_json(&format!("{}/universes/v1/places/{place_id}/universe", self.ep.apis), "place universe")
+                .await
+            {
+                universe_id = v.get("universeId").and_then(|x| x.as_u64()).unwrap_or(0);
+            }
+            let mut team_create: Option<bool> = None;
+            if universe_id != 0 {
+                if let Ok(v) = self
+                    .get_json(&format!("{}/v1/universes/{universe_id}", self.ep.develop), "universe")
+                    .await
+                {
+                    if let Some(n) = v.get("name").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                        experience = n.to_string();
+                        name = n.to_string();
+                    }
+                    creator_name = v.get("creatorName").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    creator_id = v.get("creatorTargetId").and_then(|x| x.as_u64()).unwrap_or(0);
+                    creator_type = CreatorKind::parse(v.get("creatorType").and_then(|x| x.as_str()).unwrap_or("User"));
+                }
+                if let Ok(v) = self
+                    .get_json(
+                        &format!("{}/v1/universes/multiget/teamcreate?ids={universe_id}", self.ep.develop),
+                        "teamcreate",
+                    )
+                    .await
+                {
+                    team_create = v
+                        .get("data")
+                        .and_then(|d| d.as_array())
+                        .into_iter()
+                        .flatten()
+                        .find(|r| r.get("id").and_then(|i| i.as_u64()) == Some(universe_id))
+                        .and_then(|r| r.get("isEnabled").and_then(|b| b.as_bool()));
+                }
+            }
+            CloudOrigin {
+                universe_id,
+                place_id,
+                version,
+                name,
+                experience,
+                root_place_id: place_id,
+                creator_id,
+                creator_type,
+                creator_name,
+                team_create,
+                local_copy: false,
+            }
+        }
+
+        pub async fn download_place_async(&self, place_id: u64, version: Option<u64>) -> Result<(Vec<u8>, u64)> {
+            let cookie = self.session.cookie_value();
+            let url = match version {
+                Some(v) => format!("{}/v2/assetId/{place_id}/version/{v}", self.ep.assetdelivery),
+                None => format!("{}/v2/assetId/{place_id}", self.ep.assetdelivery),
+            };
+            let r = web_http::rbx_fetch("GET", &url, Some(&cookie), None, None, None).await?;
+            if r.status == 401 || r.status == 403 {
+                return Err(Error(format!(
+                    "Roblox denied downloading place {place_id} (HTTP {}). Sign in with an account that has edit access.",
+                    r.status
+                )));
+            }
+            if r.status != 200 {
+                return Err(Error(format!("Could not download place {place_id} (HTTP {})", r.status)));
+            }
+            // v2 returns JSON with `locations: [{ location: "https://..." }]`
+            if let Ok(v) = r.json() {
+                if let Some(loc) = v
+                    .get("locations")
+                    .and_then(|l| l.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|x| x.get("location"))
+                    .and_then(|x| x.as_str())
+                {
+                    let ver = version.unwrap_or_else(|| {
+                        v.get("assetVersionNumber").and_then(|x| x.as_u64()).unwrap_or(0)
+                    });
+                    let dl = web_http::rbx_fetch("GET", loc, None, None, None, None).await?;
+                    if dl.status != 200 {
+                        return Err(Error(format!("CDN download failed (HTTP {})", dl.status)));
+                    }
+                    return Ok((dl.bytes, ver));
+                }
+            }
+            Ok((r.bytes, version.unwrap_or(0)))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Real Studio DataStore / MemoryStore HTTP backend (mirrors native `data.rs`)
+// ---------------------------------------------------------------------------
+
+pub mod data {
+    use super::*;
+
+    pub const UNPUBLISHED: &str = "You must publish this place to the web to access DataStore.";
+    pub const WRITE_DISABLED: &str =
+        "403: Cannot write to DataStore from studio if API access is not enabled.";
+
+    #[derive(Debug, Clone, Copy)]
+    pub struct StudioAccess {
+        pub allowed: bool,
+    }
+
+    impl StudioAccess {
+        pub async fn fetch_async(cookie: &str, place_id: u64, universe_id: u64) -> Result<Self> {
+            if place_id == 0 {
+                return Err(Error(UNPUBLISHED.into()));
+            }
+            if universe_id == 0 {
+                return Err(Error(
+                    "Invalid universe_id. universe_id cannot be 0 or negative".into(),
+                ));
+            }
+            let url = format!(
+                "https://develop.roblox.com/v1/universes/{universe_id}/configuration"
+            );
+            let r = web_http::rbx_fetch("GET", &url, Some(cookie), None, None, None).await?;
+            if r.status != 200 {
+                return Err(Error(format!(
+                    "Studio API access check failed (HTTP {})",
+                    r.status
+                )));
+            }
+            let v: serde_json::Value = r
+                .json()
+                .map_err(|_| Error("Studio API access check returned invalid JSON".into()))?;
+            Ok(Self {
+                allowed: v
+                    .get("isStudioAccessToApisAllowed")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+            })
+        }
+
+        pub fn require_write(self) -> Result<()> {
+            if self.allowed {
+                Ok(())
+            } else {
+                Err(Error(WRITE_DISABLED.into()))
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub struct Context {
+        pub place: u64,
+        pub universe: u64,
+        pub players: usize,
+    }
+
+    #[derive(Clone, Debug, serde::Deserialize)]
+    pub struct Request {
+        pub method: String,
+        pub path: String,
+        #[serde(default)]
+        pub body: String,
+        #[serde(default, deserialize_with = "request_headers")]
+        pub headers: std::collections::BTreeMap<String, String>,
+    }
+
+    #[derive(Clone, Debug, serde::Serialize)]
+    pub struct Response {
+        pub status: u16,
+        pub headers: std::collections::BTreeMap<String, String>,
+        pub body: String,
+    }
+
+    fn request_headers<'de, D: serde::Deserializer<'de>>(
+        d: D,
+    ) -> std::result::Result<std::collections::BTreeMap<String, String>, D::Error> {
+        use serde::Deserialize;
+        let v = serde_json::Value::deserialize(d)?;
+        if v.as_array().is_some_and(|a| a.is_empty()) {
+            return Ok(Default::default());
+        }
+        serde_json::from_value(v).map_err(serde::de::Error::custom)
+    }
+
+    impl Request {
+        pub async fn execute_async(&self, cookie: &str, context: Context) -> Result<Response> {
+            use base64::Engine;
+            use md5::{Digest, Md5};
+            if context.place == 0 {
+                return Err(Error(UNPUBLISHED.into()));
+            }
+            if context.universe == 0 {
+                return Err(Error(
+                    "Invalid universe_id. universe_id cannot be 0 or negative".into(),
+                ));
+            }
+            let prefix = format!("/v2/persistence/{}/datastores", context.universe);
+            let memory = self.path.starts_with("/ums-service/studio/")
+                && self.path.split('?').nth(1).is_some_and(|q| {
+                    q.split('&')
+                        .any(|v| v == format!("universeId={}", context.universe))
+                });
+            if !self.path.starts_with(&prefix)
+                && !self.path.starts_with("/v1/persistence/sorted")
+                && !memory
+            {
+                return Err(Error("invalid engine data request context".into()));
+            }
+            if !matches!(self.method.as_str(), "GET" | "POST" | "DELETE") {
+                return Err(Error("invalid engine data request method".into()));
+            }
+            if !memory && self.method != "GET" && !self.path.ends_with("/multi-get") {
+                StudioAccess::fetch_async(cookie, context.place, context.universe)
+                    .await?
+                    .require_write()?;
+            }
+            let content_type = if memory || self.path.ends_with("/multi-get") {
+                "application/json"
+            } else {
+                "application/octet-stream"
+            };
+            let mut headers = std::collections::BTreeMap::from([
+                (
+                    "User-Agent".into(),
+                    "RobloxStudio/WinInet RobloxApp/0.744.0.7441077 (GlobalDist; RobloxDirectDownload)"
+                        .into(),
+                ),
+                ("Roblox-Place-Id".into(), context.place.to_string()),
+                ("Roblox-Universe-Id".into(), context.universe.to_string()),
+                ("Requester".into(), "Client".into()),
+                ("PlayerCount".into(), context.players.to_string()),
+                ("rbx-use-universe-rate-limiting".into(), "True".into()),
+            ]);
+            for (k, v) in &self.headers {
+                if !k.to_ascii_lowercase().starts_with("roblox-object-")
+                    && !matches!(
+                        k.to_ascii_lowercase().as_str(),
+                        "if-match" | "if-none-match"
+                    )
+                {
+                    return Err(Error("invalid persistence object header".into()));
+                }
+                headers.insert(k.clone(), v.clone());
+            }
+            if !memory && self.method == "POST" && !self.body.is_empty() {
+                headers.insert(
+                    "Content-MD5".into(),
+                    base64::engine::general_purpose::STANDARD
+                        .encode(Md5::digest(self.body.as_bytes())),
+                );
+            }
+            let extra: Vec<(&str, &str)> = headers
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            let url = format!(
+                "https://{}{}",
+                if memory {
+                    "apis.roblox.com"
+                } else {
+                    "gamepersistence.roblox.com"
+                },
+                self.path
+            );
+            let body_opt = if self.method == "GET" {
+                None
+            } else {
+                Some(self.body.as_bytes())
+            };
+            let mut resp = web_http::rbx_fetch_with_headers(
+                &self.method,
+                &url,
+                Some(cookie),
+                None,
+                Some(content_type),
+                body_opt,
+                &extra,
+            )
+            .await?;
+            if resp.status == 403 {
+                if let Some(tok) = resp.csrf.as_deref() {
+                    resp = web_http::rbx_fetch_with_headers(
+                        &self.method,
+                        &url,
+                        Some(cookie),
+                        Some(tok),
+                        Some(content_type),
+                        body_opt,
+                        &extra,
+                    )
+                    .await?;
+                }
+            }
+            let body = resp.text();
+            if !cookie.is_empty() && body.contains(cookie) {
+                return Err(Error(
+                    "persistence returned an invalid credential-bearing response".into(),
+                ));
+            }
+            Ok(Response {
+                status: resp.status,
+                headers: resp.headers,
+                body,
+            })
+        }
+    }
+}

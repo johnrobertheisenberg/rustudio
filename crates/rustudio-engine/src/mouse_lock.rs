@@ -35,7 +35,7 @@ pub fn note_window(wayland: Option<bool>) {
 }
 
 fn detect_locks() -> bool {
-    if cfg!(target_os = "macos") {
+    if cfg!(target_os = "macos") || cfg!(target_arch = "wasm32") {
         return true;
     }
     if cfg!(all(unix, not(target_os = "macos"))) {

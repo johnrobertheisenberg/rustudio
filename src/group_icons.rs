@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, SystemTime};
+use rustudio_core::time::{Duration, SystemTime};
 
 use egui::{CornerRadius, Rect};
 use rustudio_engine::theme;
@@ -36,6 +36,46 @@ fn dir() -> PathBuf {
 
 /// Starts loading these groups' icons (each once per run); `thumbnails`
 /// is the thumbnails host (`CloudEndpoints::thumbnails`).
+#[cfg(target_arch = "wasm32")]
+pub fn request(ctx: &egui::Context, thumbnails: &str, ids: impl IntoIterator<Item = u64>) {
+    let ids: Vec<u64> = {
+        let mut s = STATE.lock().unwrap();
+        ids.into_iter().filter(|i| *i > 0 && s.asked.insert(*i)).collect()
+    };
+    if ids.is_empty() {
+        return;
+    }
+    let ctx = ctx.clone();
+    let host = thumbnails.trim_end_matches('/').to_string();
+    wasm_bindgen_futures::spawn_local(async move {
+        let mut todo = Vec::new();
+        for chunk in ids.chunks(BATCH) {
+            let list: Vec<String> = chunk.iter().map(|i| i.to_string()).collect();
+            let url = format!("{host}/v1/groups/icons?groupIds={}&size=150x150&format=Png&isCircular=false", list.join(","));
+            if let Ok(r) = rustudio_account::web::web_http::rbx_fetch("GET", &url, None, None, None, None).await {
+                if r.status == 200 {
+                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&r.bytes) {
+                        todo.extend(completed(&v));
+                    }
+                }
+            }
+        }
+        for (id, url) in todo {
+            if let Ok(r) = rustudio_account::web::web_http::rbx_fetch("GET", &url, None, None, None, None).await {
+                if r.status == 200 {
+                    if let Ok(img) = image::load_from_memory(&r.bytes) {
+                        let img = img.thumbnail(DECODE, DECODE).to_rgba8();
+                        let size = [img.width() as usize, img.height() as usize];
+                        STATE.lock().unwrap().decoded.push((id, egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw())));
+                        ctx.request_repaint();
+                    }
+                }
+            }
+        }
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn request(ctx: &egui::Context, thumbnails: &str, ids: impl IntoIterator<Item = u64>) {
     let ids: Vec<u64> = {
         let mut s = STATE.lock().unwrap();
@@ -49,6 +89,7 @@ pub fn request(ctx: &egui::Context, thumbnails: &str, ids: impl IntoIterator<Ite
     std::thread::spawn(move || load(&ctx, &host, &dir(), &ids));
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn load(ctx: &egui::Context, host: &str, dir: &Path, ids: &[u64]) {
     let push = |id: u64, bytes: &[u8]| {
         let Ok(img) = image::load_from_memory(bytes) else { return false };
@@ -99,6 +140,7 @@ fn load(ctx: &egui::Context, host: &str, dir: &Path, ids: &[u64]) {
     });
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn get(url: &str) -> Option<Vec<u8>> {
     match crate::toolbox::api::anon_get(url) {
         Ok((200, b)) => Some(b),

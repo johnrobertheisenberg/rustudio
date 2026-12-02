@@ -1008,9 +1008,15 @@ impl Game {
                 i.properties.insert(ustr("PlaceId"), Variant::Int64(o.place_id as i64));
                 i.properties.insert(ustr("GameId"), Variant::Int64(o.universe_id as i64));
                 i.properties.insert(ustr("CreatorId"), Variant::Int64(o.creator_id as i64));
+                #[cfg(not(target_arch = "wasm32"))]
                 i.properties.insert(
                     ustr("CreatorType"),
                     Variant::Enum(Enum::from_u32(o.creator_type.enum_value())),
+                );
+                #[cfg(target_arch = "wasm32")]
+                i.properties.insert(
+                    ustr("CreatorType"),
+                    Variant::Enum(Enum::from_u32(o.creator_type)),
                 );
                 i.properties.insert(ustr("PlaceVersion"), Variant::Int32(o.version as i32));
             }
@@ -1282,6 +1288,13 @@ impl Game {
             }
         }
         self.start_autoplay_sounds();
+        #[cfg(target_arch = "wasm32")]
+        if rustudio_core::rustudio_settings::mobile_ui() {
+            self.with_side(Side::Server, |rt, _, _| rt.gc_collect());
+            if two {
+                self.with_side(Side::Client, |rt, _, _| rt.gc_collect());
+            }
+        }
         rustudio_core::load_trace::mark("play: DataModels running");
     }
 
@@ -1804,11 +1817,19 @@ impl Game {
         let player = play.player;
         self.with_side(Side::Client, |rt, server, map| {
             if let Some(server) = server {
+                let immediate_len = ops.len();
                 if streaming {
+                    let _sc = rustudio_core::bench::scope("rep_stream_update");
                     replicate::update_streaming(server, rt, map, player, &mut ops, requests);
                 }
                 if budgeted {
                     replicate::apply_budgeted(server, rt, map, ops);
+                } else if streaming
+                    && rt.world_mut().is_some_and(|w| w.realtime)
+                    && (map.backlog() > 0 || ops.len().saturating_sub(immediate_len) > 64)
+                {
+                    let deferred = ops.split_off(immediate_len);
+                    replicate::apply_immediate_with_deferred(server, rt, map, ops, deferred);
                 } else {
                     replicate::apply(server, rt, map, ops);
                 }
@@ -3393,14 +3414,27 @@ impl Game {
             return true;
         };
         // An avatar that arrived after Play started (it wasn't waited for:
-        // CharacterAutoLoads off) is the next LoadCharacter's.
+        // CharacterAutoLoads off, or async fetch on wasm32) is applied right
+        // away on wasm32 (respawning the temporary default body) and used for
+        // the next LoadCharacter.
+        let mut newly_arrived = false;
         if let (Some(look), Some(s)) = (self.account.avatar(), self.play.as_mut()) {
             for w in [s.server.as_mut().and_then(|server| server.world.as_mut()), s.client.as_mut().and_then(|c| c.world.as_mut())].into_iter().flatten() {
                 if w.avatar.is_none() {
                     w.avatar = Some(look.clone());
+                    newly_arrived = true;
                 }
             }
         }
+        #[cfg(target_arch = "wasm32")]
+        if newly_arrived
+            && self.character_auto_loads()
+            && self.play.as_ref().is_some_and(|s| s.character.is_some())
+        {
+            self.respawn();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = newly_arrived;
         // Roblox steps the game by at most 1/15 s a frame: slower frames slow
         // time(), physics and animations, while waits keep wall time (World::realtime).
         let realtime = self.fixed_dt.is_none();
@@ -3774,7 +3808,9 @@ impl Game {
         phase.server_out = self
             .with_side(Side::Server, |rt, _, _| {
                 if let Some(mut w) = rt.world_mut() {
-                    w.velocities = phase.velocities.iter().map(|(k, v)| (*k, *v)).collect();
+                    w.velocities.clear();
+                    w.velocities.reserve(phase.velocities.len());
+                    w.velocities.extend(phase.velocities.iter().map(|(k, v)| (*k, *v)));
                     w.humanoid_states.clone_from(&phase.state_names);
                 }
                 phase.fire_touches(rt, None);
@@ -3846,17 +3882,25 @@ impl Game {
                 .as_ref()
                 .map(|s| {
                     let full = &s.map.s2c;
-                    phase.part_touches
+                    let mut m = rustudio_core::RefMap::with_capacity_and_hasher(
+                        phase.part_touches.len() * 2 + state_names.len() + 4,
+                        Default::default(),
+                    );
+                    for r in phase
+                        .part_touches
                         .iter()
                         .flat_map(|(a, b, _)| [*a, *b])
                         .chain(humanoid_server)
                         .chain(seat_server)
                         .chain(current_seat)
-                        .chain(velocities.keys().copied())
                         .chain(state_names.keys().copied())
                         .chain(s.character.as_ref().map(|c| c.rig.root))
-                        .filter_map(|r| full.get(&r).map(|c| (r, *c)))
-                        .collect()
+                    {
+                        if let Some(&c) = full.get(&r) {
+                            m.insert(r, c);
+                        }
+                    }
+                    m
                 })
                 .unwrap_or_default();
             let (crs, cuis) = match self.play.as_ref().and_then(|s| s.other_doc.as_ref()) {
@@ -3963,23 +4007,6 @@ impl Game {
                 })
                 .unwrap_or_default();
             // Moving parts' velocities on the client, its own character's too.
-            let client_velocities: rustc_hash::FxHashMap<Ref, Vec3> = {
-                let mut v: rustc_hash::FxHashMap<Ref, Vec3> = velocities
-                    .iter()
-                    .filter_map(|(k, v)| map_s2c.get(k).map(|c| (*c, *v)))
-                    .collect();
-                if let Some((root, vel)) = self
-                    .play
-                    .as_ref()
-                    .and_then(|s| s.character.as_ref())
-                    .map(|c| (c.rig.root, c.velocity))
-                {
-                    if let Some(cr) = map_s2c.get(&root) {
-                        v.insert(*cr, vel);
-                    }
-                }
-                v
-            };
             // What the client simulates itself (parts its scripts made or
             // cloned) reads the client world's motion, as in Studio.
             let client_own = self
@@ -3987,8 +4014,27 @@ impl Game {
                 .as_ref()
                 .map(|s| s.client_sim.own_motion(&s.map.c2s))
                 .unwrap_or_default();
-            let mut client_velocities = client_velocities;
-            client_velocities.extend(client_own.iter().map(|(r, m)| (*r, m.0)));
+            let client_velocities: rustc_hash::FxHashMap<Ref, Vec3> = {
+                let mut v = rustc_hash::FxHashMap::with_capacity_and_hasher(
+                    velocities.len() + client_own.len() + 1,
+                    Default::default(),
+                );
+                if let Some(s) = self.play.as_ref() {
+                    let full = &s.map.s2c;
+                    for (k, vel) in &velocities {
+                        if let Some(&c) = full.get(k) {
+                            v.insert(c, *vel);
+                        }
+                    }
+                    if let Some(c) = s.character.as_ref() {
+                        if let Some(&cr) = map_s2c.get(&c.rig.root) {
+                            v.insert(cr, c.velocity);
+                        }
+                    }
+                }
+                v.extend(client_own.iter().map(|(r, m)| (*r, m.0)));
+                v
+            };
             drop(prep);
             let vehicle_input: Option<(Ref, Ref, f32, f32)> = current_seat
                 .filter(|&seat| self.doc.class_of(seat).as_deref() == Some("VehicleSeat"))
@@ -4024,7 +4070,10 @@ impl Game {
             // step poses its whole assembly before PostSimulation.
             {
                 let _cj = rustudio_core::bench::scope("p6a_client_joints");
+                let cam_pos = self.cam.pos;
+                rustudio_engine::runtime::domains::anim::anim_tracks::set_camera_pos(cam_pos);
                 if let Some(s) = self.play.as_mut() {
+                    s.client_joints.set_camera_pos(cam_pos);
                     if let Some(cd) = s.other_doc.as_mut() {
                         s.client_joints.solve(cd, &s.map.c2s);
                     }
@@ -4162,12 +4211,93 @@ impl Game {
                         );
                     }
                 };
-                // Fingers (mouse-as-touch) before the GUI's events, as a mouse press.
+                // Deliver touch and GUI events in strict phase order (Begin -> Move -> End)
+                // and drain deferred signals between phases when multiple phases land in
+                // the same frame (e.g. a fast tap with Start+End or swipe lift with Move+End).
+                // Otherwise:
+                // - TouchEnded would fire before JumpButton.InputBegan on fast taps (sticking Jump);
+                // - Deferred CameraInput.touchChanged/touchEnded would see a mutated UserInputState
+                //   and trip `assert(input.UserInputState == ...)` (leaking stuck fingers into pinch zoom).
+                use crate::touch::TouchEvent as TE;
+                let has_touch = !touch_input.is_empty();
+                let mut t_began = Vec::new();
+                let mut t_moved = Vec::new();
+                let mut t_ended = Vec::new();
                 for (e, gpe) in &touch_input {
-                    fire_touch_event(rt, e, *gpe);
+                    match e {
+                        TE::Began { .. } => t_began.push((e, *gpe)),
+                        TE::Moved { .. }
+                        | TE::LongPress { state: crate::touch::GestureState::Begin | crate::touch::GestureState::Change, .. }
+                        | TE::Pan { state: crate::touch::GestureState::Begin | crate::touch::GestureState::Change, .. }
+                        | TE::Pinch { state: crate::touch::GestureState::Begin | crate::touch::GestureState::Change, .. }
+                        | TE::Rotate { state: crate::touch::GestureState::Begin | crate::touch::GestureState::Change, .. } => {
+                            t_moved.push((e, *gpe));
+                        }
+                        TE::Ended { .. }
+                        | TE::Tap { .. }
+                        | TE::Swipe { .. }
+                        | TE::LongPress { state: crate::touch::GestureState::End, .. }
+                        | TE::Pan { state: crate::touch::GestureState::End, .. }
+                        | TE::Pinch { state: crate::touch::GestureState::End, .. }
+                        | TE::Rotate { state: crate::touch::GestureState::End, .. } => {
+                            t_ended.push((e, *gpe));
+                        }
+                    }
                 }
-                mouse_buttons(true);
-                game::fire_gui_events(rt, gui_events, gui_service);
+                let multi_phase = (if t_began.is_empty() { 0 } else { 1 }
+                    + if t_moved.is_empty() { 0 } else { 1 }
+                    + if t_ended.is_empty() { 0 } else { 1 })
+                    > 1;
+                if has_touch {
+                    let mut g_began = Vec::new();
+                    let mut g_moved = Vec::new();
+                    let mut g_ended = Vec::new();
+                    for ev_gui in gui_events {
+                        match &ev_gui {
+                            GuiEvent::Fire(_, "InputBegan" | "MouseButton1Down" | "MouseButton2Down" | "Focused", _) => {
+                                g_began.push(ev_gui);
+                            }
+                            GuiEvent::Fire(_, "InputChanged" | "MouseMoved", _) => {
+                                g_moved.push(ev_gui);
+                            }
+                            GuiEvent::Fire(_, "InputEnded" | "MouseButton1Up" | "MouseButton2Up" | "MouseButton1Click" | "MouseButton2Click" | "Activated" | "FocusLost", _) => {
+                                g_ended.push(ev_gui);
+                            }
+                            _ => g_began.push(ev_gui),
+                        }
+                    }
+                    // Phase 1: Begin (UIS TouchStarted/InputBegan -> GuiObject InputBegan/MouseButton1Down)
+                    for (e, gpe) in &t_began {
+                        fire_touch_event(rt, e, *gpe);
+                    }
+                    mouse_buttons(true);
+                    if !g_began.is_empty() {
+                        game::fire_gui_events(rt, g_began, gui_service);
+                    }
+                    if multi_phase && (!t_began.is_empty()) {
+                        rt.dispatch();
+                    }
+                    // Phase 2: Move (UIS TouchMoved/InputChanged -> GuiObject InputChanged)
+                    for (e, gpe) in &t_moved {
+                        fire_touch_event(rt, e, *gpe);
+                    }
+                    if !g_moved.is_empty() {
+                        game::fire_gui_events(rt, g_moved, gui_service);
+                    }
+                    if multi_phase && !t_moved.is_empty() && !t_ended.is_empty() {
+                        rt.dispatch();
+                    }
+                    // Phase 3: End (GuiObject InputEnded/MouseButton1Up/Activated -> UIS TouchEnded/InputEnded)
+                    if !g_ended.is_empty() {
+                        game::fire_gui_events(rt, g_ended, gui_service);
+                    }
+                    for (e, gpe) in &t_ended {
+                        fire_touch_event(rt, e, *gpe);
+                    }
+                } else {
+                    mouse_buttons(true);
+                    game::fire_gui_events(rt, gui_events, gui_service);
+                }
                 game::step_smooth_scrolls(rt, dt);
                 if let Some(on) = window_focus_change {
                     rt.spawn_global("__rs_window_focus", vec![Value::Boolean(on)]);
@@ -4755,7 +4885,7 @@ fn load_core_scripts(cdoc: &mut Document) -> Result<(rustudio_core::core_scripts
     // Roblox's served client flags pick the CoreScripts' UI variants
     // (client_flags.rs).
     let flags = rustudio_core::client_flags::load();
-    let t0 = std::time::Instant::now();
+    let t0 = rustudio_core::time::Instant::now();
     let (installed, cached) =
         rustudio_core::core_scripts::install_cached(cdoc, &path).map_err(|e| format!("CoreScripts: {e}"))?;
     let note = format!(
@@ -5471,6 +5601,319 @@ mod client_start_order_tests {
         press(&mut game, egui::Key::D, true);
         ptick(&mut game, 2);
         assert_eq!(pad_log(&mut game), ["PreferredInput=Enum.PreferredInput.Gamepad", "InputChanged Gamepad1 Thumbstick1 1,0,0"]);
+    }
+
+    #[test]
+    fn multi_touch_jump_and_camera_dont_stick() {
+        if rustudio_core::default_scripts::studio_dir().is_none() {
+            return;
+        }
+        let mut game = pad_game(Some("iphone_14"));
+        let ctx = egui::Context::default();
+        let rect = game.viewport_rect;
+        let run_frame = |game: &mut Game, events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                focused: true,
+                screen_rect: Some(rect),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |ui| {
+                let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+                let painter = ui.painter_at(rect);
+                let gui_took = game.draw_view_gui(ui.ctx(), &painter, rect, &resp, true);
+                game.finish_view_gui(ui.ctx(), rect, 1.0 / 60.0);
+                game.game_viewport(ui, rect, &resp, gui_took);
+            })
+            .textures_delta
+            .clear();
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        };
+        // Warm up GUI layout so JumpButton & DynamicThumbstickFrame are in gui.hits
+        for _ in 0..5 {
+            run_frame(&mut game, vec![]);
+        }
+        let jb_pos = client_string(&mut game, r#"
+            local p = game:GetService("Players").LocalPlayer
+            local jb = p.PlayerGui:FindFirstChild("JumpButton", true)
+            if jb then
+                local ap, as = jb.AbsolutePosition, jb.AbsoluteSize
+                _G.out = string.format("%.1f,%.1f", ap.X + as.X/2, ap.Y + as.Y/2)
+            else
+                _G.out = "NONE"
+            end
+        "#);
+        eprintln!("JumpButton center (GUI): {jb_pos}");
+        let v = game.device.as_ref().unwrap().clone();
+        let parts: Vec<f32> = jb_pos.split(',').filter_map(|s| s.parse().ok()).collect();
+        assert_eq!(parts.len(), 2, "JumpButton missing: {jb_pos}");
+        // Convert GUI pos (below top inset) to window pos
+        let jb_win = v.to_window(egui::pos2(parts[0] + v.safe.left, parts[1] + v.safe.top + rustudio_core::mech::GUI_TOP_INSET));
+        let cam_win1 = rect.center();
+        let cam_win2 = cam_win1 + egui::vec2(40.0, 0.0);
+        let mk_touch = |id: u64, phase: egui::TouchPhase, pos: egui::Pos2| egui::Event::Touch {
+            device_id: egui::TouchDeviceId(0),
+            id: egui::TouchId(id),
+            phase,
+            pos,
+            force: None,
+        };
+        // 1. Same-frame fast tap on JumpButton (Start + End in ONE frame, Deferred-safe!)
+        run_frame(&mut game, vec![
+            mk_touch(1, egui::TouchPhase::Start, jb_win),
+            mk_touch(1, egui::TouchPhase::End, jb_win),
+        ]);
+        for _ in 0..5 {
+            run_frame(&mut game, vec![]);
+        }
+        let j_fast = client_string(&mut game, r#"
+            local c = game:GetService("Players").LocalPlayer.Character
+            local h = c and c:FindFirstChildOfClass("Humanoid")
+            _G.out = tostring(h and h.Jump)
+        "#);
+        // 2. Multi-frame tap on JumpButton: Start -> End
+        run_frame(&mut game, vec![mk_touch(10, egui::TouchPhase::Start, jb_win)]);
+        let j1 = client_string(&mut game, r#"
+            local c = game:GetService("Players").LocalPlayer.Character
+            local h = c and c:FindFirstChildOfClass("Humanoid")
+            _G.out = tostring(h and h.Jump)
+        "#);
+        run_frame(&mut game, vec![mk_touch(10, egui::TouchPhase::End, jb_win)]);
+        for _ in 0..5 {
+            run_frame(&mut game, vec![]);
+        }
+        let j2 = client_string(&mut game, r#"
+            local c = game:GetService("Players").LocalPlayer.Character
+            local h = c and c:FindFirstChildOfClass("Humanoid")
+            _G.out = tostring(h and h.Jump)
+        "#);
+        eprintln!("Jump state: fast_up={j_fast} down={j1} up={j2}");
+        // 3. Drag camera with 1 finger where final Move + End land in the SAME frame!
+        let cam_before = client_string(&mut game, r#"
+            local cf = workspace.CurrentCamera.CFrame
+            local lv = cf.LookVector
+            _G.out = string.format("pos=%.2f,%.2f,%.2f look=%.3f,%.3f,%.3f", cf.Position.X, cf.Position.Y, cf.Position.Z, lv.X, lv.Y, lv.Z)
+        "#);
+        run_frame(&mut game, vec![mk_touch(2, egui::TouchPhase::Start, cam_win1)]);
+        run_frame(&mut game, vec![
+            mk_touch(2, egui::TouchPhase::Move, cam_win2),
+            mk_touch(2, egui::TouchPhase::End, cam_win2),
+        ]);
+        let cam_after1 = client_string(&mut game, r#"
+            local cf = workspace.CurrentCamera.CFrame
+            local lv = cf.LookVector
+            _G.out = string.format("pos=%.2f,%.2f,%.2f look=%.3f,%.3f,%.3f", cf.Position.X, cf.Position.Y, cf.Position.Z, lv.X, lv.Y, lv.Z)
+        "#);
+        // 4. Drag camera AGAIN with a new finger id (3) — must ROTATE, NOT pinch-zoom!
+        run_frame(&mut game, vec![mk_touch(3, egui::TouchPhase::Start, cam_win1)]);
+        run_frame(&mut game, vec![mk_touch(3, egui::TouchPhase::Move, cam_win2)]);
+        run_frame(&mut game, vec![
+            mk_touch(3, egui::TouchPhase::Move, cam_win2 + egui::vec2(40.0, 0.0)),
+            mk_touch(3, egui::TouchPhase::End, cam_win2 + egui::vec2(40.0, 0.0)),
+        ]);
+        let cam_after2 = client_string(&mut game, r#"
+            local cf = workspace.CurrentCamera.CFrame
+            local lv = cf.LookVector
+            _G.out = string.format("pos=%.2f,%.2f,%.2f look=%.3f,%.3f,%.3f", cf.Position.X, cf.Position.Y, cf.Position.Z, lv.X, lv.Y, lv.Z)
+        "#);
+        eprintln!("Cam before: {cam_before}\nCam after1: {cam_after1}\nCam after2: {cam_after2}");
+        assert_eq!(j_fast, "false");
+        assert_eq!(j1, "true");
+        assert_eq!(j2, "false");
+        assert_ne!(cam_after1, cam_after2, "second drag must still rotate camera");
+    }
+
+    #[test]
+    fn multi_touch_tap_activates_equipped_tool() {
+        if rustudio_core::default_scripts::studio_dir().is_none() {
+            return;
+        }
+        let mut game = pad_game(Some("iphone_14"));
+        let ctx = egui::Context::default();
+        let rect = game.viewport_rect;
+        let run_frame = |game: &mut Game, events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                focused: true,
+                screen_rect: Some(rect),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |ui| {
+                let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+                let painter = ui.painter_at(rect);
+                let gui_took = game.draw_view_gui(ui.ctx(), &painter, rect, &resp, true);
+                game.finish_view_gui(ui.ctx(), rect, 1.0 / 60.0);
+                game.game_viewport(ui, rect, &resp, gui_took);
+            })
+            .textures_delta
+            .clear();
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        };
+        for _ in 0..5 {
+            run_frame(&mut game, vec![]);
+        }
+        // Equip a client Tool and record Activated / Deactivated + Mouse.Button1Down counts.
+        client_string(&mut game, r#"
+            local p = game:GetService("Players").LocalPlayer
+            local tool = Instance.new("Tool")
+            tool.Name = "Bronze"
+            tool.RequiresHandle = false
+            tool.Parent = p.Backpack
+            _G.act = 0
+            _G.deact = 0
+            _G.m1 = 0
+            tool.Activated:Connect(function() _G.act += 1 end)
+            tool.Deactivated:Connect(function() _G.deact += 1 end)
+            p:GetMouse().Button1Down:Connect(function() _G.m1 += 1 end)
+            p.Character:FindFirstChildOfClass("Humanoid"):EquipTool(tool)
+            _G.out = "ok"
+        "#);
+        for _ in 0..3 {
+            run_frame(&mut game, vec![]);
+        }
+        let jb_pos = client_string(&mut game, r#"
+            local p = game:GetService("Players").LocalPlayer
+            local jb = p.PlayerGui:FindFirstChild("JumpButton", true)
+            local ap, as = jb.AbsolutePosition, jb.AbsoluteSize
+            _G.out = string.format("%.1f,%.1f", ap.X + as.X/2, ap.Y + as.Y/2)
+        "#);
+        let v = game.device.as_ref().unwrap().clone();
+        let parts: Vec<f32> = jb_pos.split(',').filter_map(|s| s.parse().ok()).collect();
+        let jb_win = v.to_window(egui::pos2(parts[0] + v.safe.left, parts[1] + v.safe.top + rustudio_core::mech::GUI_TOP_INSET));
+        let world_win = rect.center();
+        let mk_touch = |id: u64, phase: egui::TouchPhase, pos: egui::Pos2| egui::Event::Touch {
+            device_id: egui::TouchDeviceId(0),
+            id: egui::TouchId(id),
+            phase,
+            pos,
+            force: None,
+        };
+        // 1. Tapping JumpButton (GUI) must NOT swing the sword.
+        run_frame(&mut game, vec![mk_touch(1, egui::TouchPhase::Start, jb_win)]);
+        run_frame(&mut game, vec![mk_touch(1, egui::TouchPhase::End, jb_win)]);
+        // 2. Dragging the camera must NOT swing the sword.
+        run_frame(&mut game, vec![mk_touch(2, egui::TouchPhase::Start, world_win)]);
+        run_frame(&mut game, vec![mk_touch(2, egui::TouchPhase::Move, world_win + egui::vec2(40.0, 0.0))]);
+        run_frame(&mut game, vec![mk_touch(2, egui::TouchPhase::End, world_win + egui::vec2(40.0, 0.0))]);
+        let after_non_swing = client_string(&mut game, r#"_G.out = string.format("%d,%d,%d", _G.act, _G.deact, _G.m1)"#);
+        assert_eq!(after_non_swing, "0,0,0", "GUI tap and camera drag must not activate tool");
+        // 3. Tapping the 3D world MUST activate the tool.
+        run_frame(&mut game, vec![mk_touch(3, egui::TouchPhase::Start, world_win)]);
+        run_frame(&mut game, vec![mk_touch(3, egui::TouchPhase::End, world_win)]);
+        let after_tap = client_string(&mut game, r#"_G.out = string.format("%d,%d,%d", _G.act, _G.deact, _G.m1)"#);
+        assert_eq!(after_tap, "1,1,1", "world tap must activate and deactivate tool");
+        // 4. Tapping the 3D world with finger 2 while finger 1 holds a GUI button MUST STILL activate the tool.
+        run_frame(&mut game, vec![mk_touch(4, egui::TouchPhase::Start, jb_win)]);
+        run_frame(&mut game, vec![mk_touch(5, egui::TouchPhase::Start, world_win)]);
+        run_frame(&mut game, vec![mk_touch(5, egui::TouchPhase::End, world_win)]);
+        run_frame(&mut game, vec![mk_touch(4, egui::TouchPhase::End, jb_win)]);
+        let after_multi = client_string(&mut game, r#"_G.out = string.format("%d,%d,%d", _G.act, _G.deact, _G.m1)"#);
+        assert_eq!(after_multi, "2,2,2", "world tap during multi-touch GUI hold must still activate tool");
+    }
+
+    #[test]
+    fn native_touch_pointerdown_before_touchstart_rotates_camera() {
+        if rustudio_core::default_scripts::studio_dir().is_none() {
+            return;
+        }
+        // Replays eframe's exact web touch event sequence: browsers fire
+        // `pointerdown` (synchronously calling runner.logic()) BEFORE
+        // `touchstart`. On real touchscreens (`native_touch_mode`), that
+        // pre-touchstart frame must NEVER emit a mouse-emulated TouchEmu
+        // finger, or the real finger turns into a 2-finger pinch-zoom!
+        let mut game = Game::new(None);
+        game.force_native_touch = true;
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(926.0, 428.0));
+        game.viewport_rect = rect;
+        game.show_core_gui = false;
+        game.start_play(RunMode::Play, &mut (), false, None);
+        let ctx = egui::Context::default();
+        let run_frame = |game: &mut Game, events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                focused: true,
+                screen_rect: Some(rect),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |ui| {
+                let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+                let painter = ui.painter_at(rect);
+                let gui_took = game.draw_view_gui(ui.ctx(), &painter, rect, &resp, true);
+                game.finish_view_gui(ui.ctx(), rect, 1.0 / 60.0);
+                game.game_viewport(ui, rect, &resp, gui_took);
+            })
+            .textures_delta
+            .clear();
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        };
+        for _ in 0..20 {
+            run_frame(&mut game, vec![]);
+        }
+        let read_cam = |game: &mut Game| -> (f32, f32, f32) {
+            let s = client_string(game, r#"
+                local cf = workspace.CurrentCamera.CFrame
+                local c = game:GetService("Players").LocalPlayer.Character
+                local hrp = c and c:FindFirstChild("HumanoidRootPart")
+                local dist = hrp and (cf.Position - hrp.Position).Magnitude or 0
+                local lv = cf.LookVector
+                _G.out = string.format("%.3f,%.3f,%.3f", lv.X, lv.Z, dist)
+            "#);
+            let p: Vec<f32> = s.split(',').filter_map(|v| v.parse().ok()).collect();
+            (p[0], p[1], p[2])
+        };
+        let (lx0, lz0, dist0) = read_cam(&mut game);
+        let mk_t = |id: u64, phase: egui::TouchPhase, pos: egui::Pos2| egui::Event::Touch {
+            device_id: egui::TouchDeviceId(0),
+            id: egui::TouchId(id),
+            phase,
+            pos,
+            force: Some(1.0),
+        };
+        let p0 = egui::pos2(700.0, 200.0);
+        // Frame A: eframe's synchronous `pointerdown` frame BEFORE `touchstart`!
+        run_frame(&mut game, vec![
+            egui::Event::PointerButton {
+                pos: p0,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            },
+        ]);
+        // Frame B: `touchstart` arrives.
+        run_frame(&mut game, vec![mk_t(1, egui::TouchPhase::Start, p0)]);
+        // Frames C..: 1-finger horizontal drag while standing still.
+        for i in 1..=8 {
+            let p = egui::pos2(700.0 - i as f32 * 20.0, 200.0);
+            run_frame(&mut game, vec![
+                egui::Event::PointerMoved(p),
+                mk_t(1, egui::TouchPhase::Move, p),
+            ]);
+        }
+        let p_end = egui::pos2(540.0, 200.0);
+        // `pointerup` frame before `touchend`, then `touchend`.
+        run_frame(&mut game, vec![
+            egui::Event::PointerButton {
+                pos: p_end,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            },
+        ]);
+        run_frame(&mut game, vec![
+            egui::Event::PointerGone,
+            mk_t(1, egui::TouchPhase::End, p_end),
+        ]);
+        for _ in 0..3 {
+            run_frame(&mut game, vec![]);
+        }
+        let (lx1, lz1, dist1) = read_cam(&mut game);
+        let rot_change = ((lx1 - lx0).powi(2) + (lz1 - lz0).powi(2)).sqrt();
+        eprintln!("Native touch cam: before=({lx0:.3},{lz0:.3} d={dist0:.2}) after=({lx1:.3},{lz1:.3} d={dist1:.2}) rot={rot_change:.3}");
+        assert!(rot_change > 0.3, "1-finger drag while standing still must rotate camera (got rot={rot_change})");
+        assert!(
+            (dist1 - dist0).abs() < 2.0,
+            "1-finger drag must NOT pinch-zoom camera (before={dist0:.2}, after={dist1:.2})"
+        );
     }
 
     #[test]

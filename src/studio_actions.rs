@@ -266,6 +266,7 @@ impl Editor {
                 }
             }
             "show_grid" => (true, Some(self.show_grid)),
+            "mobile_ui" => (true, Some(rustudio_core::rustudio_settings::mobile_ui())),
             "align_dragged" => (true, Some(self.align_dragged)),
             "dragger_menu" | "dragger_physical" | "dragger_geometric" => (true, None),
             "grid_2" => (self.show_grid, Some(self.ui.grid_size == 2.0)),
@@ -453,18 +454,21 @@ impl Editor {
             "save" => self.save(),
             "save_as" => self.save_as(),
             "save_roblox" | "save_roblox_as" | "publish" | "publish_as" => {
-                use rustudio_account::VersionType;
-                let vt = match a {
-                    "publish" | "publish_as" => VersionType::Published,
-                    _ => VersionType::Saved,
-                };
-                let linked = self.game.doc.cloud.is_some() || self.live_team_create_ids().is_some();
-                if matches!(a, "save_roblox_as" | "publish_as") || !linked {
-                    self.open_roblox_destination(vt);
-                } else if self.game.doc.cloud.as_ref().is_some_and(|o| o.local_copy) {
-                    self.cloud.confirm_copy_save = Some(vt);
-                } else {
-                    self.save_cloud(vt, false);
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    use rustudio_account::VersionType;
+                    let vt = match a {
+                        "publish" | "publish_as" => VersionType::Published,
+                        _ => VersionType::Saved,
+                    };
+                    let linked = self.game.doc.cloud.is_some() || self.live_team_create_ids().is_some();
+                    if matches!(a, "save_roblox_as" | "publish_as") || !linked {
+                        self.open_roblox_destination(vt);
+                    } else if self.game.doc.cloud.as_ref().is_some_and(|o| o.local_copy) {
+                        self.cloud.confirm_copy_save = Some(vt);
+                    } else {
+                        self.save_cloud(vt, false);
+                    }
                 }
             }
             "account" => self.game.account.open = true,
@@ -671,6 +675,10 @@ impl Editor {
                 }
             }
             "show_grid" => self.show_grid = !self.show_grid,
+            "mobile_ui" => {
+                let on = !rustudio_core::rustudio_settings::mobile_ui();
+                rustudio_core::rustudio_settings::set_mobile_ui(on);
+            }
             "align_dragged" => self.align_dragged = !self.align_dragged,
             "dragger_menu" => egui::Popup::open_id(ctx, egui::Id::new(crate::studio_ribbon::DRAGGER_MENU_ID)),
             "dragger_physical" => self.physical_drag = true,
@@ -689,8 +697,8 @@ impl Editor {
             "screenshot" => {
                 let dir = rustudio_core::paths::pictures();
                 let _ = std::fs::create_dir_all(&dir);
-                let secs = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
+                let secs = rustudio_core::time::SystemTime::now()
+                    .duration_since(rustudio_core::time::UNIX_EPOCH)
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
                 self.pending_user_shot = Some(dir.join(format!("rustudio-{secs}.png")));
@@ -867,22 +875,30 @@ impl Editor {
     /// creator; new plugin or overwrite one the account owns), then the
     /// upload through the session.
     pub fn publish_as_plugin(&mut self) {
-        if self.game.doc.selection.is_empty() {
-            self.warn("Select the plugin's objects in the Explorer first");
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.warn("Publish as Plugin is not available on Web.");
             return;
         }
-        if !self.game.account.signed_in() {
-            self.warn("Sign in to publish a plugin (File > Account)");
-            return;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.game.doc.selection.is_empty() {
+                self.warn("Select the plugin's objects in the Explorer first");
+                return;
+            }
+            if !self.game.account.signed_in() {
+                self.warn("Sign in to publish a plugin (File > Account)");
+                return;
+            }
+            let sel = self.game.doc.top_level(&self.game.doc.selection.clone());
+            let rbxm = match self.game.doc.encode(&sel, false) {
+                Ok(b) => b,
+                Err(e) => return self.error(format!("Publish as Plugin: {e}")),
+            };
+            let name = self.game.doc.dom.get_by_ref(sel[0]).map(|i| i.name.to_string()).unwrap_or_default();
+            let creator = self.game.account.shared_client().and_then(|c| c.lock().ok().and_then(|g| g.as_ref().map(|c| c.who()))).unwrap_or_default();
+            self.plugin_store.ui.publish = Some(crate::plugin_store::ui::PublishDialog { name, description: String::new(), creator, overwrite: String::new(), rbxm, error: None });
         }
-        let sel = self.game.doc.top_level(&self.game.doc.selection.clone());
-        let rbxm = match self.game.doc.encode(&sel, false) {
-            Ok(b) => b,
-            Err(e) => return self.error(format!("Publish as Plugin: {e}")),
-        };
-        let name = self.game.doc.dom.get_by_ref(sel[0]).map(|i| i.name.to_string()).unwrap_or_default();
-        let creator = self.game.account.shared_client().and_then(|c| c.lock().ok().and_then(|g| g.as_ref().map(|c| c.who()))).unwrap_or_default();
-        self.plugin_store.ui.publish = Some(crate::plugin_store::ui::PublishDialog { name, description: String::new(), creator, overwrite: String::new(), rbxm, error: None });
     }
 
     /// Starts the selected kind of test session (Studio's Play button).
@@ -933,6 +949,7 @@ impl Editor {
                 let dirty = if self.game.doc.dirty() { " •" } else { "" };
                 // A place from Roblox: its experience and creator, and
                 // whether Team Create is on (File > Experience Settings).
+                #[cfg(not(target_arch = "wasm32"))]
                 let cloud = match &self.game.doc.cloud {
                     Some(o) => {
                         let tc = match self.cloud.status.as_ref().filter(|(u, _)| *u == o.universe_id) {
@@ -943,10 +960,15 @@ impl Editor {
                     }
                     None => String::new(),
                 };
+                #[cfg(target_arch = "wasm32")]
+                let cloud = String::new();
                 let r = ui.label(RichText::new(format!("{}{dirty}{cloud} - rustudio", self.game.doc.title)).color(theme::TEXT_DIM));
+                #[cfg(not(target_arch = "wasm32"))]
                 if let Some((_, s)) = self.cloud.status.as_ref().filter(|_| self.game.doc.cloud.is_some()) {
                     r.on_hover_text(s.describe());
                 }
+                #[cfg(target_arch = "wasm32")]
+                let _ = r;
             });
         });
         if let Some(a) = chosen {

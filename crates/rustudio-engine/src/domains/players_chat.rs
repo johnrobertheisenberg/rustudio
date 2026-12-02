@@ -1312,6 +1312,20 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         "core_scripts_active",
         lua.create_function(|lua, ()| Ok(world(lua).is_ok_and(|w| !w.core_scripts.scripts.is_empty())))?,
     )?;
+    r.set(
+        "toggle_pause_menu",
+        lua.create_function(|_, ()| {
+            crate::gui::share().toggle_pause_menu_req = true;
+            Ok(())
+        })?,
+    )?;
+    r.set(
+        "toggle_emotes",
+        lua.create_function(|_, ()| {
+            crate::gui::share().toggle_emotes_req = true;
+            Ok(())
+        })?,
+    )?;
     let r_ui = r.clone();
     r.set(
         "load_ui",
@@ -1396,19 +1410,34 @@ pub struct Identity {
 /// Fetches `uid`'s identity through the login session (waits up to `max`;
 /// kept for the process). None when signed out or unreachable.
 pub fn account_identity(uid: i64, max: std::time::Duration) -> Option<Identity> {
-    let t0 = std::time::Instant::now();
-    loop {
-        match web::poll(&format!("identity:{uid}"), web::identity(uid)) {
-            web::Poll::Ready(v) => {
-                return Some(Identity {
-                    account_age: v["AccountAge"].as_i64().unwrap_or(0) as i32,
-                    verified: v["HasVerifiedBadge"].as_bool().unwrap_or(false),
-                    premium: v["Premium"].as_bool().unwrap_or(false),
-                })
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = max;
+        return match web::poll(&format!("identity:{uid}"), web::identity(uid)) {
+            web::Poll::Ready(v) => Some(Identity {
+                account_age: v["AccountAge"].as_i64().unwrap_or(0) as i32,
+                verified: v["HasVerifiedBadge"].as_bool().unwrap_or(false),
+                premium: v["Premium"].as_bool().unwrap_or(false),
+            }),
+            web::Poll::Failed(_) | web::Poll::Pending => None,
+        };
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let t0 = rustudio_core::time::Instant::now();
+        loop {
+            match web::poll(&format!("identity:{uid}"), web::identity(uid)) {
+                web::Poll::Ready(v) => {
+                    return Some(Identity {
+                        account_age: v["AccountAge"].as_i64().unwrap_or(0) as i32,
+                        verified: v["HasVerifiedBadge"].as_bool().unwrap_or(false),
+                        premium: v["Premium"].as_bool().unwrap_or(false),
+                    })
+                }
+                web::Poll::Failed(_) => return None,
+                web::Poll::Pending if t0.elapsed() < max => std::thread::sleep(std::time::Duration::from_millis(20)),
+                web::Poll::Pending => return None,
             }
-            web::Poll::Failed(_) => return None,
-            web::Poll::Pending if t0.elapsed() < max => std::thread::sleep(std::time::Duration::from_millis(20)),
-            web::Poll::Pending => return None,
         }
     }
 }

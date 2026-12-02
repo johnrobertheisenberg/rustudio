@@ -21,14 +21,23 @@
 //! [`RuppSocket`] wraps a UDP socket as a `quinn::AsyncUdpSocket` that adds
 //! the header on send and strips it on receive, so quinn speaks plain QUIC.
 
+use std::net::Ipv4Addr;
+#[cfg(not(target_arch = "wasm32"))]
 use std::fmt;
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::{self, IoSliceMut};
-use std::net::{Ipv4Addr, SocketAddr};
+#[cfg(not(target_arch = "wasm32"))]
+use std::net::SocketAddr;
+#[cfg(not(target_arch = "wasm32"))]
 use std::pin::Pin;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, Mutex};
+#[cfg(not(target_arch = "wasm32"))]
 use std::task::{Context, Poll};
 
+#[cfg(not(target_arch = "wasm32"))]
 use quinn::udp::{RecvMeta, Transmit};
+#[cfg(not(target_arch = "wasm32"))]
 use quinn::{AsyncUdpSocket, UdpPoller};
 
 pub const TLV_TOKEN: u8 = 1;
@@ -81,6 +90,61 @@ pub fn parse_header(d: &[u8]) -> Option<(usize, Option<(u8, [u8; 16])>)> {
     Some((hl, tok))
 }
 
+/// Stateful sans-I/O RUPP framer (adds client->relay headers and strips
+/// relay->client headers while tracking rotated TT tokens). Used by the
+/// WebSocket↔UDP driver on `wasm32`.
+pub struct RuppFramer {
+    rcc: (Ipv4Addr, u16),
+    state: TokenState,
+    pub datagrams_in: u64,
+    pub datagrams_out: u64,
+    pub token_switches: u64,
+}
+
+impl RuppFramer {
+    pub fn new(rcc: (Ipv4Addr, u16), join_token: [u8; 16]) -> Self {
+        Self {
+            rcc,
+            state: TokenState {
+                kind: TOKEN_TYPE_JOIN,
+                token: join_token,
+            },
+            datagrams_in: 0,
+            datagrams_out: 0,
+            token_switches: 0,
+        }
+    }
+
+    /// Prepend the current RUPP client->relay header to a raw QUIC datagram.
+    pub fn wrap(&mut self, quic_datagram: &[u8]) -> Vec<u8> {
+        let hdr = client_header(self.state.kind, &self.state.token, self.rcc);
+        let mut buf = Vec::with_capacity(hdr.len() + quic_datagram.len());
+        buf.extend_from_slice(&hdr);
+        buf.extend_from_slice(quic_datagram);
+        self.datagrams_out += 1;
+        buf
+    }
+
+    /// Strip a relay->client RUPP header, updating the rotating TT token if present.
+    pub fn unwrap<'a>(&mut self, wire: &'a [u8]) -> Option<&'a [u8]> {
+        let (hl, tok) = parse_header(wire)?;
+        if let Some((kind, token)) = tok {
+            if self.state.kind != kind || self.state.token != token {
+                self.state.kind = kind;
+                self.state.token = token;
+                self.token_switches += 1;
+            }
+        }
+        let payload = &wire[hl..];
+        if payload.is_empty() {
+            return None;
+        }
+        self.datagrams_in += 1;
+        Some(payload)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub struct RuppSocket {
     io: tokio::net::UdpSocket,
     relay: SocketAddr,
@@ -90,12 +154,14 @@ pub struct RuppSocket {
     pub stats: Mutex<(u64, u64, u64)>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl fmt::Debug for RuppSocket {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RuppSocket").field("relay", &self.relay).finish_non_exhaustive()
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl RuppSocket {
     /// Bind an ephemeral UDP socket for a relay. Must run inside a tokio runtime.
     pub fn bind(relay: SocketAddr, rcc: (Ipv4Addr, u16), join_token: [u8; 16]) -> io::Result<Arc<RuppSocket>> {
@@ -111,14 +177,17 @@ impl RuppSocket {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug)]
 struct Poller(Arc<RuppSocket>);
+#[cfg(not(target_arch = "wasm32"))]
 impl UdpPoller for Poller {
     fn poll_writable(self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
         self.0.io.poll_send_ready(cx)
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl AsyncUdpSocket for RuppSocket {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
         Box::pin(Poller(self))

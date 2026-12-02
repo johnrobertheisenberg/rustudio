@@ -5,7 +5,9 @@
 //! (`CreateAssetAsync can only be used in the Edit datamodel`).
 
 use super::*;
+#[cfg(not(target_arch = "wasm32"))]
 use rustudio_account::cloud::AssetUploadRequest;
+#[cfg(not(target_arch = "wasm32"))]
 use rustudio_account::{AccountConfig, Client, CloudApi, Endpoints, Session};
 use rustudio_core::assets::AssetRef;
 use std::sync::{
@@ -46,6 +48,7 @@ struct UploadSpec {
 #[cfg(test)]
 static TEST_CLOUD: Mutex<Option<(Session, Endpoints)>> = Mutex::new(None);
 
+#[cfg(not(target_arch = "wasm32"))]
 fn open_cloud_api() -> Result<CloudApi, (&'static str, String)> {
     #[cfg(test)]
     if let Some((session, ep)) = TEST_CLOUD
@@ -230,6 +233,16 @@ fn execute_upload(spec: UploadSpec) -> CreateOutcome {
             }
         },
     };
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = &bytes;
+        return CreateOutcome::Err {
+            result: "PermissionDenied",
+            message: "CreateAssetAsync is not supported on web".into(),
+        };
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
     let api = match open_cloud_api() {
         Ok(api) => api,
         Err((result, message)) => return CreateOutcome::Err { result, message },
@@ -302,6 +315,7 @@ fn execute_upload(spec: UploadSpec) -> CreateOutcome {
         final_asset_id
     };
     CreateOutcome::Ok(returned_id)
+    }
 }
 
 fn begin_upload(

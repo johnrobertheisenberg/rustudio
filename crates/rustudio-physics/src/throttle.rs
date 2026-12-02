@@ -130,6 +130,15 @@ impl Throttle {
         let throttled = matches!(self.mode, Mode::Default | Mode::Skip(_)) && self.fraction() <= THROTTLED_STEPS_FRACTION;
         if throttled {
             rustudio_core::mech::THROTTLED_MAX_PHYSICS_STEPS
+        } else if cfg!(target_arch = "wasm32") {
+            // Single-threaded WASM: keep physics catch-up tight (4 steps = one
+            // 60 Hz frame once heavy, 6 otherwise) so physics shares the 16.7 ms
+            // main-thread budget cleanly with rendering, Luau, and replication.
+            if self.full_ms > 5.0 {
+                4
+            } else {
+                6
+            }
         } else {
             rustudio_core::mech::MAX_PHYSICS_STEPS
         }
@@ -143,7 +152,12 @@ impl Throttle {
 
     /// One unthrottled frame took `ms` of wall time.
     pub fn record_full_frame(&mut self, ms: f32) {
-        self.full_ms = if self.full_ms == 0.0 { ms } else { 0.8 * self.full_ms + 0.2 * ms };
+        let alpha = if cfg!(target_arch = "wasm32") { 0.08 } else { 0.2 };
+        self.full_ms = if self.full_ms == 0.0 {
+            ms
+        } else {
+            (1.0 - alpha) * self.full_ms + alpha * ms
+        };
     }
 
     /// The adaptive decision after one batch: `frame_ms` is the wall
@@ -153,7 +167,11 @@ impl Throttle {
         if self.mode != Mode::Default || self.full_ms == 0.0 {
             return;
         }
-        let budget = BUDGET * frame_ms;
+        // On single-threaded wasm32, physics shares the main thread with render,
+        // Luau, and replication; keep background physics under ~42% of a 60 Hz
+        // frame (~7 ms) while Humanoids stay unthrottled (`throttle_exempt`).
+        let share = if cfg!(target_arch = "wasm32") { 0.42 } else { BUDGET };
+        let budget = share * frame_ms;
         if budget <= self.full_ms * self.fraction() || owed >= LATE_STEPS {
             if self.level < 8 {
                 self.level += 1;

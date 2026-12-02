@@ -32,6 +32,15 @@ local topbar_icon_body = nil
 local topbar_icon_tail = nil
 local topbar_badge = nil
 local top_padding = nil
+local unibar_menu = nil
+local unibar_menu_open = false
+local playerlist_frame = nil
+local playerlist_rows = nil
+local playerlist_visible = false
+local last_topbar_toggle_t = -10
+local last_logo_toggle_t = -10
+local last_menu_toggle_t = -10
+local last_playerlist_sync_t = -10
 
 -- Legacy chat UI
 local legacy_gui = nil
@@ -611,6 +620,14 @@ local function build_ui()
 	lh_c.Parent = logo_hover
 	logo_btn.MouseEnter:Connect(function() logo_hover.BackgroundTransparency = 0.92 end)
 	logo_btn.MouseLeave:Connect(function() logo_hover.BackgroundTransparency = 1 end)
+	logo_btn.Activated:Connect(function()
+		local now = os.clock()
+		if now - last_logo_toggle_t < 0.15 then return end
+		last_logo_toggle_t = now
+		unibar_menu_open = false
+		if unibar_menu then unibar_menu.Visible = false end
+		if R.toggle_pause_menu then R.toggle_pause_menu() end
+	end)
 
 	-- Tilted Roblox square-with-hole logo
 	local logo_outer = Instance.new("Frame")
@@ -690,6 +707,109 @@ local function build_ui()
 	menu_hit.MouseEnter:Connect(function() menu_hl.Visible = true end)
 	menu_hit.MouseLeave:Connect(function() menu_hl.Visible = false end)
 
+	-- Unibar dropdown menu (opened by 3-bars button)
+	unibar_menu = Instance.new("Frame")
+	unibar_menu.Name = "UnibarMenu"
+	unibar_menu.Position = UDim2.fromOffset(68, 62)
+	unibar_menu.Size = UDim2.fromOffset(172, 128)
+	unibar_menu.BackgroundColor3 = pill_bg
+	unibar_menu.BackgroundTransparency = 0.06
+	unibar_menu.BorderSizePixel = 0
+	unibar_menu.Visible = false
+	unibar_menu.ZIndex = 10
+	unibar_menu.Parent = topbar_gui
+	local um_c = Instance.new("UICorner")
+	um_c.CornerRadius = UDim.new(0, 12)
+	um_c.Parent = unibar_menu
+	local um_s = Instance.new("UIStroke")
+	um_s.Color = Color3.fromRGB(255, 255, 255)
+	um_s.Transparency = 0.86
+	um_s.Thickness = 1
+	um_s.Parent = unibar_menu
+
+	local function add_unibar_row(idx, label, on_click)
+		local row = Instance.new("TextButton")
+		row.Name = "MenuRow_" .. idx
+		row.Position = UDim2.fromOffset(6, 6 + (idx - 1) * 39)
+		row.Size = UDim2.new(1, -12, 0, 36)
+		row.BackgroundColor3 = hover_col
+		row.BackgroundTransparency = 1
+		row.BorderSizePixel = 0
+		row.Text = "   " .. label
+		row.TextColor3 = icon_fg
+		row.TextSize = 15
+		row.TextXAlignment = Enum.TextXAlignment.Left
+		row.Font = Enum.Font.BuilderSansMedium
+		row.AutoButtonColor = false
+		row.ZIndex = 11
+		row.Parent = unibar_menu
+		local rc = Instance.new("UICorner")
+		rc.CornerRadius = UDim.new(0, 8)
+		rc.Parent = row
+		row.MouseEnter:Connect(function() row.BackgroundTransparency = 0.88 end)
+		row.MouseLeave:Connect(function() row.BackgroundTransparency = 1 end)
+		row.Activated:Connect(function()
+			unibar_menu_open = false
+			unibar_menu.Visible = false
+			on_click()
+		end)
+		return row
+	end
+
+	add_unibar_row(1, "Leaderboard", function()
+		playerlist_visible = not playerlist_visible
+		if playerlist_frame then playerlist_frame.Visible = playerlist_visible end
+	end)
+	add_unibar_row(2, "Emotes", function()
+		if R.toggle_emotes then R.toggle_emotes() end
+	end)
+	add_unibar_row(3, "Menu / Settings", function()
+		if R.toggle_pause_menu then R.toggle_pause_menu() end
+	end)
+
+	menu_hit.Activated:Connect(function()
+		local now = os.clock()
+		if now - last_menu_toggle_t < 0.15 then return end
+		last_menu_toggle_t = now
+		unibar_menu_open = not unibar_menu_open
+		unibar_menu.Visible = unibar_menu_open
+	end)
+
+	-- Compact Roblox-style Leaderboard card (top-right, toggled from 3-bars menu)
+	playerlist_frame = Instance.new("Frame")
+	playerlist_frame.Name = "PlayerListCard"
+	playerlist_frame.AnchorPoint = Vector2.new(1, 0)
+	playerlist_frame.Position = UDim2.new(1, -12, 0, 12)
+	playerlist_frame.Size = UDim2.fromOffset(200, 110)
+	playerlist_frame.BackgroundColor3 = pill_bg
+	playerlist_frame.BackgroundTransparency = 0.14
+	playerlist_frame.BorderSizePixel = 0
+	playerlist_frame.Visible = false
+	playerlist_frame.ZIndex = 8
+	playerlist_frame.Parent = topbar_gui
+	local pl_c = Instance.new("UICorner")
+	pl_c.CornerRadius = UDim.new(0, 10)
+	pl_c.Parent = playerlist_frame
+	local pl_hdr = Instance.new("TextLabel")
+	pl_hdr.Name = "Header"
+	pl_hdr.Position = UDim2.fromOffset(10, 6)
+	pl_hdr.Size = UDim2.new(1, -20, 0, 22)
+	pl_hdr.BackgroundTransparency = 1
+	pl_hdr.Text = "People"
+	pl_hdr.TextColor3 = Color3.fromRGB(190, 195, 205)
+	pl_hdr.TextSize = 13
+	pl_hdr.TextXAlignment = Enum.TextXAlignment.Left
+	pl_hdr.Font = Enum.Font.BuilderSansBold
+	pl_hdr.ZIndex = 9
+	pl_hdr.Parent = playerlist_frame
+	playerlist_rows = Instance.new("Frame")
+	playerlist_rows.Name = "Rows"
+	playerlist_rows.Position = UDim2.fromOffset(8, 30)
+	playerlist_rows.Size = UDim2.new(1, -16, 1, -36)
+	playerlist_rows.BackgroundTransparency = 1
+	playerlist_rows.ZIndex = 9
+	playerlist_rows.Parent = playerlist_frame
+
 	-- Chat toggle button inside Unibar (chat at x=48, size 44x44)
 	topbar_chat_slot = Instance.new("Frame")
 	topbar_chat_slot.Name = "chat"
@@ -764,13 +884,29 @@ local function build_ui()
 	topbar_btn.AutoButtonColor = false
 	topbar_btn.ZIndex = 5
 	topbar_btn.Parent = topbar_chat_slot
+	-- On touch screens, start chat collapsed (matching Roblox Mobile) so tapping the chat icon cleanly opens it.
+	if svc.UserInputService and svc.UserInputService.TouchEnabled then
+		chat_visible = false
+	end
+	if topbar_icon_body then
+		topbar_icon_body.BackgroundTransparency = chat_visible and 0 or 0.45
+	end
+	if topbar_icon_tail then
+		topbar_icon_tail.BackgroundTransparency = chat_visible and 0 or 0.45
+	end
 	topbar_btn.MouseEnter:Connect(function() chat_hl.Visible = true end)
 	topbar_btn.MouseLeave:Connect(function() chat_hl.Visible = false end)
 	topbar_btn.Activated:Connect(function()
+		local now = os.clock()
+		if now - last_topbar_toggle_t < 0.15 then return end
+		last_topbar_toggle_t = now
+		unibar_menu_open = false
+		if unibar_menu then unibar_menu.Visible = false end
 		chat_visible = not chat_visible
 		if chat_visible then
 			unread_count = 0
-			last_activity_t = os.clock()
+			last_activity_t = now
+			bg_alpha = 1
 		end
 		if topbar_icon_body then
 			topbar_icon_body.BackgroundTransparency = chat_visible and 0 or 0.45
@@ -1899,11 +2035,48 @@ local function step_ui(dt)
 		channel_bar.BackgroundColor3 = ctc.BackgroundColor3
 	end
 
-	-- Fade timing (Studio ExperienceChat: bg fades out after 3.5s idle; text fades out after 30s)
+	-- Sync compact Players / Leaderboard card when visible
+	if playerlist_frame and playerlist_visible and playerlist_rows then
+		local now_pl = os.clock()
+		if now_pl - last_playerlist_sync_t > 0.5 then
+			last_playerlist_sync_t = now_pl
+			for _, ch in playerlist_rows:GetChildren() do ch:Destroy() end
+			local list = svc.Players and svc.Players:GetPlayers() or {}
+			for idx, plr in list do
+				local lbl = Instance.new("TextLabel")
+				lbl.Name = "P" .. idx
+				lbl.Position = UDim2.fromOffset(2, (idx - 1) * 24)
+				lbl.Size = UDim2.new(1, -4, 0, 22)
+				lbl.BackgroundTransparency = 1
+				local stat_txt = ""
+				local ls = plr:FindFirstChild("leaderstats")
+				if ls then
+					for _, st in ls:GetChildren() do
+						if st.Value ~= nil then
+							stat_txt = "  " .. tostring(st.Value)
+							break
+						end
+					end
+				end
+				lbl.Text = (plr.DisplayName ~= "" and plr.DisplayName or plr.Name) .. stat_txt
+				lbl.TextColor3 = Color3.fromRGB(247, 247, 248)
+				lbl.TextSize = 14
+				lbl.TextXAlignment = Enum.TextXAlignment.Left
+				lbl.Font = Enum.Font.BuilderSansMedium
+				lbl.ZIndex = 9
+				lbl.Parent = playerlist_rows
+			end
+			playerlist_frame.Size = UDim2.fromOffset(200, math.max(66, 38 + #list * 24))
+		end
+	end
+
+	-- Fade timing (Studio ExperienceChat: bg fades out after 3.5s idle on desktop, 10s on touch)
 	local now = os.clock()
+	local is_touch = svc.UserInputService and svc.UserInputService.TouchEnabled
+	local idle_fade_s = is_touch and 10.0 or 3.5
 	local active = box_focused or hover_window or hover_bar or hover_tabs
 	if active then last_activity_t = now end
-	local want_bg = (active or (now - last_activity_t) < 3.5) and 1 or 0
+	local want_bg = (active or (now - last_activity_t) < idle_fade_s) and 1 or 0
 	local want_text = (active or (now - last_message_t) < 30.0) and 1 or 0
 	local fade_speed = dt * 5.0
 	if want_bg > bg_alpha then bg_alpha = math.min(1, bg_alpha + fade_speed * 2)

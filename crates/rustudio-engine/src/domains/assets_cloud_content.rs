@@ -39,7 +39,7 @@ pub fn install(lua:&Lua)->mlua::Result<()>{
         };
         let token=NEXT.fetch_add(1,Ordering::Relaxed);let(tx,rx)=mpsc::channel();
         lua.app_data_mut::<ContentJobs>().unwrap().pending.insert(token,rx);
-        std::thread::spawn(move||{
+        let run=move||{
             let result=match source{
                 Source::Mesh(bytes)=>Ok((*bytes).clone()),
                 Source::Image(image)=>(||{
@@ -49,7 +49,11 @@ pub fn install(lua:&Lua)->mlua::Result<()>{
                     Ok(output.into_inner())
                 })(),
             };let _=tx.send(result);
-        });
+        };
+        #[cfg(target_arch = "wasm32")]
+        run();
+        #[cfg(not(target_arch = "wasm32"))]
+        std::thread::spawn(run);
         Ok(token)
         })();
         Ok(match result{Ok(token)=>(Some(token),None),Err(e)=>(None,Some(crate::runtime::describe_error(&e)))})

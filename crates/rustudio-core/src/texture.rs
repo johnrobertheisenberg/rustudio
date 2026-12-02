@@ -13,21 +13,72 @@ pub struct Rgba {
     pub pixels: Vec<u8>,
 }
 
-/// Decodes PNG, JPEG or DDS bytes, detected by magic number.
-pub fn decode(bytes: &[u8]) -> Result<Rgba, String> {
-    if bytes.starts_with(b"\x89PNG") {
-        decode_with_image(bytes, image::ImageFormat::Png)
+/// Decodes PNG, JPEG or DDS bytes, detected by magic number, returning both the
+/// decoded RGBA pixels (possibly downsampled on mobile browsers to `mobile_max_dim`)
+/// and the original `[width, height]` of the source image before downsampling.
+pub fn decode_with_orig_size(bytes: &[u8], mobile_max_dim: u32) -> Result<(Rgba, [u32; 2]), String> {
+    let img = if bytes.starts_with(b"\x89PNG") {
+        decode_with_image(bytes, image::ImageFormat::Png)?
     } else if bytes.starts_with(&[0xFF, 0xD8]) {
-        decode_with_image(bytes, image::ImageFormat::Jpeg)
+        decode_with_image(bytes, image::ImageFormat::Jpeg)?
     } else if bytes.starts_with(b"DDS ") {
-        decode_dds(bytes)
+        decode_dds(bytes)?
     } else {
         let head: Vec<String> = bytes.iter().take(4).map(|b| format!("{b:02x}")).collect();
-        Err(format!(
+        return Err(format!(
             "texture: unrecognised format (first bytes: {})",
             head.join(" ")
-        ))
+        ));
+    };
+    let orig = [img.width, img.height];
+    #[cfg(target_arch = "wasm32")]
+    let img = if crate::rustudio_settings::mobile_ui() && mobile_max_dim > 0 {
+        downsample_max(img, mobile_max_dim)
+    } else {
+        img
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = mobile_max_dim;
+    Ok((img, orig))
+}
+
+/// Decodes PNG, JPEG or DDS bytes, detected by magic number.
+pub fn decode(bytes: &[u8]) -> Result<Rgba, String> {
+    decode_with_orig_size(bytes, 256).map(|(img, _)| img)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn downsample_max(mut img: Rgba, max_dim: u32) -> Rgba {
+    while img.width > max_dim || img.height > max_dim {
+        let nw = (img.width / 2).max(1);
+        let nh = (img.height / 2).max(1);
+        let mut out = vec![0u8; (nw * nh * 4) as usize];
+        let sw = img.width as usize;
+        let sh = img.height as usize;
+        let src = &img.pixels;
+        for y in 0..nh as usize {
+            let y0 = (y * 2).min(sh - 1);
+            let y1 = (y * 2 + 1).min(sh - 1);
+            for x in 0..nw as usize {
+                let x0 = (x * 2).min(sw - 1);
+                let x1 = (x * 2 + 1).min(sw - 1);
+                let i00 = (y0 * sw + x0) * 4;
+                let i10 = (y0 * sw + x1) * 4;
+                let i01 = (y1 * sw + x0) * 4;
+                let i11 = (y1 * sw + x1) * 4;
+                let dst = (y * nw as usize + x) * 4;
+                for c in 0..4 {
+                    let sum = src[i00 + c] as u16
+                        + src[i10 + c] as u16
+                        + src[i01 + c] as u16
+                        + src[i11 + c] as u16;
+                    out[dst + c] = ((sum + 2) >> 2) as u8;
+                }
+            }
+        }
+        img = Rgba { width: nw, height: nh, pixels: out };
     }
+    img
 }
 
 fn decode_with_image(bytes: &[u8], format: image::ImageFormat) -> Result<Rgba, String> {
@@ -591,6 +642,68 @@ impl Drop for Waiting {
 }
 
 pub fn decode_async(bytes: std::sync::Arc<Vec<u8>>, done: std::sync::mpsc::Sender<(String, Decoded)>, id: String) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use std::cell::RefCell;
+        use std::collections::VecDeque;
+        type Job = (std::sync::Arc<Vec<u8>>, std::sync::mpsc::Sender<(String, Decoded)>, String);
+        thread_local! {
+            static QUEUE: RefCell<VecDeque<Job>> = const { RefCell::new(VecDeque::new()) };
+            static RUNNING: RefCell<bool> = const { RefCell::new(false) };
+        }
+        QUEUE.with(|q| q.borrow_mut().push_back((bytes, done, id)));
+        let should_start = RUNNING.with(|r| {
+            let mut b = r.borrow_mut();
+            if *b {
+                false
+            } else {
+                *b = true;
+                true
+            }
+        });
+        if should_start {
+            wasm_bindgen_futures::spawn_local(async {
+                let mobile = crate::rustudio_settings::mobile_ui();
+                let budget_ms: u128 = if mobile { 4 } else { 5 };
+                let yield_ms: u32 = if mobile { 16 } else { 16 };
+                let mut batch_start = crate::time::Instant::now();
+                let mut batch_count = 0usize;
+                loop {
+                    let limit = if mobile { 4 * 1024 * 1024 } else { WAITING_LIMIT };
+                    if WAITING_BYTES.load(std::sync::atomic::Ordering::Relaxed) > limit {
+                        rustudio_account::web::web_http::sleep_ms(32).await;
+                        batch_start = crate::time::Instant::now();
+                        batch_count = 0;
+                        continue;
+                    }
+                    let job = QUEUE.with(|q| q.borrow_mut().pop_front());
+                    let Some((bytes, done, id)) = job else {
+                        RUNNING.with(|r| *r.borrow_mut() = false);
+                        return;
+                    };
+                    let mut large = false;
+                    let r = decode(&bytes).map(|img| {
+                        large = img.width.max(img.height) > 256;
+                        let mips = mip_chain_for(&img);
+                        let waiting = Waiting::new(img.pixels.len() + mips.as_ref().map_or(0, |m| m.len()));
+                        (img, mips, Some(waiting))
+                    });
+                    let _ = done.send((id, r));
+                    batch_count += 1;
+                    // Time-budget decodes (~4-6ms per slice) so small icons/decals
+                    // decode quickly while large textures still yield cleanly each frame.
+                    if large || batch_count >= 8 || batch_start.elapsed().as_millis() >= budget_ms {
+                        rustudio_account::web::web_http::sleep_ms(yield_ms).await;
+                        batch_start = crate::time::Instant::now();
+                        batch_count = 0;
+                    }
+                }
+            });
+        }
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
     use std::sync::{mpsc, Mutex, OnceLock};
     type Job = (std::sync::Arc<Vec<u8>>, mpsc::Sender<(String, Decoded)>, String);
     static POOL: OnceLock<Mutex<mpsc::Sender<Job>>> = OnceLock::new();
@@ -605,7 +718,7 @@ pub fn decode_async(bytes: std::sync::Arc<Vec<u8>>, done: std::sync::mpsc::Sende
                 let Some((bytes, done, id)) = job else { return };
                 // (at most 15 s: images nothing asks for again, their parts
                 // gone, must not stop the loading for good)
-                let t0 = std::time::Instant::now();
+                let t0 = crate::time::Instant::now();
                 while WAITING_BYTES.load(std::sync::atomic::Ordering::Relaxed) > WAITING_LIMIT && t0.elapsed().as_secs() < 15 {
                     std::thread::sleep(std::time::Duration::from_millis(4));
                 }
@@ -622,6 +735,7 @@ pub fn decode_async(bytes: std::sync::Arc<Vec<u8>>, done: std::sync::mpsc::Sende
     });
     if let Ok(tx) = pool.lock() {
         let _ = tx.send((bytes, done, id));
+    }
     }
 }
 

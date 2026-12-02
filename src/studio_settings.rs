@@ -22,7 +22,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{OnceLock, RwLock};
-use std::time::Instant;
+use rustudio_core::time::Instant;
 
 use egui::{Color32, FontId, Pos2, Rect, Sense, Vec2};
 
@@ -222,6 +222,7 @@ pub fn init(persist: bool) {
 /// runtime calls this (through `init`; `#[cfg(test)]` code that builds one
 /// without the app's start-up calls it too).
 pub fn install_hooks() {
+    #[cfg(not(target_arch = "wasm32"))]
     // The engine's view of the store (settings() items and the runtime's
     // ScriptTimeoutLength, crates/rustudio-engine/src/domains/settings_host.rs): this is that hook.
     rustudio_engine::runtime::domains::settings_host::install(&HOST);
@@ -1337,6 +1338,7 @@ fn paint_category(ui: &egui::Ui, r: Rect, cat: &str, open: bool) {
 
 /// Reads settings().<item>.<member> for a row in the store: None for
 /// members the dialog doesn't have (the generic path answers those).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn lua_get(lua: &mlua::Lua, class: &str, key: &str) -> mlua::Result<Option<mlua::Value>> {
     use mlua::Value;
     let Some(i) = index(class, key) else { return Ok(None) };
@@ -1369,6 +1371,7 @@ pub fn lua_get(lua: &mlua::Lua, class: &str, key: &str) -> mlua::Result<Option<m
 
 /// settings().<item>.<member> = value: Ok(Some(changed)) when the store took
 /// it (changed: the stored value differs), None for a member without a row.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn lua_set(class: &str, key: &str, value: &mlua::Value) -> mlua::Result<Option<bool>> {
     use mlua::Value;
     let Some(i) = index(class, key) else { return Ok(None) };
@@ -1426,10 +1429,13 @@ pub fn lua_set(class: &str, key: &str, value: &mlua::Value) -> mlua::Result<Opti
 /// The store as the engine sees it (crates/rustudio-engine/src/domains/settings_host.rs): the hook
 /// `init` installs, for the settings() items the `services` domain answers
 /// and the runtime's ScriptTimeoutLength. One for the process.
+#[cfg(not(target_arch = "wasm32"))]
 struct Host;
 
+#[cfg(not(target_arch = "wasm32"))]
 static HOST: Host = Host;
 
+#[cfg(not(target_arch = "wasm32"))]
 impl rustudio_engine::runtime::domains::settings_host::StudioSettingsHost for Host {
     fn lua_get(&self, lua: &mlua::Lua, class: &str, key: &str) -> mlua::Result<Option<mlua::Value>> {
         lua_get(lua, class, key)
@@ -1445,6 +1451,7 @@ impl rustudio_engine::runtime::domains::settings_host::StudioSettingsHost for Ho
 }
 
 /// An EnumItem of `en`, its number, or an item's name.
+#[cfg(not(target_arch = "wasm32"))]
 fn enum_from_lua(v: &mlua::Value, en: &str, items: &[(&str, u32, &str)]) -> Option<u32> {
     match v {
         mlua::Value::UserData(u) => {

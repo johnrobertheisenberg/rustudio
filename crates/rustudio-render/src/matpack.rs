@@ -59,7 +59,10 @@ pub const PART_BASE_MATERIAL_4K: bool = true;
 /// TEXCOORD0 = studs / 8); the pre-2022 table's are per material (`consts`).
 pub const STUDS_PER_TILE: f32 = 8.0;
 /// Every map is resized to this square layer size for the texture arrays.
+#[cfg(not(target_arch = "wasm32"))]
 pub const LAYER_SIZE: u32 = 1024;
+#[cfg(target_arch = "wasm32")]
+pub const LAYER_SIZE: u32 = 128;
 
 pub static PRE_2022: [Entry; 43] = [
     e(256, 0, 0, 0xffffffff, 0x9900),                    // Plastic
@@ -247,13 +250,32 @@ pub fn full_consts(pack: u64) -> Option<&'static [f32; 21]> {
 /// uses nearest/wrap, matching slot 9's filter=0.
 pub fn wang_index() -> Vec<[f32; 4]> {
     let mut out = vec![[0.0; 4]; 1024];
-    let img = rustudio_core::assets::resolve(rustudio_core::mech::WANG_INDEX, None)
-        .and_then(|p| std::fs::read(p).ok())
+    let img = rustudio_core::assets::read_local_bytes(rustudio_core::mech::WANG_INDEX, None)
         .and_then(|b| rustudio_core::texture::decode(&b).ok());
     if let Some(img) = img.filter(|i| i.width == 128 && i.height == 128) {
         for (i, px) in img.pixels.chunks_exact(4).enumerate() {
             let cell = (px[0] / 64) as u32 | (((px[3] / 64) as u32) << 2);
             out[i / 16][(i / 4) % 4] += (cell << ((i % 4) * 4)) as f32;
+        }
+    }
+    out
+}
+
+/// Compact 32×32 top-left slice of Studio's Wang index (64 vec4s = 1,024 B)
+/// for WebGL2 devices with a 16 KiB `GL_MAX_UNIFORM_BLOCK_SIZE` (e.g. iOS Safari).
+pub fn wang_index_32() -> Vec<[f32; 4]> {
+    let mut out = vec![[0.0; 4]; 64];
+    let img = rustudio_core::assets::read_local_bytes(rustudio_core::mech::WANG_INDEX, None)
+        .and_then(|b| rustudio_core::texture::decode(&b).ok());
+    if let Some(img) = img.filter(|i| i.width == 128 && i.height == 128) {
+        for y in 0..32usize {
+            for x in 0..32usize {
+                let src = (y * 128 + x) * 4;
+                let px = &img.pixels[src..src + 4];
+                let cell = (px[0] / 64) as u32 | (((px[3] / 64) as u32) << 2);
+                let i = y * 32 + x;
+                out[i / 16][(i / 4) % 4] += (cell << ((i % 4) * 4)) as f32;
+            }
         }
     }
     out
@@ -283,8 +305,7 @@ pub fn detile_noise() -> &'static [f32; 1024] {
     static N: OnceLock<[f32; 1024]> = OnceLock::new();
     N.get_or_init(|| {
         let mut out = [0.0f32; 1024];
-        let img = rustudio_core::assets::resolve(rustudio_core::mech::DETILE_NOISE, None)
-            .and_then(|p| std::fs::read(p).ok())
+        let img = rustudio_core::assets::read_local_bytes(rustudio_core::mech::DETILE_NOISE, None)
             .and_then(|b| rustudio_core::texture::decode(&b).ok());
         if let Some(img) = img.filter(|i| i.width == 32 && i.height == 32) {
             for (i, v) in out.iter_mut().enumerate() {
@@ -452,24 +473,135 @@ struct Store {
 
 impl Store {
     fn enqueue(&self, pack: u64, color: u32, keep: bool) {
-        // Terrain and built-in materials take priority. Among appearance
-        // packs, decode local chains before starting network requests.
-        let priority = if is_surface_appearance_pack(pack) {
-            let id = pack & !SURFACE_APPEARANCE_BIT;
-            if ACR_REPS.iter().all(|(_, fidelity)| acr_cache_path(id, fidelity).is_file()) { 1 } else { 2 }
-        } else {
-            0
-        };
-        let mut queue = self.queue.lock().expect("material queue");
-        let index = queue.partition_point(|(_, _, _, queued_priority)| *queued_priority <= priority);
-        queue.insert(index, (pack, color, keep, priority));
-        self.wake.notify_one();
+        #[cfg(target_arch = "wasm32")]
+        {
+            use std::cell::RefCell;
+            thread_local! {
+                static WEB_QUEUE: RefCell<VecDeque<(u64, u32, bool)>> = const { RefCell::new(VecDeque::new()) };
+                static WEB_RUNNING: RefCell<bool> = const { RefCell::new(false) };
+            }
+            WEB_QUEUE.with(|q| q.borrow_mut().push_back((pack, color, keep)));
+            let should_start = WEB_RUNNING.with(|r| {
+                let mut running = r.borrow_mut();
+                if *running {
+                    false
+                } else {
+                    *running = true;
+                    true
+                }
+            });
+            if should_start {
+                wasm_bindgen_futures::spawn_local(async {
+                    loop {
+                        let job = WEB_QUEUE.with(|q| q.borrow_mut().pop_front());
+                        let Some((pack, color, keep)) = job else {
+                            WEB_RUNNING.with(|r| *r.borrow_mut() = false);
+                            return;
+                        };
+                        let built = build_web_async(pack, color).await;
+                        let s = store();
+                        let keep = s.wanted.lock().expect("material wants").remove(&pack) | keep;
+                        let again = s.rebuilding.lock().expect("material rebuilds").remove(&pack);
+                        let mut states = s.states.lock().expect("material states");
+                        match (built, states.get(&pack)) {
+                            (Ok(m), Some(State::Ready(old))) if again => {
+                                *old.pixels.lock().expect("pack pixels") = m.pixels();
+                            }
+                            (Err(_), Some(State::Ready(_))) if again => {}
+                            (Ok(m), _) => {
+                                if !keep {
+                                    m.release_pixels();
+                                }
+                                states.insert(pack, State::Ready(Arc::new(m)));
+                            }
+                            (Err(e), _) => {
+                                states.insert(pack, State::Failed(e));
+                            }
+                        }
+                        drop(states);
+                        s.generation.fetch_add(1, Ordering::Relaxed);
+                        // Yield one frame between material packs so decoding +
+                        // uploading stays smooth and never spikes WASM memory.
+                        rustudio_core::studio_vfs::sleep_ms(16).await;
+                    }
+                });
+            }
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            // Terrain and built-in materials take priority. Among appearance
+            // packs, decode local chains before starting network requests.
+            let priority = if is_surface_appearance_pack(pack) {
+                let id = pack & !SURFACE_APPEARANCE_BIT;
+                if ACR_REPS.iter().all(|(_, fidelity)| acr_cache_path(id, fidelity).is_file()) { 1 } else { 2 }
+            } else {
+                0
+            };
+            let mut queue = self.queue.lock().expect("material queue");
+            let index = queue.partition_point(|(_, _, _, queued_priority)| *queued_priority <= priority);
+            queue.insert(index, (pack, color, keep, priority));
+            self.wake.notify_one();
+        }
     }
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn ensure_web_rbx_asset(id: u64) -> Result<Arc<Vec<u8>>, String> {
+    if let Some(b) = rustudio_core::studio_vfs::read_rbx_asset(id) {
+        return Ok(b);
+    }
+    let url = format!("./rbx-assets/{id}.bin");
+    let bytes = Arc::new(rustudio_core::studio_vfs::fetch_url_bytes(&url).await?);
+    rustudio_core::studio_vfs::insert_rbx_asset(id, bytes.clone());
+    Ok(bytes)
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn build_web_async(pack_id: u64, color: u32) -> Result<Maps, String> {
+    if is_surface_appearance_pack(pack_id) {
+        return Err(format!("surface appearance pack {pack_id}: not bundled"));
+    }
+    let base = pack_id & !TERRAIN_BIT & !rustudio_core::texture_pack::ACR_BIT;
+    let pack = if let Some(p) = rustudio_core::texture_pack::variant_pack(base) {
+        p
+    } else {
+        let xml = ensure_web_rbx_asset(base).await?;
+        rustudio_core::texture_pack::parse_pack(&String::from_utf8_lossy(&xml))
+            .map_err(|e| format!("pack {base}: {e}"))?
+    };
+    let sub_ids: Vec<u64> = [
+        pack.color,
+        pack.normal,
+        pack.roughness,
+        pack.metalness,
+        pack.height,
+        pack.emissive,
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    for &id in &sub_ids {
+        let _ = ensure_web_rbx_asset(id).await?;
+    }
+    // Strip ACR_BIT so build() uses the fetched XML + sub-textures directly.
+    let effective = pack_id & !rustudio_core::texture_pack::ACR_BIT;
+    let built = build_pixels(effective, color);
+    // On mobile browsers, drop the raw PBR sub-texture blobs immediately once
+    // the 128x128 mip chain is built so 4K/1K source maps don't occupy WASM RAM.
+    if rustudio_core::rustudio_settings::mobile_ui() {
+        for id in sub_ids {
+            rustudio_core::studio_vfs::remove_rbx_asset(id);
+        }
+    }
+    let (found, pixels) = built?;
+    Ok(Maps::new(pack_id, found, color, pixels))
 }
 
 fn store() -> &'static Store {
     static S: OnceLock<Store> = OnceLock::new();
     S.get_or_init(|| {
+        #[cfg(not(target_arch = "wasm32"))]
         for _ in 0..2 {
             std::thread::Builder::new()
                 .name("material packs".into())
@@ -486,7 +618,7 @@ fn store() -> &'static Store {
                     };
                     // (at most 3 s: maps nothing uploads, as in tests or with
                     // their parts gone, must not hold up the rest)
-                    let t0 = std::time::Instant::now();
+                    let t0 = rustudio_core::time::Instant::now();
                     while !cfg!(test) && HELD.load(Ordering::Relaxed) >= HELD_LIMIT && t0.elapsed().as_secs() < 3 {
                         std::thread::sleep(std::time::Duration::from_millis(5));
                     }
@@ -616,7 +748,7 @@ pub fn generation() -> u64 {
 /// Blocks until a pack is ready or failed (tests).
 #[cfg(test)]
 pub fn wait(e: &Entry, timeout: std::time::Duration) -> Lookup {
-    let t0 = std::time::Instant::now();
+    let t0 = rustudio_core::time::Instant::now();
     loop {
         match maps(e) {
             Lookup::Pending if t0.elapsed() < timeout => {
@@ -916,7 +1048,7 @@ mod net_tests {
     #[ignore]
     fn loads_brick_2022_4k() {
         let e = entry(848, true).unwrap();
-        let t0 = std::time::Instant::now();
+        let t0 = rustudio_core::time::Instant::now();
         match wait(e, std::time::Duration::from_secs(300)) {
             Lookup::Ready(m) => {
                 eprintln!(
@@ -1011,6 +1143,12 @@ fn acr_cache_path(pack: u64, fidelity: &str) -> std::path::PathBuf {
 
 /// One KTX2 representation of a pack: the disk cache, else assetdelivery
 /// (anonymous, as for public assets).
+#[cfg(target_arch = "wasm32")]
+fn acr_bytes(pack: u64, _rep: usize) -> Result<Vec<u8>, String> {
+    Err(format!("pack {pack}: remote material packs require backend proxy (M6)"))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn acr_bytes(pack: u64, rep: usize) -> Result<Vec<u8>, String> {
     let (list, fid) = ACR_REPS[rep];
     let path = acr_cache_path(pack, fid);

@@ -46,10 +46,8 @@ pub fn place_verification(random: u32) -> Vec<u8> {
 
 /// Generate a fresh nonce without reusing a captured session's value.
 pub fn fresh_place_verification() -> Result<Vec<u8>> {
-    use ring::rand::SecureRandom;
-    let rng = ring::rand::SystemRandom::new();
     let mut random = [0u8; 4];
-    rng.fill(&mut random)
+    crate::pure_crypto::random_bytes(&mut random)
         .map_err(|_| NetError::Other("OS random source failed for 0x92".into()))?;
     Ok(place_verification(u32::from_le_bytes(random)))
 }

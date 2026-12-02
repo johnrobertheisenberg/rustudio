@@ -14,8 +14,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+#[allow(unused_imports)]
+use crate::time::{Duration, Instant, SystemTime};
 
+#[cfg(not(target_arch = "wasm32"))]
 use rustudio_account::api::{public_asset_typed, AssetDownloadError};
 
 use glam::{Vec2, Vec3};
@@ -528,6 +530,37 @@ pub fn resolve(id: &str, doc_dir: Option<&Path>) -> Option<PathBuf> {
     }
 }
 
+/// Reads a local/bundled content URI (`rbxasset://`, `rbxlocaltheme://`, `file://`,
+/// or relative path) into bytes. On `wasm32`, serves from `studio_vfs`.
+pub fn read_local_bytes(id: &str, doc_dir: Option<&Path>) -> Option<Arc<Vec<u8>>> {
+    if let Some(b) = generated(id) {
+        return Some(b);
+    }
+    if let Some(b) = crate::studio_vfs::read_uri(id) {
+        return Some(b);
+    }
+    resolve(id, doc_dir).and_then(|p| std::fs::read(p).ok().map(Arc::new))
+}
+
+/// Reads a file relative to the Studio install root (e.g. `ReflectionMetadata.xml`,
+/// `PlatformContent/pc/textures/studs.dds`, `content/fonts/BuilderSans-Regular.otf`).
+pub fn read_studio_file(rel: &str) -> Option<Arc<Vec<u8>>> {
+    if let Some(b) = crate::studio_vfs::read_studio(rel) {
+        return Some(b);
+    }
+    let dir = crate::default_scripts::studio_dir()?;
+    std::fs::read(dir.join(rel)).ok().map(Arc::new)
+}
+
+/// Reads a UTF-8 text file relative to the Studio install root.
+pub fn read_studio_text(rel: &str) -> Option<String> {
+    if let Some(t) = crate::studio_vfs::read_studio_text(rel) {
+        return Some(t);
+    }
+    let dir = crate::default_scripts::studio_dir()?;
+    std::fs::read_to_string(dir.join(rel)).ok()
+}
+
 pub enum Fetch {
     Ready(Arc<Vec<u8>>),
     Pending,
@@ -633,6 +666,7 @@ pub fn forget_refusals() {
 }
 
 /// Notes a refusal and gives the error back as text.
+#[cfg(not(target_arch = "wasm32"))]
 fn download_error(id: u64, error: AssetDownloadError) -> String {
     if let AssetDownloadError::Refused(_) = &error {
         note_refused(id, &error.to_string());
@@ -835,17 +869,194 @@ pub fn preload_content(id: &str, done: Arc<Mutex<Option<bool>>>) {
         }
         map.insert(key.clone(), vec![done]);
     }
-    let id = id.to_string();
-    schedule(Priority::Preload, move || {
-        let ok = script_content_blocking(&id).is_ok();
+    let finish = move |key: &str, ok: bool| {
         let waiters = WAITERS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_mut()
-            .and_then(|m| m.remove(&key))
+            .and_then(|m| m.remove(key))
             .unwrap_or_default();
         for w in waiters {
             *w.lock().unwrap_or_else(|e| e.into_inner()) = Some(ok);
+        }
+    };
+    #[cfg(target_arch = "wasm32")]
+    {
+        if !place_content_ok(id) {
+            content_track(id, 3);
+            finish(&key, false);
+            return;
+        }
+        if generated(id).is_some() || crate::studio_vfs::read_uri(id).is_some() {
+            content_track(id, 2);
+            finish(&key, true);
+            return;
+        }
+        if let Some(a) = asset_ref(id) {
+            if a.version.is_none() && crate::studio_vfs::read_rbx_asset(a.id).is_some() {
+                content_track(id, 2);
+                finish(&key, true);
+                return;
+            }
+            let id_owned = id.to_string();
+            wasm_queue_fetch(
+                a,
+                Priority::Preload,
+                session_client(),
+                Box::new(move |r| {
+                    let ok = r.is_ok();
+                    content_track(&id_owned, if ok { 2 } else { 3 });
+                    finish(&key, ok);
+                }),
+            );
+            return;
+        }
+        content_track(id, 3);
+        finish(&key, false);
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let id = id.to_string();
+        schedule(Priority::Preload, move || {
+            let ok = script_content_blocking(&id).is_ok();
+            finish(&key, ok);
+        });
+    }
+}
+
+/// Shared bounded-concurrency, deduplicated async asset fetcher for `wasm32`.
+/// Drains `Priority::Needed` ahead of `Priority::Preload`, checks the optional
+/// bundled `rbx-assets` manifest before requesting `./rbx-assets/<id>.bin`, and
+/// falls back to authenticated `download_asset_async` -> `public_asset_async`.
+#[cfg(target_arch = "wasm32")]
+fn wasm_queue_fetch(
+    a: AssetRef,
+    priority: Priority,
+    client: Option<SharedClient>,
+    on_done: Box<dyn FnOnce(Result<(), String>)>,
+) {
+    use std::cell::{Cell, RefCell};
+    use std::collections::VecDeque;
+
+    type Callback = Box<dyn FnOnce(Result<(), String>)>;
+    struct WebQueues {
+        needed: VecDeque<(AssetRef, Option<SharedClient>)>,
+        preload: VecDeque<(AssetRef, Option<SharedClient>)>,
+        inflight: HashMap<AssetRef, Vec<Callback>>,
+    }
+
+    thread_local! {
+        static QUEUES: RefCell<WebQueues> = RefCell::new(WebQueues {
+            needed: VecDeque::new(),
+            preload: VecDeque::new(),
+            inflight: HashMap::new(),
+        });
+        static ACTIVE: Cell<usize> = const { Cell::new(0) };
+    }
+
+    let already_queued = QUEUES.with(|q| {
+        let mut q = q.borrow_mut();
+        if let Some(cbs) = q.inflight.get_mut(&a) {
+            cbs.push(on_done);
+            if priority == Priority::Needed {
+                if let Some(pos) = q.preload.iter().position(|(x, _)| *x == a) {
+                    if let Some(item) = q.preload.remove(pos) {
+                        q.needed.push_back(item);
+                    }
+                }
+            }
+            return true;
+        }
+        q.inflight.insert(a, vec![on_done]);
+        match priority {
+            Priority::Needed => q.needed.push_back((a, client)),
+            Priority::Preload => q.preload.push_back((a, client)),
+        }
+        false
+    });
+    if already_queued {
+        return;
+    }
+
+    let max_concurrent = if crate::rustudio_settings::mobile_ui() { 6 } else { 16 };
+    let can_spawn = ACTIVE.with(|active| {
+        let n = active.get();
+        if n < max_concurrent {
+            active.set(n + 1);
+            true
+        } else {
+            false
+        }
+    });
+    if !can_spawn {
+        return;
+    }
+
+    wasm_bindgen_futures::spawn_local(async move {
+        loop {
+            let job = QUEUES.with(|q| {
+                let mut q = q.borrow_mut();
+                q.needed.pop_front().or_else(|| q.preload.pop_front())
+            });
+            let Some((a, client)) = job else {
+                ACTIVE.with(|active| active.set(active.get().saturating_sub(1)));
+                return;
+            };
+
+            let result = if a.version.is_none() && crate::studio_vfs::read_rbx_asset(a.id).is_some() {
+                Ok(())
+            } else {
+                let local_bytes = if a.version.is_none() && crate::studio_vfs::has_local_rbx_asset(a.id).await {
+                    let url = format!("./rbx-assets/{}.bin", a.id);
+                    crate::studio_vfs::fetch_url_bytes(&url).await.ok()
+                } else {
+                    None
+                };
+                if let Some(bytes) = local_bytes {
+                    crate::studio_vfs::insert_rbx_asset(a.id, Arc::new(bytes));
+                    Ok(())
+                } else {
+                    let downloader = client
+                        .as_ref()
+                        .and_then(|c| c.lock().ok())
+                        .and_then(|g| g.as_ref().map(|c| c.session.downloader()));
+                    let fetched = if let Some(d) = downloader {
+                        match d.download_asset_async(a.id, a.version).await {
+                            Ok(b) => Ok(b),
+                            Err(_) if a.version.is_none() => {
+                                rustudio_account::api::public_asset_async(a.id).await
+                            }
+                            Err(e) => Err(e),
+                        }
+                    } else if a.version.is_none() {
+                        rustudio_account::api::public_asset_async(a.id).await
+                    } else {
+                        Err(rustudio_account::Error::new("sign in to download versioned asset"))
+                    };
+                    match fetched {
+                        Ok(bytes) => {
+                            crate::studio_vfs::insert_rbx_asset(a.id, Arc::new(bytes));
+                            Ok(())
+                        }
+                        Err(e) => Err(format!("asset {}: {e}", a.id)),
+                    }
+                }
+            };
+
+            content_track(
+                &format!(
+                    "rbxassetid://{}{}",
+                    a.id,
+                    a.version.map(|v| format!("?version={v}")).unwrap_or_default()
+                ),
+                if result.is_ok() { 2 } else { 3 },
+            );
+
+            let callbacks = QUEUES.with(|q| q.borrow_mut().inflight.remove(&a).unwrap_or_default());
+            for cb in callbacks {
+                cb(result.clone());
+            }
         }
     });
 }
@@ -858,7 +1069,7 @@ pub fn wait_for_session(max: std::time::Duration) -> bool {
     if offline() {
         return false;
     }
-    let t0 = std::time::Instant::now();
+    let t0 = crate::time::Instant::now();
     while CHECKING.load(std::sync::atomic::Ordering::SeqCst) && t0.elapsed() < max {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
@@ -896,6 +1107,9 @@ pub fn remote_cached(id: u64) -> Result<Arc<Vec<u8>>, String> {
 }
 
 fn fetch_cached(id: u64, local: bool) -> Result<Arc<Vec<u8>>, String> {
+    if let Some(b) = crate::studio_vfs::read_rbx_asset(id) {
+        return Ok(b);
+    }
     let a = AssetRef { id, version: None };
     if let Ok(b) = std::fs::read(cache_path(a)) {
         return Ok(Arc::new(b));
@@ -946,15 +1160,19 @@ fn write_cache(a: AssetRef, bytes: &[u8]) {
     let _ = std::fs::write(&path, bytes);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_ASSET_DOWNLOADS: usize = 12;
+#[cfg(not(target_arch = "wasm32"))]
 const ASSET_BACKOFF: [Duration; 4] = [
     Duration::from_secs(1),
     Duration::from_secs(2),
     Duration::from_secs(4),
     Duration::from_secs(8),
 ];
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 
+#[cfg(not(target_arch = "wasm32"))]
 fn retry_after_delay(value: &str, now: SystemTime) -> Option<Duration> {
     let value = value.trim();
     let delay = if let Ok(seconds) = value.parse::<u64>() {
@@ -969,6 +1187,7 @@ fn retry_after_delay(value: &str, now: SystemTime) -> Option<Duration> {
     Some(delay.min(MAX_RETRY_AFTER))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 type DownloadResult = Result<Vec<u8>, AssetDownloadError>;
 type DownloadJob = Box<dyn FnOnce() + Send>;
 
@@ -976,6 +1195,7 @@ type DownloadJob = Box<dyn FnOnce() + Send>;
 // downloads before preloads. Blocking callers use the same download
 // permits directly, including when waiting out a shared pause.
 static ASSET_WORKERS: LazyLock<()> = LazyLock::new(|| {
+    #[cfg(not(target_arch = "wasm32"))]
     for i in 0..MAX_ASSET_DOWNLOADS {
         let _ = std::thread::Builder::new().name(format!("asset-download-{i}")).spawn(move || loop {
             let (job, priority) = SCHEDULER.next();
@@ -988,25 +1208,30 @@ static ASSET_WORKERS: LazyLock<()> = LazyLock::new(|| {
     }
 });
 
+#[cfg(not(target_arch = "wasm32"))]
 static ASSET_DOWNLOADS: LazyLock<AssetDownloads> =
     LazyLock::new(|| AssetDownloads::new(ASSET_BACKOFF));
 
+#[cfg(not(target_arch = "wasm32"))]
 struct AssetDownloads {
     state: Mutex<DownloadState>,
     changed: Condvar,
     backoff: [Duration; ASSET_BACKOFF.len()],
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct DownloadState {
     active: usize,
     not_before: Instant,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct DownloadPermit<'a> {
     downloads: &'a AssetDownloads,
     pause_until: Option<Instant>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for DownloadPermit<'_> {
     fn drop(&mut self) {
         let mut state = self.downloads.state.lock().unwrap();
@@ -1018,6 +1243,7 @@ impl Drop for DownloadPermit<'_> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl AssetDownloads {
     fn new(backoff: [Duration; ASSET_BACKOFF.len()]) -> Self {
         Self {
@@ -1113,6 +1339,12 @@ impl AssetDownloads {
 
 /// Roblox's copy of an asset: Studio's login session, else public asset
 /// delivery (waiting a little for a session check still running).
+#[cfg(target_arch = "wasm32")]
+fn download_asset_bytes(id: u64) -> Result<Vec<u8>, String> {
+    Err(format!("asset {id}: remote Roblox asset proxy not configured yet"))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn download_asset_bytes(id: u64) -> Result<Vec<u8>, String> {
     // Prefer Studio's login session. Its downloader preserves Roblox-Place-Id,
     // which asset delivery requires for assets private to the current place.
@@ -1284,6 +1516,9 @@ fn content_blocking_inner(id: &str, paths: bool) -> Result<Arc<Vec<u8>>, String>
     if let Some(b) = generated(id) {
         return Ok(b);
     }
+    if let Some(b) = crate::studio_vfs::read_uri(id) {
+        return Ok(b);
+    }
     if let Some(a) = asset_ref(id) {
         return public_cached(a.id);
     }
@@ -1317,6 +1552,10 @@ fn public_prefetch_inner(id: u64) -> Fetch {
     }
     use std::sync::Mutex;
     static STATES: Mutex<Option<HashMap<u64, Option<Result<(), String>>>>> = Mutex::new(None);
+    #[cfg(target_arch = "wasm32")]
+    if let Some(b) = crate::studio_vfs::read_rbx_asset(id) {
+        return Fetch::Ready(b);
+    }
     let a = AssetRef { id, version: None };
     // (a local store file isn't "on disk" here: Roblox's copy comes first)
     if cache_path(a).exists() || ledger_path(id).is_some() {
@@ -1330,6 +1569,10 @@ fn public_prefetch_inner(id: u64) -> Fetch {
     match map.get(&id) {
         Some(Some(Err(e))) => return Fetch::Unavailable(e.clone()),
         Some(Some(Ok(()))) => {
+            #[cfg(target_arch = "wasm32")]
+            if let Some(b) = crate::studio_vfs::read_rbx_asset(id) {
+                return Fetch::Ready(b);
+            }
             return match public_cached(id) {
                 Ok(b) => Fetch::Ready(b),
                 Err(e) => Fetch::Unavailable(e),
@@ -1337,6 +1580,23 @@ fn public_prefetch_inner(id: u64) -> Fetch {
         }
         Some(None) => return Fetch::Pending,
         None => {}
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        map.insert(id, None);
+        drop(g);
+        let client = session_client();
+        wasm_queue_fetch(
+            a,
+            Priority::Needed,
+            client,
+            Box::new(move |r| {
+                if let Ok(mut g) = STATES.lock() {
+                    g.get_or_insert_with(HashMap::new).insert(id, Some(r));
+                }
+            }),
+        );
+        return Fetch::Pending;
     }
     // --fixed-dt: fetched here and now, so a script polling for it (the
     // animation library's task.wait loop) waits the same frames every run.
@@ -1444,45 +1704,85 @@ fn fetch_rbxthumb(uri: &str) -> Fetch {
         ),
         _ => return Fetch::Unavailable(format!("unsupported rbxthumb type '{kind}'")),
     };
-    map.insert(key.clone(), None);
-    std::thread::spawn(move || {
-        let r = (|| -> Result<Arc<Vec<u8>>, String> {
-            let agent = rustudio_account::api::agent();
-            let mut resp = agent.get(&api_url).call().map_err(|e| e.to_string())?;
-            if !resp.status().is_success() {
-                return Err(format!("HTTP {}", resp.status().as_u16()));
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = &disk;
+        map.insert(key.clone(), None);
+        drop(g);
+        wasm_bindgen_futures::spawn_local(async move {
+            let r = (async {
+                let resp = rustudio_account::web::web_http::rbx_fetch("GET", &api_url, None, None, None, None)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if !(200..300).contains(&resp.status) {
+                    return Err(format!("HTTP {}", resp.status));
+                }
+                let v = resp.json().map_err(|e| e.to_string())?;
+                let img_url = v
+                    .get("data")
+                    .and_then(|d| d.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|e| e.get("imageUrl"))
+                    .and_then(|u| u.as_str())
+                    .filter(|u| !u.is_empty())
+                    .ok_or_else(|| "thumbnail not ready".to_string())?;
+                let img_resp = rustudio_account::web::web_http::rbx_fetch("GET", img_url, None, None, None, None)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if !(200..300).contains(&img_resp.status) {
+                    return Err(format!("image HTTP {}", img_resp.status));
+                }
+                Ok(Arc::new(img_resp.bytes))
+            })
+            .await;
+            if let Ok(mut g) = STATES.lock() {
+                g.get_or_insert_with(HashMap::new).insert(key, Some(r));
             }
-            let body = resp.body_mut().read_to_string().map_err(|e| e.to_string())?;
-            let v: serde_json::Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
-            let img_url = v
-                .get("data")
-                .and_then(|d| d.as_array())
-                .and_then(|a| a.first())
-                .and_then(|e| e.get("imageUrl"))
-                .and_then(|u| u.as_str())
-                .filter(|u| !u.is_empty())
-                .ok_or_else(|| "thumbnail not ready".to_string())?;
-            let mut img_resp = agent.get(img_url).call().map_err(|e| e.to_string())?;
-            if !img_resp.status().is_success() {
-                return Err(format!("image HTTP {}", img_resp.status().as_u16()));
+        });
+        Fetch::Pending
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        map.insert(key.clone(), None);
+        std::thread::spawn(move || {
+            let r = (|| -> Result<Arc<Vec<u8>>, String> {
+                let agent = rustudio_account::api::agent();
+                let mut resp = agent.get(&api_url).call().map_err(|e| e.to_string())?;
+                if !resp.status().is_success() {
+                    return Err(format!("HTTP {}", resp.status().as_u16()));
+                }
+                let body = resp.body_mut().read_to_string().map_err(|e| e.to_string())?;
+                let v: serde_json::Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+                let img_url = v
+                    .get("data")
+                    .and_then(|d| d.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|e| e.get("imageUrl"))
+                    .and_then(|u| u.as_str())
+                    .filter(|u| !u.is_empty())
+                    .ok_or_else(|| "thumbnail not ready".to_string())?;
+                let mut img_resp = agent.get(img_url).call().map_err(|e| e.to_string())?;
+                if !img_resp.status().is_success() {
+                    return Err(format!("image HTTP {}", img_resp.status().as_u16()));
+                }
+                let bytes = img_resp
+                    .body_mut()
+                    .with_config()
+                    .limit(8 * 1024 * 1024)
+                    .read_to_vec()
+                    .map_err(|e| e.to_string())?;
+                if let Some(parent) = disk.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::write(&disk, &bytes);
+                Ok(Arc::new(bytes))
+            })();
+            if let Ok(mut g) = STATES.lock() {
+                g.get_or_insert_with(HashMap::new).insert(key, Some(r));
             }
-            let bytes = img_resp
-                .body_mut()
-                .with_config()
-                .limit(8 * 1024 * 1024)
-                .read_to_vec()
-                .map_err(|e| e.to_string())?;
-            if let Some(parent) = disk.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let _ = std::fs::write(&disk, &bytes);
-            Ok(Arc::new(bytes))
-        })();
-        if let Ok(mut g) = STATES.lock() {
-            g.get_or_insert_with(HashMap::new).insert(key, Some(r));
-        }
-    });
-    Fetch::Pending
+        });
+        Fetch::Pending
+    }
 }
 
 /// MarketplaceService:GetProductInfo's catalog record, non-blocking like
@@ -1510,29 +1810,53 @@ pub fn product_info(id: u64, kind: &str) -> Fetch {
         // the experience's universe; an empty record, as before round 26.
         _ => return Fetch::Ready(Arc::new(b"{}".to_vec())),
     };
-    map.insert(key.clone(), None);
-    std::thread::spawn(move || {
-        let r = (|| {
-            let mut r = rustudio_account::api::agent()
-                .get(&url)
-                .call()
-                .map_err(|e| e.to_string())?;
-            let status = r.status();
-            if !status.is_success() {
-                return Err(format!(
-                    "HTTP {} ({})",
-                    status.as_u16(),
-                    status.canonical_reason().unwrap_or("Error")
-                ));
+    #[cfg(target_arch = "wasm32")]
+    {
+        map.insert(key.clone(), None);
+        drop(g);
+        wasm_bindgen_futures::spawn_local(async move {
+            let r = (async {
+                let resp = rustudio_account::web::web_http::rbx_fetch("GET", &url, None, None, None, None)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if !(200..300).contains(&resp.status) {
+                    return Err(format!("HTTP {}", resp.status));
+                }
+                Ok(Arc::new(resp.bytes))
+            })
+            .await;
+            if let Ok(mut g) = STATES.lock() {
+                g.get_or_insert_with(HashMap::new).insert(key, Some(r));
             }
-            let body = r.body_mut().read_to_string().map_err(|e| e.to_string())?;
-            Ok(Arc::new(body.into_bytes()))
-        })();
-        if let Ok(mut g) = STATES.lock() {
-            g.get_or_insert_with(HashMap::new).insert(key, Some(r));
-        }
-    });
-    Fetch::Pending
+        });
+        Fetch::Pending
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        map.insert(key.clone(), None);
+        std::thread::spawn(move || {
+            let r = (|| {
+                let mut r = rustudio_account::api::agent()
+                    .get(&url)
+                    .call()
+                    .map_err(|e| e.to_string())?;
+                let status = r.status();
+                if !status.is_success() {
+                    return Err(format!(
+                        "HTTP {} ({})",
+                        status.as_u16(),
+                        status.canonical_reason().unwrap_or("Error")
+                    ));
+                }
+                let body = r.body_mut().read_to_string().map_err(|e| e.to_string())?;
+                Ok(Arc::new(body.into_bytes()))
+            })();
+            if let Ok(mut g) = STATES.lock() {
+                g.get_or_insert_with(HashMap::new).insert(key, Some(r));
+            }
+        });
+        Fetch::Pending
+    }
 }
 
 pub fn cache_path(a: AssetRef) -> PathBuf {
@@ -1572,9 +1896,23 @@ impl AssetStore {
         if !matches!(&result,Fetch::Pending){track_fetch(&key,&result);}
         result
     }
+    /// Drops in-memory raw asset bytes so caches can be trimmed under mobile
+    /// memory pressure (re-fetched or read from `studio_vfs` on demand).
+    pub fn trim_memory(&mut self) {
+        self.memory.clear();
+    }
+
     fn fetch_inner(&mut self, a: AssetRef) -> Fetch {
         if let Some(b) = self.memory.get(&a) {
             return Fetch::Ready(b.clone());
+        }
+        if let Some(b) = crate::studio_vfs::read_rbx_asset(a.id) {
+            #[cfg(target_arch = "wasm32")]
+            if crate::rustudio_settings::mobile_ui() {
+                return Fetch::Ready(b);
+            }
+            self.memory.insert(a, b.clone());
+            return Fetch::Ready(b);
         }
         // Downloading: its bytes reach the disk cache only when it's done.
         // (Asked first: every part waiting on it asks again each time any
@@ -1629,44 +1967,62 @@ impl AssetStore {
         // Try the account first when signed in. Unversioned assets can
         // also use anonymous delivery after a non-transient refusal.
         // The check's worker sets SESSION a frame before `set_client` runs.
-        let client = self.client.clone().or_else(session_client);
-        self.pending.insert(a);
-        let tx = self.tx.clone();
-        schedule(Priority::Needed, move || {
-            let result = download_shared(a, || {
-                // (a preload may have cached it while this job queued)
-                if let Ok(bytes) = std::fs::read(cache_path(a)) {
-                    return Ok(bytes);
-                }
-                // Copy the session out so downloads run side by side.
-                let downloader =
-                    client.and_then(|client| Some(client.lock().ok()?.as_ref()?.session.downloader()));
-                let bytes = ASSET_DOWNLOADS
-                    .editor_download(
-                        a.version,
-                        downloader.map(|d| move || d.download_asset_typed(a.id, a.version)),
-                        || public_asset_typed(a.id),
-                    )
-                    .map_err(|error| download_error(a.id, error))?;
-                let path = cache_path(a);
-                if let Some(dir) = path.parent() {
-                    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-                }
-                std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
-                Ok(bytes)
-            })
-            .map(|_| ());
-            content_track(
-                &format!(
-                    "rbxassetid://{}{}",
-                    a.id,
-                    a.version.map(|v| format!("?version={v}")).unwrap_or_default()
-                ),
-                if result.is_ok() { 2 } else { 3 },
+        #[cfg(target_arch = "wasm32")]
+        {
+            let client = self.client.clone().or_else(session_client);
+            self.pending.insert(a);
+            let tx = self.tx.clone();
+            wasm_queue_fetch(
+                a,
+                Priority::Needed,
+                client,
+                Box::new(move |result| {
+                    let _ = tx.send((a, result));
+                }),
             );
-            let _ = tx.send((a, result));
-        });
-        Fetch::Pending
+            return Fetch::Pending;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let client = self.client.clone().or_else(session_client);
+            self.pending.insert(a);
+            let tx = self.tx.clone();
+            schedule(Priority::Needed, move || {
+                let result = download_shared(a, || {
+                    // (a preload may have cached it while this job queued)
+                    if let Ok(bytes) = std::fs::read(cache_path(a)) {
+                        return Ok(bytes);
+                    }
+                    // Copy the session out so downloads run side by side.
+                    let downloader =
+                        client.and_then(|client| Some(client.lock().ok()?.as_ref()?.session.downloader()));
+                    let bytes = ASSET_DOWNLOADS
+                        .editor_download(
+                            a.version,
+                            downloader.map(|d| move || d.download_asset_typed(a.id, a.version)),
+                            || public_asset_typed(a.id),
+                        )
+                        .map_err(|error| download_error(a.id, error))?;
+                    let path = cache_path(a);
+                    if let Some(dir) = path.parent() {
+                        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+                    }
+                    std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
+                    Ok(bytes)
+                })
+                .map(|_| ());
+                content_track(
+                    &format!(
+                        "rbxassetid://{}{}",
+                        a.id,
+                        a.version.map(|v| format!("?version={v}")).unwrap_or_default()
+                    ),
+                    if result.is_ok() { 2 } else { 3 },
+                );
+                let _ = tx.send((a, result));
+            });
+            Fetch::Pending
+        }
     }
 
     /// Finished downloads since last call (callers retry those ids).
@@ -1726,13 +2082,13 @@ impl AssetStore {
     /// has finished (at most `max`), so an asset asked for in one frame is
     /// handed out by the next `poll`, however slow the network or machine.
     pub fn wait_pending(&mut self, max: std::time::Duration) {
-        let until = std::time::Instant::now() + max;
+        let until = crate::time::Instant::now() + max;
         let mut left: HashSet<AssetRef> = self.pending.clone();
         for (a, _) in &self.early {
             left.remove(a);
         }
         while !left.is_empty() {
-            let now = std::time::Instant::now();
+            let now = crate::time::Instant::now();
             if now >= until {
                 break;
             }
@@ -1775,6 +2131,16 @@ impl AssetStore {
     fn content_inner(&mut self, id: &str, doc_dir: Option<&Path>) -> Fetch {
         if let Some(b) = generated(id) {
             return Fetch::Ready(b);
+        }
+        if let Some(b) = crate::studio_vfs::read_uri(id) {
+            return Fetch::Ready(b);
+        }
+        #[cfg(target_arch = "wasm32")]
+        if id.starts_with("rbxasset://") || id.starts_with("rbxlocaltheme://") {
+            if crate::studio_vfs::is_bg_loading() {
+                return Fetch::Pending;
+            }
+            return Fetch::Unavailable(format!("{id}: not in loaded web Studio bundle"));
         }
         if id.starts_with("rbxthumb://") {
             return fetch_rbxthumb(id);
@@ -2005,7 +2371,7 @@ impl MeshCache {
                 if is_skinned {
                     self.skinned.insert(id.to_string());
                 }
-                let t0 = std::time::Instant::now();
+                let t0 = crate::time::Instant::now();
                 let index = upload(&pos, &nrm, &uv, &corner_colors, &planes, &lods);
                 self.uploaded(t0, pos.len() * 40 + corner_colors.len() * 16 + planes.len() * 16);
                 Some(LoadedMesh { index, extent, center })
@@ -2060,7 +2426,7 @@ impl MeshCache {
             return None;
         }
         let index = made.map(|(p, n, uv)| {
-            let t0 = std::time::Instant::now();
+            let t0 = crate::time::Instant::now();
             let index = upload(&p, &n, &uv);
             self.uploaded(t0, p.len() * 32);
             index
@@ -2073,7 +2439,7 @@ impl MeshCache {
         self.upload_ms > crate::mech::MESH_UPLOAD_BUDGET_MS || self.upload_bytes >= crate::mech::MESH_UPLOAD_BUDGET_BYTES
     }
 
-    fn uploaded(&mut self, t0: std::time::Instant, bytes: usize) {
+    fn uploaded(&mut self, t0: crate::time::Instant, bytes: usize) {
         self.upload_ms += t0.elapsed().as_secs_f32() * 1000.0;
         self.upload_bytes += bytes;
     }
@@ -2207,6 +2573,14 @@ pub struct LoadedTexture {
 /// Released pixels kept around for the next composite that shares them.
 const LOOSE_PIXELS_BYTES: usize = 192 << 20;
 
+fn loose_pixels_limit() -> usize {
+    #[cfg(target_arch = "wasm32")]
+    if crate::rustudio_settings::mobile_ui() {
+        return 8 << 20;
+    }
+    LOOSE_PIXELS_BYTES
+}
+
 /// A composite made on the asset workers ([`TextureCache::composite`]):
 /// the image and its sRGB mip chain and, for a SurfaceAppearance, its
 /// emissive mask and packed normal / roughness / metalness map (width,
@@ -2275,6 +2649,14 @@ impl PixelSource {
 /// decode channel, blowing past `WAITING_LIMIT`'s 15 s timeout, spiking host
 /// RAM by 1+ GiB, and thrashing expired decode results in a loop.
 const MAX_INFLIGHT_DECODES: usize = 32;
+
+fn max_inflight_decodes() -> usize {
+    #[cfg(target_arch = "wasm32")]
+    if crate::rustudio_settings::mobile_ui() {
+        return 4;
+    }
+    MAX_INFLIGHT_DECODES
+}
 
 #[derive(Default)]
 pub struct TextureCache {
@@ -2388,7 +2770,7 @@ impl TextureCache {
                 // characters arrived).
                 Fetch::Ready(bytes) if sync_decode() => Some(texture::decode(&bytes).map(|i| (i, None, None))),
                 Fetch::Ready(bytes) => {
-                    if self.decoding.len() + self.decoded.len() >= MAX_INFLIGHT_DECODES {
+                    if self.decoding.len() + self.decoded.len() >= max_inflight_decodes() {
                         self.deferred = true;
                         return None;
                     }
@@ -2414,7 +2796,7 @@ impl TextureCache {
             None => None,
             Some(result) => match result {
                 Ok((img, mips, _waiting)) => {
-                    let t0 = std::time::Instant::now();
+                    let t0 = crate::time::Instant::now();
                     // (the chain holds level 0 too; made in add_texture otherwise)
                     self.upload_bytes += mips.as_ref().map_or(img.pixels.len() * 4 / 3, |m| m.len());
                     let index = crate::texture::with_mips(&img.pixels, mips, || upload(&img, None));
@@ -2479,7 +2861,7 @@ impl TextureCache {
                 self.loose.push_back(id);
                 continue;
             }
-            if self.loose_bytes <= LOOSE_PIXELS_BYTES && age <= 12 {
+            if self.loose_bytes <= loose_pixels_limit() && age <= 12 {
                 self.loose.push_back(id);
                 continue;
             }
@@ -2494,6 +2876,16 @@ impl TextureCache {
         }
     }
 
+    /// Immediately drops all non-pinned CPU pixel copies (called before heavy
+    /// allocations like Play mode startup on mobile browsers).
+    pub fn evict_all_loose(&mut self) {
+        self.pixels.retain(|id, _| self.pinned.contains(id));
+        self.last_wanted.retain(|id, _| self.pinned.contains(id));
+        self.loose.clear();
+        self.loose_set.clear();
+        self.loose_bytes = 0;
+    }
+
     /// The composite is made: the pixels wait a while for another one that
     /// shares them, then go.
     pub fn release_pixels<'a>(&mut self, ids: impl IntoIterator<Item = &'a str>) {
@@ -2502,7 +2894,7 @@ impl TextureCache {
                 self.queue_loose(id);
             }
         }
-        if self.loose_bytes > LOOSE_PIXELS_BYTES {
+        if self.loose_bytes > loose_pixels_limit() {
             self.evict_loose();
         }
     }
@@ -2565,7 +2957,7 @@ impl TextureCache {
                     texture::decode(&bytes).map(|i| (i, None, None))
                 }
                 Fetch::Ready(bytes) => {
-                    if self.decoding.len() + self.decoded.len() >= MAX_INFLIGHT_DECODES {
+                    if self.decoding.len() + self.decoded.len() >= max_inflight_decodes() {
                         self.deferred = true;
                         return None;
                     }
@@ -2582,7 +2974,7 @@ impl TextureCache {
                 self.pixels.insert(id.to_string(), px.clone());
                 if !self.pinned.contains(id) {
                     self.queue_loose(id);
-                    if self.loose_bytes > LOOSE_PIXELS_BYTES {
+                    if self.loose_bytes > loose_pixels_limit() {
                         self.evict_loose();
                     }
                 }
@@ -2665,7 +3057,7 @@ impl TextureCache {
         if self.decoding.contains(id) {
             return false;
         }
-        if self.decoding.len() + self.decoded.len() >= MAX_INFLIGHT_DECODES {
+        if self.decoding.len() + self.decoded.len() >= max_inflight_decodes() {
             return false;
         }
         !asset_ref(id).is_some_and(|a| store.pending.contains(&a))
@@ -2750,7 +3142,7 @@ impl TextureCache {
     }
 
     fn upload_composite(&mut self, mut c: Composite, reuse: Option<u32>, upload: &mut CompositeUpload) -> u32 {
-        let t0 = std::time::Instant::now();
+        let t0 = crate::time::Instant::now();
         self.upload_bytes += c.mips.as_ref().map_or(c.image.pixels.len() * 4 / 3, |m| m.len())
             + c.packed.as_ref().map_or(0, |p| p.2.len())
             + c.mask.as_ref().map_or(0, |m| m.pixels.len());
@@ -4102,8 +4494,12 @@ pub fn mesh_triangles(id: &str) -> Option<Arc<Vec<[Vec3; 3]>>> {
     let bytes: Option<Vec<u8>> =
         generated(id)
             .map(|b| b.to_vec())
+            .or_else(|| crate::studio_vfs::read_uri(id).map(|b| (*b).clone()))
             .or_else(|| match asset_ref(id) {
-                Some(a) => local_asset(a.id).or_else(|| std::fs::read(cache_path(a)).ok()),
+                Some(a) => crate::studio_vfs::read_rbx_asset(a.id)
+                    .map(|b| (*b).clone())
+                    .or_else(|| local_asset(a.id))
+                    .or_else(|| std::fs::read(cache_path(a)).ok()),
                 None => resolve(id, None).and_then(|p| std::fs::read(p).ok()),
             });
     let tris = bytes.and_then(|b| mesh::parse(&b).ok()).map(|m| {

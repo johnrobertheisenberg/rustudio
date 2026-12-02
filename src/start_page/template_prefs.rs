@@ -82,17 +82,37 @@ fn store_dir() -> PathBuf {
 
 impl TemplatePrefs {
     pub fn load() -> TemplatePrefs {
+        #[cfg(target_arch = "wasm32")]
+        {
+            return web_sys::window()
+                .and_then(|w| w.local_storage().ok().flatten())
+                .and_then(|s| s.get_item("rustudio_template_prefs_v1").ok().flatten())
+                .and_then(|t| serde_json::from_str(&t).ok())
+                .unwrap_or_default();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         std::fs::read_to_string(prefs_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
     }
 
     pub fn save(&self) -> Result<(), String> {
-        let f = prefs_file();
-        if let Some(d) = f.parent() {
-            std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+        #[cfg(target_arch = "wasm32")]
+        {
+            if let Some(s) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
+                let text = serde_json::to_string(self).map_err(|e| e.to_string())?;
+                let _ = s.set_item("rustudio_template_prefs_v1", &text);
+            }
+            return Ok(());
         }
-        let tmp = f.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_string_pretty(self).map_err(|e| e.to_string())?).map_err(|e| format!("{}: {e}", tmp.display()))?;
-        std::fs::rename(&tmp, &f).map_err(|e| format!("{}: {e}", f.display()))
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let f = prefs_file();
+            if let Some(d) = f.parent() {
+                std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+            }
+            let tmp = f.with_extension("json.tmp");
+            std::fs::write(&tmp, serde_json::to_string_pretty(self).map_err(|e| e.to_string())?).map_err(|e| format!("{}: {e}", tmp.display()))?;
+            std::fs::rename(&tmp, &f).map_err(|e| format!("{}: {e}", f.display()))
+        }
     }
 
     pub fn is_hidden(&self, e: &Entry) -> bool {
@@ -147,7 +167,7 @@ impl TemplatePrefs {
     pub fn add(&mut self, source: &Path) -> Result<String, String> {
         check_place(source)?;
         let ext = source.extension().and_then(|e| e.to_str()).unwrap_or("rbxl").to_lowercase();
-        let id = format!("{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0));
+        let id = format!("{:x}", rustudio_core::time::SystemTime::now().duration_since(rustudio_core::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0));
         let dir = store_dir();
         std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let file = dir.join(format!("{id}.{ext}"));
@@ -187,7 +207,7 @@ impl TemplatePrefs {
         let img = img.crop_imm((img.width() - side) / 2, (img.height() - side) / 2, side, side).thumbnail(256, 256);
         let c = self.custom_mut(key).ok_or("that template is gone")?;
         // A new name each time: the page keys its texture by path.
-        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+        let stamp = rustudio_core::time::SystemTime::now().duration_since(rustudio_core::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
         let out = store_dir().join(format!("{}-thumb-{stamp:x}.png", c.id));
         img.save(&out).map_err(|e| format!("{}: {e}", out.display()))?;
         if let Some(old) = c.thumb.replace(out.clone()) {
@@ -246,7 +266,7 @@ pub fn save_preview(id: &str, w: u32, h: u32, rgba: Vec<u8>) -> Result<Option<Pa
     }
     let dir = store_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let stamp = rustudio_core::time::SystemTime::now().duration_since(rustudio_core::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
     let out = dir.join(format!("{id}-preview-{stamp:x}.png"));
     image::DynamicImage::ImageRgba8(small).to_rgb8().save(&out).map_err(|e| format!("{}: {e}", out.display()))?;
     Ok(Some(out))
