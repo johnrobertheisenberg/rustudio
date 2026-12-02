@@ -90,11 +90,10 @@ pub mod project;
 pub mod project_config;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod project_export;
-<<<<<<< HEAD
-mod mesh_export;
-=======
 #[cfg(not(target_arch = "wasm32"))]
->>>>>>> upstream/main
+mod mesh_export;
+
+#[cfg(not(target_arch = "wasm32"))]
 pub mod project_ui;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod project_sync;
