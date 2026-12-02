@@ -10,8 +10,13 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   wasm-check:
+    timeout-minutes: 15
     runs-on: ubuntu-latest
     continue-on-error: true
     steps:
@@ -37,11 +42,13 @@ jobs:
         run: WASI_SDK_PATH="$HOME/.local/wasi-sdk" cargo check -p rustudio-web --target wasm32-unknown-unknown --locked
       - name: Guard against wasm32 runtime panics
         run: python3 tools/web/check-wasm-panics.py
-      - name: Test Team Create UDP relay hardening
+      - name: Test Team Create UDP & Web MCP relays
         run: |
           node --check scripts/serve-web.mjs
           node --check scripts/tc-udp-relay.mjs
+          node --check scripts/mcp-relay.mjs
           node --test scripts/tc-udp-relay.test.mjs
+          node --test scripts/mcp-relay.test.mjs
       - name: Test Cloudflare Worker proxy
         working-directory: proxy
         run: npm test

@@ -67,9 +67,9 @@ pub mod fidelity;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod engine_tables;
 pub mod icons;
+pub mod drafts_panel;
 pub mod live_drafts;
 pub mod live_sync;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod mcp;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod file_sync;
@@ -82,6 +82,7 @@ pub mod props_layout;
 pub mod prop_slider;
 pub mod color_editors;
 pub mod number_sequence_editor;
+pub mod color_sequence_editor;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod plugin_host;
 #[cfg(not(target_arch = "wasm32"))]
@@ -100,6 +101,7 @@ pub mod project_sync;
 pub mod properties;
 pub mod save_to_roblox;
 pub mod script_editor;
+pub mod shortcuts;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod selftest;
 pub mod terrain_editor;
@@ -131,7 +133,7 @@ pub mod plugin_host {
 #[cfg(target_arch = "wasm32")]
 pub use wasm_stubs::{
     asset_manager, char_builder, cloud_ui, collaborate_ui, file_sync, frame_watchdog, game_settings_ui,
-    hypr, mcp, native_loop, plugin_store, project,
+    hypr, native_loop, plugin_store, project,
     project_config, project_export, project_sync, project_ui, selftest, studio_hooks,
     toolbox, ui_shots, update,
 };
@@ -534,7 +536,7 @@ pub fn run() -> eframe::Result<()> {
     restore_parent_fds();
     rustudio_core::diagnostics::init();
     log::info!(
-        "RusTudio {} ({}) on {}/{}",
+        "Rustudio {} ({}) on {}/{}",
         env!("CARGO_PKG_VERSION"),
         option_env!("RUSTUDIO_GIT_SHA")
             .or(option_env!("RUSTUDIO_GIT"))

@@ -140,7 +140,7 @@ pub fn collaborator_camera_draws(xf: Xform, color: [f32; 3]) -> [AdornDraw; 3] {
 /// A shaft and a cone head for one attachment axis, pointing along `dir`
 /// from `pos`. The shaft passes through the attachment (the widget's arrows
 /// start behind the sphere) and the cone sits at its far end.
-fn attachment_arrow_draws(pos: Vec3, dir: Vec3, color: [f32; 3]) -> [AdornDraw; 2] {
+fn attachment_arrow_draws(pos: Vec3, dir: Vec3, color: [f32; 3], on_top: bool) -> [AdornDraw; 2] {
     let r = ATTACHMENT_SPHERE_RADIUS;
     let dir = dir.normalize_or_zero();
     let dir = if dir == Vec3::ZERO { Vec3::X } else { dir };
@@ -159,14 +159,14 @@ fn attachment_arrow_draws(pos: Vec3, dir: Vec3, color: [f32; 3]) -> [AdornDraw; 
             scale: Vec3::new(shaft_half, shaft_radius, shaft_radius),
             shape: AdornShape::Cylinder,
             color: col,
-            always_on_top: true,
+            always_on_top: on_top,
         },
         AdornDraw {
             xf: Xform { pos: pos + dir * head_base, rot: basis },
             scale: Vec3::new(head_len, head_radius, head_radius),
             shape: AdornShape::Cone,
             color: col,
-            always_on_top: true,
+            always_on_top: on_top,
         },
     ]
 }
@@ -194,9 +194,954 @@ pub fn attachment_sphere_draw(xf: Xform) -> AdornDraw {
 /// still visible. The arrows draw first and the sphere last, so the sphere
 /// hides the shafts where they pass through it.
 pub fn attachment_gizmo_draws(xf: Xform) -> [AdornDraw; 5] {
-    let axis = attachment_arrow_draws(xf.pos, xf.rot.x_axis, ATTACHMENT_AXIS_COLOR);
-    let secondary = attachment_arrow_draws(xf.pos, xf.rot.y_axis, ATTACHMENT_SECONDARY_COLOR);
+    let axis = attachment_arrow_draws(xf.pos, xf.rot.x_axis, ATTACHMENT_AXIS_COLOR, true);
+    let secondary = attachment_arrow_draws(xf.pos, xf.rot.y_axis, ATTACHMENT_SECONDARY_COLOR, true);
     [axis[0], axis[1], secondary[0], secondary[1], attachment_sphere_draw(xf)]
+}
+
+/// Convert a Roblox `BrickColor` numeric code to display-space `[r, g, b]` in `0.0..=1.0`.
+/// Unknown codes fall back to Medium stone grey (`194`).
+pub fn brick_color_rgb(code: i32) -> [f32; 3] {
+    let rgb = u16::try_from(code)
+        .ok()
+        .and_then(rbx_dom_weak::types::BrickColor::from_number)
+        .map(crate::scene::brick_rgb)
+        .unwrap_or([163, 162, 165]);
+    [rgb[0] as f32 / 255.0, rgb[1] as f32 / 255.0, rgb[2] as f32 / 255.0]
+}
+
+/// Pure-data visualization parameters for [`constraint_gizmo_draws`],
+/// populated by the viewport from a constraint instance's properties.
+#[derive(Clone, Copy, Debug)]
+pub struct ConstraintVizParams {
+    /// `Enabled` property (disabled constraints render dimmer).
+    pub enabled: bool,
+    /// `Visible` property (for `Rod`/`Rope`/`Spring`/`TorsionSpring` whose solid
+    /// strips are rendered by `effects_constraints`).
+    pub visible: bool,
+    /// Primary radius (`Radius` on Hinge / BallSocket / Universal / Spring / TorsionSpring).
+    pub radius: f32,
+    /// Primary size (`Size` on Prismatic / Cylindrical / PlaneConstraint).
+    pub size: f32,
+    /// Visual thickness (`Thickness` on Rod / Rope / Spring).
+    pub thickness: f32,
+    /// `LimitsEnabled`.
+    pub limits_enabled: bool,
+    /// Lower limit: `LowerAngle` (deg) for Hinge/Cylindrical, `LowerLimit` (studs)
+    /// for Prismatic/Cylindrical, `MinLength` (studs) for Spring.
+    pub lower_limit: f32,
+    /// Upper limit: `UpperAngle` (deg) for Hinge/BallSocket/Cylindrical, `UpperLimit`
+    /// (studs) for Prismatic/Cylindrical, `MaxAngle` (deg) for Universal/TorsionSpring,
+    /// `MaxLength` (studs) for Spring.
+    pub upper_limit: f32,
+    /// `TwistLimitsEnabled` on `BallSocketConstraint`.
+    pub twist_limits_enabled: bool,
+    /// `TwistLowerAngle` (deg) on `BallSocketConstraint`.
+    pub twist_lower_angle: f32,
+    /// `TwistUpperAngle` (deg) on `BallSocketConstraint`.
+    pub twist_upper_angle: f32,
+    /// `LimitAngle0` (deg) on `RodConstraint`.
+    pub limit_angle0: f32,
+    /// `LimitAngle1` (deg) on `RodConstraint`.
+    pub limit_angle1: f32,
+    /// `ActuatorType` enum raw value: `0 = None`, `1 = Motor`, `2 = Servo`.
+    pub actuator_type: u32,
+    /// `AngularActuatorType` on `CylindricalConstraint`: `0 = None`, `1 = Motor`, `2 = Servo`.
+    pub angular_actuator_type: u32,
+    /// `InclinationAngle` (deg) on `CylindricalConstraint`.
+    pub inclination_angle: f32,
+    /// `RotationAxisVisible` on `CylindricalConstraint`.
+    pub rotation_axis_visible: bool,
+    /// `Coils` on `SpringConstraint` / `TorsionSpringConstraint`.
+    pub coils: f32,
+    /// `Length` (`Rod`/`Rope`) or `FreeLength` (`Spring`).
+    pub length: f32,
+    /// World-space directional vector for mover constraints (`VectorForce.Force`,
+    /// `Torque.Torque`, `LinearVelocity.VectorVelocity`, `AngularVelocity.AngularVelocity`).
+    pub vector: Vec3,
+    /// Optional world-space target point (`AlignPosition.Position`,
+    /// `AlignOrientation.LookAtPosition`).
+    pub target_pos: Option<Vec3>,
+    /// Scalar magnitude for `LineForce.Magnitude` or `LinearVelocity.LineVelocity`.
+    pub magnitude: f32,
+}
+
+impl Default for ConstraintVizParams {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            visible: false,
+            radius: 0.15,
+            size: 0.15,
+            thickness: 0.1,
+            limits_enabled: false,
+            lower_limit: 0.0,
+            upper_limit: 45.0,
+            twist_limits_enabled: false,
+            twist_lower_angle: -45.0,
+            twist_upper_angle: 45.0,
+            limit_angle0: 90.0,
+            limit_angle1: 90.0,
+            actuator_type: 0,
+            angular_actuator_type: 0,
+            inclination_angle: 0.0,
+            rotation_axis_visible: false,
+            coils: 3.0,
+            length: 5.0,
+            vector: Vec3::ZERO,
+            target_pos: None,
+            magnitude: 0.0,
+        }
+    }
+}
+
+#[inline]
+fn rgba(rgb: [f32; 3], a: f32) -> [f32; 4] {
+    [rgb[0], rgb[1], rgb[2], a]
+}
+
+#[inline]
+fn lighten(rgb: [f32; 3], t: f32) -> [f32; 3] {
+    [
+        rgb[0] + (1.0 - rgb[0]) * t,
+        rgb[1] + (1.0 - rgb[1]) * t,
+        rgb[2] + (1.0 - rgb[2]) * t,
+    ]
+}
+
+fn perp_dir(preferred: Vec3, axis: Vec3) -> Vec3 {
+    let p = preferred - axis * preferred.dot(axis);
+    if p.length_squared() > 1e-6 {
+        p.normalize()
+    } else {
+        axis.any_orthonormal_vector()
+    }
+}
+
+fn sphere_draw(pos: Vec3, radius: f32, color: [f32; 4], on_top: bool) -> AdornDraw {
+    AdornDraw {
+        xf: Xform { pos, rot: Mat3::IDENTITY },
+        scale: Vec3::splat(radius.max(1e-3)),
+        shape: AdornShape::Sphere,
+        color,
+        always_on_top: on_top,
+    }
+}
+
+fn segment_draw(a: Vec3, b: Vec3, radius: f32, color: [f32; 4], on_top: bool) -> Option<AdornDraw> {
+    let delta = b - a;
+    let len = delta.length();
+    if len < 1e-5 {
+        return None;
+    }
+    let r = radius.max(1e-3);
+    Some(AdornDraw {
+        xf: Xform { pos: (a + b) * 0.5, rot: ray_basis(delta / len) },
+        scale: Vec3::new(len * 0.5, r, r),
+        shape: AdornShape::Cylinder,
+        color,
+        always_on_top: on_top,
+    })
+}
+
+fn cylinder_axis_draw(center: Vec3, axis: Vec3, half_len: f32, radius: f32, color: [f32; 4], on_top: bool) -> AdornDraw {
+    let dir = axis.normalize_or(Vec3::X);
+    let r = radius.max(1e-3);
+    AdornDraw {
+        xf: Xform { pos: center, rot: ray_basis(dir) },
+        scale: Vec3::new(half_len.max(1e-3), r, r),
+        shape: AdornShape::Cylinder,
+        color,
+        always_on_top: on_top,
+    }
+}
+
+fn cone_draw(base: Vec3, dir: Vec3, height: f32, radius: f32, color: [f32; 4], on_top: bool) -> AdornDraw {
+    let dir = dir.normalize_or(Vec3::X);
+    let r = radius.max(1e-3);
+    AdornDraw {
+        xf: Xform { pos: base, rot: ray_basis(dir) },
+        scale: Vec3::new(height.max(1e-3), r, r),
+        shape: AdornShape::Cone,
+        color,
+        always_on_top: on_top,
+    }
+}
+
+fn arrow_draws(origin: Vec3, dir: Vec3, length: f32, shaft_r: f32, color: [f32; 4], on_top: bool, out: &mut Vec<AdornDraw>) {
+    let dir = dir.normalize_or_zero();
+    if dir == Vec3::ZERO || length < 1e-4 {
+        return;
+    }
+    let head_len = (length * 0.28).clamp(0.08, 0.45).min(length * 0.65);
+    let shaft_len = (length - head_len).max(0.0);
+    let head_base = origin + dir * shaft_len;
+    if shaft_len > 1e-4 {
+        if let Some(seg) = segment_draw(origin, head_base, shaft_r, color, on_top) {
+            out.push(seg);
+        }
+    }
+    out.push(cone_draw(head_base, dir, head_len, (shaft_r * 2.5).max(0.04), color, on_top));
+}
+
+fn double_arrow_draws(origin: Vec3, dir: Vec3, length: f32, shaft_r: f32, color: [f32; 4], on_top: bool, out: &mut Vec<AdornDraw>) {
+    let dir = dir.normalize_or_zero();
+    if dir == Vec3::ZERO || length < 1e-4 {
+        return;
+    }
+    let head_len = (length * 0.22).clamp(0.08, 0.36).min(length * 0.35);
+    let head_r = (shaft_r * 2.5).max(0.04);
+    let base1 = origin + dir * (length - head_len * 2.0).max(0.0);
+    let base2 = origin + dir * (length - head_len).max(0.0);
+    if let Some(seg) = segment_draw(origin, base1, shaft_r, color, on_top) {
+        out.push(seg);
+    }
+    out.push(cone_draw(base1, dir, head_len, head_r, color, on_top));
+    out.push(cone_draw(base2, dir, head_len, head_r, color, on_top));
+}
+
+fn dashed_segment_draws(
+    a: Vec3,
+    b: Vec3,
+    radius: f32,
+    dash_len: f32,
+    gap_len: f32,
+    color: [f32; 4],
+    on_top: bool,
+    out: &mut Vec<AdornDraw>,
+) {
+    let delta = b - a;
+    let dist = delta.length();
+    if dist < 1e-4 {
+        return;
+    }
+    let dir = delta / dist;
+    let period = (dash_len + gap_len).max(0.05);
+    let count = ((dist / period).ceil() as usize).clamp(1, 24);
+    let step = dist / count as f32;
+    let dash = (step * (dash_len / period)).min(step * 0.85);
+    for i in 0..count {
+        let t0 = i as f32 * step;
+        let t1 = (t0 + dash).min(dist);
+        if let Some(seg) = segment_draw(a + dir * t0, a + dir * t1, radius, color, on_top) {
+            out.push(seg);
+        }
+    }
+}
+
+fn limit_cone_draws(apex: Vec3, dir: Vec3, angle_deg: f32, slant_len: f32, color: [f32; 4], on_top: bool, out: &mut Vec<AdornDraw>) {
+    let dir = dir.normalize_or_zero();
+    if dir == Vec3::ZERO || !angle_deg.is_finite() {
+        return;
+    }
+    let deg = angle_deg.clamp(0.5, 179.0);
+    if deg <= 88.0 {
+        let rad = deg.to_radians();
+        let h = (slant_len * rad.cos()).max(0.02);
+        let r = (slant_len * rad.sin()).max(0.02);
+        // Unit cone has base at x=0 and tip at x=1; orient along -dir from
+        // `apex + dir * h` so its apex sits at `apex` and opens along +dir.
+        out.push(cone_draw(apex + dir * h, -dir, h, r, color, on_top));
+    } else {
+        out.push(cylinder_axis_draw(apex, dir, 0.015, slant_len.max(0.1), color, on_top));
+        if deg < 177.0 {
+            let back_rad = (180.0 - deg).to_radians();
+            let h = (slant_len * back_rad.cos()).max(0.02);
+            let r = (slant_len * back_rad.sin()).max(0.02);
+            let mut back_col = color;
+            back_col[3] *= 0.65;
+            out.push(cone_draw(apex - dir * h, dir, h, r, back_col, on_top));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn arc_ticks_draws(
+    center: Vec3,
+    axis: Vec3,
+    zero_dir: Vec3,
+    lower_deg: f32,
+    upper_deg: f32,
+    radius: f32,
+    tube_r: f32,
+    color: [f32; 4],
+    on_top: bool,
+    out: &mut Vec<AdornDraw>,
+) {
+    let axis = axis.normalize_or_zero();
+    if axis == Vec3::ZERO || !lower_deg.is_finite() || !upper_deg.is_finite() {
+        return;
+    }
+    let zero = perp_dir(zero_dir, axis);
+    let lo = lower_deg.clamp(-360.0, 360.0);
+    let hi = upper_deg.clamp(-360.0, 360.0);
+    let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+    let point_at = |deg: f32| center + (Mat3::from_axis_angle(axis, deg.to_radians()) * zero) * radius;
+    let p_lo = point_at(lo);
+    let p_hi = point_at(hi);
+    if let Some(s) = segment_draw(center, p_lo, tube_r, color, on_top) {
+        out.push(s);
+    }
+    if let Some(s) = segment_draw(center, p_hi, tube_r, color, on_top) {
+        out.push(s);
+    }
+    let span = (hi - lo).abs();
+    if span > 1.0 {
+        let segs = ((span / 15.0).ceil() as usize).clamp(2, 24);
+        let mut prev = p_lo;
+        for i in 1..=segs {
+            let deg = lo + (hi - lo) * (i as f32 / segs as f32);
+            let cur = point_at(deg);
+            if let Some(s) = segment_draw(prev, cur, tube_r * 0.85, color, on_top) {
+                out.push(s);
+            }
+            prev = cur;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rotational_actuator_draws(
+    center: Vec3,
+    axis: Vec3,
+    ref_dir: Vec3,
+    radius: f32,
+    actuator_type: u32,
+    alpha: f32,
+    on_top: bool,
+    out: &mut Vec<AdornDraw>,
+) {
+    if actuator_type == 0 {
+        return;
+    }
+    let axis = axis.normalize_or(Vec3::X);
+    let zero = perp_dir(ref_dir, axis);
+    let col = if actuator_type == 2 {
+        rgba([0.20, 0.85, 1.0], alpha)
+    } else {
+        rgba([1.0, 0.85, 0.15], alpha)
+    };
+    let tube_r = (radius * 0.08).clamp(0.025, 0.06);
+    let arc_deg = 120.0_f32;
+    let segs = 6usize;
+    let pt = |deg: f32| center + (Mat3::from_axis_angle(axis, deg.to_radians()) * zero) * radius;
+    let mut prev = pt(0.0);
+    for i in 1..=segs {
+        let cur = pt(arc_deg * (i as f32 / segs as f32));
+        if let Some(s) = segment_draw(prev, cur, tube_r, col, on_top) {
+            out.push(s);
+        }
+        prev = cur;
+    }
+    let end_rad = (Mat3::from_axis_angle(axis, arc_deg.to_radians()) * zero).normalize_or(zero);
+    let tangent = axis.cross(end_rad).normalize_or(zero);
+    out.push(cone_draw(
+        prev,
+        tangent,
+        (radius * 0.38).clamp(0.12, 0.35),
+        (tube_r * 2.5).max(0.055),
+        col,
+        on_top,
+    ));
+}
+
+fn scaled_arrow_len(mag: f32) -> f32 {
+    if !mag.is_finite() || mag.abs() < 1e-4 {
+        1.2
+    } else {
+        (0.65 + (1.0 + mag.abs()).ln() * 0.45).clamp(0.65, 4.0)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prismatic_rail_draws(
+    xf0: Xform,
+    xf1: Option<Xform>,
+    details: &ConstraintVizParams,
+    base_col: [f32; 4],
+    soft_col: [f32; 4],
+    accent_col: [f32; 4],
+    base_alpha: f32,
+    on_top: bool,
+    out: &mut Vec<AdornDraw>,
+) {
+    let ax0 = xf0.rot.x_axis.normalize_or(Vec3::X);
+    let s = details.size.clamp(0.05, 1.5);
+    let (mut lo, mut hi) = if details.limits_enabled && details.upper_limit >= details.lower_limit {
+        (details.lower_limit.clamp(-50.0, 50.0), details.upper_limit.clamp(-50.0, 50.0))
+    } else if let Some(x1) = xf1 {
+        let proj = (x1.pos - xf0.pos).dot(ax0).clamp(-50.0, 50.0);
+        (proj.min(-0.6), proj.max(0.6))
+    } else {
+        (-0.8, 0.8)
+    };
+    if (hi - lo).abs() < 0.2 {
+        let mid = (lo + hi) * 0.5;
+        lo = mid - 0.4;
+        hi = mid + 0.4;
+    }
+    if let Some(rail) = segment_draw(xf0.pos + ax0 * lo, xf0.pos + ax0 * hi, (s * 0.42).max(0.04), base_col, on_top) {
+        out.push(rail);
+    }
+    out.push(cylinder_axis_draw(xf0.pos, ax0, (s * 0.9).max(0.14), (s * 0.95).max(0.11), accent_col, on_top));
+    if let Some(x1) = xf1 {
+        let on_rail = xf0.pos + ax0 * (x1.pos - xf0.pos).dot(ax0);
+        out.push(cylinder_axis_draw(x1.pos, ax0, (s * 0.75).max(0.11), (s * 0.78).max(0.09), soft_col, on_top));
+        if x1.pos.distance(on_rail) > 0.02 {
+            if let Some(seg) = segment_draw(on_rail, x1.pos, 0.025, soft_col, on_top) {
+                out.push(seg);
+            }
+        }
+    }
+    if details.limits_enabled {
+        let disc_r = (s * 1.8).max(0.26);
+        out.push(cylinder_axis_draw(xf0.pos + ax0 * lo, ax0, 0.03, disc_r, accent_col, on_top));
+        out.push(cylinder_axis_draw(xf0.pos + ax0 * hi, ax0, 0.03, disc_r, accent_col, on_top));
+    }
+    if details.actuator_type != 0 {
+        let act_col = if details.actuator_type == 2 {
+            rgba([0.20, 0.85, 1.0], base_alpha)
+        } else {
+            rgba([1.0, 0.85, 0.15], base_alpha)
+        };
+        let off = perp_dir(xf0.rot.y_axis, ax0) * (s * 1.45 + 0.16);
+        arrow_draws(xf0.pos + off, ax0, (s * 4.0).clamp(0.7, 1.6), (s * 0.25).clamp(0.03, 0.07), act_col, on_top, out);
+    }
+}
+
+/// Build the 3D adornment draws for a `Bone` at world transform `bone_xf`,
+/// with tapered octahedral bone prisms pointing to each child `Bone` position.
+///
+/// Highlights in cyan/mint with local `Axis`/`SecondaryAxis` arrows when selected;
+/// soft blue-green otherwise.
+pub fn bone_gizmo_draws(bone_xf: Xform, child_positions: &[Vec3], selected: bool, on_top: bool) -> Vec<AdornDraw> {
+    let mut out = Vec::with_capacity(1 + child_positions.len() * 2 + if selected { 4 } else { 0 });
+    let (body_rgb, alpha, joint_r) = if selected {
+        ([0.20, 0.96, 0.84], 0.88, 0.17)
+    } else {
+        ([0.34, 0.72, 0.76], 0.68, 0.13)
+    };
+    let body_col = rgba(body_rgb, alpha * 0.82);
+    let joint_col = rgba(lighten(body_rgb, 0.18), alpha);
+
+    for &child_pos in child_positions {
+        let delta = child_pos - bone_xf.pos;
+        let dist = delta.length();
+        if dist < 1e-4 {
+            continue;
+        }
+        let dir = delta / dist;
+        let split = (dist * 0.16).min(0.25);
+        let collar = bone_xf.pos + dir * split;
+        let collar_r = (dist * 0.085).clamp(0.055, 0.22);
+        out.push(cone_draw(collar, -dir, split, collar_r, body_col, on_top));
+        out.push(cone_draw(collar, dir, (dist - split).max(1e-3), collar_r, body_col, on_top));
+    }
+
+    if selected {
+        out.extend(attachment_arrow_draws(bone_xf.pos, bone_xf.rot.x_axis, ATTACHMENT_AXIS_COLOR, on_top));
+        out.extend(attachment_arrow_draws(bone_xf.pos, bone_xf.rot.y_axis, ATTACHMENT_SECONDARY_COLOR, on_top));
+    }
+
+    out.push(sphere_draw(bone_xf.pos, joint_r, joint_col, on_top));
+    out
+}
+
+/// Build the 3D adornment draws for `Show Welds` (`Alt+W`) between `p0` and `p1`.
+///
+/// Active welds render in Studio green (`[0.18, 0.85, 0.32]`), disabled welds
+/// in muted grey (`[0.55, 0.55, 0.58]`), with endpoint dots, a link cylinder,
+/// and a midpoint marker (plus a collar disc for `RigidConstraint`).
+pub fn weld_gizmo_draws(p0: Vec3, p1: Vec3, active: bool, is_rigid_constraint: bool, on_top: bool) -> Vec<AdornDraw> {
+    let mut out = Vec::with_capacity(5);
+    let (rgb, alpha) = if active {
+        if is_rigid_constraint {
+            ([0.16, 0.86, 0.52], 0.86)
+        } else {
+            ([0.18, 0.85, 0.32], 0.85)
+        }
+    } else {
+        ([0.55, 0.55, 0.58], 0.55)
+    };
+    let line_col = rgba(rgb, alpha);
+    let dot_col = rgba(lighten(rgb, 0.15), (alpha + 0.08).min(1.0));
+    let mid = (p0 + p1) * 0.5;
+    let delta = p1 - p0;
+    let dist = delta.length();
+
+    if let Some(seg) = segment_draw(p0, p1, 0.038, line_col, on_top) {
+        out.push(seg);
+    }
+    if is_rigid_constraint && dist > 0.15 {
+        out.push(cylinder_axis_draw(mid, delta / dist, 0.045, 0.13, dot_col, on_top));
+    }
+    out.push(sphere_draw(p0, 0.10, dot_col, on_top));
+    if dist > 1e-3 {
+        out.push(sphere_draw(p1, 0.10, dot_col, on_top));
+    }
+    out.push(sphere_draw(mid, 0.135, line_col, on_top));
+    out
+}
+
+/// Build Studio-accurate 3D adornment draws for any Roblox mechanical, rigid,
+/// collision, or mover constraint class.
+pub fn constraint_gizmo_draws(
+    class: &str,
+    xf0: Xform,
+    xf1: Option<Xform>,
+    color: [f32; 3],
+    details: &ConstraintVizParams,
+    show_details: bool,
+    on_top: bool,
+) -> Vec<AdornDraw> {
+    let mut out = Vec::new();
+    let base_alpha = if details.enabled { 0.85 } else { 0.42 };
+    let base_col = rgba(color, base_alpha);
+    let soft_col = rgba(color, base_alpha * 0.55);
+    let cone_col = rgba(color, if details.enabled { 0.30 } else { 0.16 });
+    let accent_col = rgba(lighten(color, 0.35), (base_alpha + 0.08).min(1.0));
+
+    match class {
+        "HingeConstraint" => {
+            let ax0 = xf0.rot.x_axis.normalize_or(Vec3::X);
+            let r = details.radius.clamp(0.05, 2.0);
+            let half_len = (r * 2.4).max(0.42);
+            out.push(cylinder_axis_draw(xf0.pos, ax0, half_len, r, base_col, on_top));
+            if let Some(x1) = xf1 {
+                let ax1 = x1.rot.x_axis.normalize_or(Vec3::X);
+                if x1.pos.distance(xf0.pos) > 0.02 || ax0.dot(ax1) < 0.999 {
+                    out.push(cylinder_axis_draw(x1.pos, ax1, half_len * 0.85, r * 0.78, soft_col, on_top));
+                }
+                if x1.pos.distance(xf0.pos) > 0.02 {
+                    if let Some(s) = segment_draw(xf0.pos, x1.pos, (r * 0.25).clamp(0.022, 0.07), soft_col, on_top) {
+                        out.push(s);
+                    }
+                }
+            }
+            if details.limits_enabled {
+                let arc_r = (r * 3.0).max(0.75);
+                arc_ticks_draws(
+                    xf0.pos,
+                    ax0,
+                    xf0.rot.y_axis,
+                    details.lower_limit,
+                    details.upper_limit,
+                    arc_r,
+                    (r * 0.18).clamp(0.025, 0.07),
+                    accent_col,
+                    on_top,
+                    &mut out,
+                );
+                if let Some(x1) = xf1 {
+                    let cur = perp_dir(x1.rot.y_axis, ax0);
+                    if let Some(s) = segment_draw(
+                        xf0.pos,
+                        xf0.pos + cur * (arc_r * 0.92),
+                        (r * 0.16).clamp(0.022, 0.06),
+                        rgba([1.0, 0.55, 0.12], base_alpha),
+                        on_top,
+                    ) {
+                        out.push(s);
+                    }
+                }
+            }
+            rotational_actuator_draws(
+                xf0.pos,
+                ax0,
+                xf0.rot.y_axis,
+                (r * 1.9).max(0.45),
+                details.actuator_type,
+                base_alpha,
+                on_top,
+                &mut out,
+            );
+        }
+
+        "BallSocketConstraint" => {
+            let ax0 = xf0.rot.x_axis.normalize_or(Vec3::X);
+            let r = details.radius.clamp(0.06, 2.0);
+            if details.limits_enabled {
+                let slant = (r * 5.0).max(1.15);
+                limit_cone_draws(xf0.pos, ax0, details.upper_limit, slant, cone_col, on_top, &mut out);
+                let swing_ax = xf1.map(|x| x.rot.x_axis.normalize_or(ax0)).unwrap_or(ax0);
+                if let Some(s) = segment_draw(
+                    xf0.pos,
+                    xf0.pos + swing_ax * slant,
+                    (r * 0.16).clamp(0.025, 0.06),
+                    accent_col,
+                    on_top,
+                ) {
+                    out.push(s);
+                }
+            }
+            if details.twist_limits_enabled {
+                let twist_r = (r * 3.2).max(0.65);
+                let twist_col = rgba([1.0, 0.58, 0.18], base_alpha);
+                arc_ticks_draws(
+                    xf0.pos,
+                    ax0,
+                    xf0.rot.y_axis,
+                    details.twist_lower_angle,
+                    details.twist_upper_angle,
+                    twist_r,
+                    (r * 0.15).clamp(0.022, 0.055),
+                    twist_col,
+                    on_top,
+                    &mut out,
+                );
+                let twist_dir = perp_dir(xf0.rot.y_axis, ax0);
+                if let Some(s) = segment_draw(
+                    xf0.pos,
+                    xf0.pos + twist_dir * twist_r,
+                    (r * 0.18).clamp(0.025, 0.06),
+                    accent_col,
+                    on_top,
+                ) {
+                    out.push(s);
+                }
+            }
+            out.push(sphere_draw(xf0.pos, r, base_col, on_top));
+            if let Some(x1) = xf1 {
+                if x1.pos.distance(xf0.pos) > 0.02 {
+                    if let Some(s) = segment_draw(xf0.pos, x1.pos, (r * 0.22).clamp(0.025, 0.07), soft_col, on_top) {
+                        out.push(s);
+                    }
+                    out.push(sphere_draw(x1.pos, r * 0.72, soft_col, on_top));
+                }
+            }
+        }
+
+        "PrismaticConstraint" | "SlidingBallConstraint" => {
+            prismatic_rail_draws(xf0, xf1, details, base_col, soft_col, accent_col, base_alpha, on_top, &mut out);
+        }
+
+        "CylindricalConstraint" => {
+            prismatic_rail_draws(xf0, xf1, details, base_col, soft_col, accent_col, base_alpha, on_top, &mut out);
+            let ax0 = xf0.rot.x_axis.normalize_or(Vec3::X);
+            let z0 = xf0.rot.z_axis.normalize_or(Vec3::Z);
+            let s = details.size.clamp(0.05, 1.5);
+            let rot_ax = (Mat3::from_axis_angle(z0, details.inclination_angle.to_radians()) * ax0).normalize_or(ax0);
+            let collar_pos = xf1.map(|x| x.pos).unwrap_or(xf0.pos);
+            out.push(cylinder_axis_draw(collar_pos, rot_ax, (s * 1.35).max(0.24), (s * 1.25).max(0.18), cone_col, on_top));
+            if details.rotation_axis_visible || show_details {
+                arrow_draws(
+                    collar_pos - rot_ax * (s * 2.0).max(0.35),
+                    rot_ax,
+                    (s * 4.5).max(0.95),
+                    (s * 0.22).clamp(0.025, 0.06),
+                    accent_col,
+                    on_top,
+                    &mut out,
+                );
+            }
+            rotational_actuator_draws(
+                collar_pos,
+                rot_ax,
+                xf0.rot.y_axis,
+                (s * 2.1).max(0.45),
+                details.angular_actuator_type,
+                base_alpha,
+                on_top,
+                &mut out,
+            );
+        }
+
+        "UniversalConstraint" => {
+            let r = details.radius.clamp(0.06, 1.5);
+            let bar_half = (r * 3.2).max(0.55);
+            let bar_r = (r * 0.35).max(0.04);
+            if details.limits_enabled {
+                limit_cone_draws(xf0.pos, xf0.rot.x_axis, details.upper_limit, (r * 5.0).max(1.1), cone_col, on_top, &mut out);
+            }
+            out.push(cylinder_axis_draw(xf0.pos, xf0.rot.y_axis, bar_half, bar_r, base_col, on_top));
+            let (p1, y1) = xf1.map(|x| (x.pos, x.rot.y_axis)).unwrap_or((xf0.pos, xf0.rot.z_axis));
+            out.push(cylinder_axis_draw(p1, y1, bar_half, bar_r, accent_col, on_top));
+            if p1.distance(xf0.pos) > 0.02 {
+                if let Some(s) = segment_draw(xf0.pos, p1, (r * 0.22).clamp(0.025, 0.06), soft_col, on_top) {
+                    out.push(s);
+                }
+            }
+            out.push(sphere_draw(xf0.pos, r, base_col, on_top));
+        }
+
+        "PlaneConstraint" | "Plane" => {
+            let n = xf0.rot.x_axis.normalize_or(Vec3::X);
+            let plane_r = (details.size * 4.0).clamp(0.75, 2.8);
+            out.push(cylinder_axis_draw(xf0.pos, n, 0.015, plane_r, cone_col, on_top));
+            arrow_draws(xf0.pos, n, plane_r * 0.65, 0.035, base_col, on_top, &mut out);
+            out.push(sphere_draw(xf0.pos, 0.10, accent_col, on_top));
+            if let Some(x1) = xf1 {
+                let d = (x1.pos - xf0.pos).dot(n);
+                let proj = x1.pos - n * d;
+                if d.abs() > 0.02 {
+                    if let Some(s) = segment_draw(x1.pos, proj, 0.03, accent_col, on_top) {
+                        out.push(s);
+                    }
+                }
+                if proj.distance(xf0.pos) > 0.02 {
+                    if let Some(s) = segment_draw(xf0.pos, proj, 0.025, soft_col, on_top) {
+                        out.push(s);
+                    }
+                }
+                out.push(sphere_draw(x1.pos, 0.10, base_col, on_top));
+            }
+        }
+
+        "RodConstraint" | "RopeConstraint" | "SpringConstraint" => {
+            let r_end = (details.thickness * 0.85).clamp(0.08, 0.25);
+            out.push(sphere_draw(xf0.pos, r_end, base_col, on_top));
+            if let Some(x1) = xf1 {
+                out.push(sphere_draw(x1.pos, r_end, base_col, on_top));
+                if class == "RodConstraint" && details.limits_enabled {
+                    let slant = (r_end * 6.0).clamp(0.75, 1.4);
+                    limit_cone_draws(xf0.pos, xf0.rot.x_axis, details.limit_angle0, slant, cone_col, on_top, &mut out);
+                    limit_cone_draws(x1.pos, x1.rot.x_axis, details.limit_angle1, slant, cone_col, on_top, &mut out);
+                }
+                if class == "SpringConstraint" && details.limits_enabled {
+                    let dir = (x1.pos - xf0.pos).normalize_or(xf0.rot.x_axis);
+                    let disc_r = (details.radius * 1.15).clamp(0.2, 1.8);
+                    if details.lower_limit > 0.0 && details.lower_limit.is_finite() {
+                        out.push(cylinder_axis_draw(xf0.pos + dir * details.lower_limit.min(50.0), dir, 0.025, disc_r, accent_col, on_top));
+                    }
+                    if details.upper_limit > 0.0 && details.upper_limit.is_finite() {
+                        out.push(cylinder_axis_draw(xf0.pos + dir * details.upper_limit.min(50.0), dir, 0.025, disc_r, accent_col, on_top));
+                    }
+                }
+                if !details.visible || show_details {
+                    let guide_r = (details.thickness * 0.35).clamp(0.025, 0.09);
+                    let guide_col = if details.visible { soft_col } else { base_col };
+                    match class {
+                        "RodConstraint" => {
+                            if let Some(s) = segment_draw(xf0.pos, x1.pos, guide_r, guide_col, on_top) {
+                                out.push(s);
+                            }
+                        }
+                        "RopeConstraint" => {
+                            let dist = xf0.pos.distance(x1.pos);
+                            if !details.visible && details.length.is_finite() && details.length > dist + 0.05 {
+                                let sag = ((details.length * details.length - dist * dist).max(0.0).sqrt() * 0.35)
+                                    .min(details.length * 0.45);
+                                let segs = 8usize;
+                                let mut prev = xf0.pos;
+                                for i in 1..=segs {
+                                    let t = i as f32 / segs as f32;
+                                    let drop = 4.0 * t * (1.0 - t) * sag;
+                                    let cur = xf0.pos.lerp(x1.pos, t) - Vec3::Y * drop;
+                                    if let Some(s) = segment_draw(prev, cur, guide_r, guide_col, on_top) {
+                                        out.push(s);
+                                    }
+                                    prev = cur;
+                                }
+                            } else {
+                                let r = if details.visible { guide_r * 0.75 } else { guide_r };
+                                dashed_segment_draws(xf0.pos, x1.pos, r, 0.35, 0.24, guide_col, on_top, &mut out);
+                            }
+                        }
+                        "SpringConstraint" => {
+                            let r = if details.visible { guide_r * 0.7 } else { guide_r };
+                            if let Some(s) = segment_draw(xf0.pos, x1.pos, r, guide_col, on_top) {
+                                out.push(s);
+                            }
+                            if !details.visible {
+                                let dir = (x1.pos - xf0.pos).normalize_or(xf0.rot.x_axis);
+                                let ring_r = details.radius.clamp(0.12, 1.2);
+                                for t in [0.25_f32, 0.5, 0.75] {
+                                    out.push(cylinder_axis_draw(xf0.pos.lerp(x1.pos, t), dir, 0.02, ring_r, cone_col, on_top));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        "TorsionSpringConstraint" => {
+            let ax = xf0.rot.y_axis.normalize_or(Vec3::Y);
+            let zero = perp_dir(xf0.rot.x_axis, ax);
+            let binorm = ax.cross(zero).normalize_or_zero();
+            let r = details.radius.clamp(0.15, 2.5);
+            out.push(cylinder_axis_draw(
+                xf0.pos,
+                ax,
+                (r * 0.55).max(0.22),
+                (r * 0.12).clamp(0.025, 0.08),
+                base_col,
+                on_top,
+            ));
+            if !details.visible || show_details {
+                let coils = details.coils.clamp(1.0, 5.0);
+                let segs = (coils * 12.0).round().clamp(12.0, 48.0) as usize;
+                let r_in = r * 0.3;
+                let tube_r = (r * 0.07).clamp(0.02, 0.06);
+                let spiral_col = if details.visible { soft_col } else { base_col };
+                let pt = |t: f32| {
+                    let a = t * coils * std::f32::consts::TAU;
+                    let rad = r_in + (r - r_in) * t;
+                    xf0.pos + (zero * a.cos() + binorm * a.sin()) * rad
+                };
+                let mut prev = pt(0.0);
+                for i in 1..=segs {
+                    let cur = pt(i as f32 / segs as f32);
+                    if let Some(s) = segment_draw(prev, cur, tube_r, spiral_col, on_top) {
+                        out.push(s);
+                    }
+                    prev = cur;
+                }
+            }
+            if details.limits_enabled {
+                let max_ang = details.upper_limit.abs().clamp(1.0, 180.0);
+                arc_ticks_draws(
+                    xf0.pos,
+                    ax,
+                    zero,
+                    -max_ang,
+                    max_ang,
+                    r * 1.25,
+                    (r * 0.08).clamp(0.022, 0.055),
+                    accent_col,
+                    on_top,
+                    &mut out,
+                );
+            }
+            if let Some(x1) = xf1 {
+                if x1.pos.distance(xf0.pos) > 0.02 {
+                    if let Some(s) = segment_draw(xf0.pos, x1.pos, 0.025, soft_col, on_top) {
+                        out.push(s);
+                    }
+                    out.push(sphere_draw(x1.pos, 0.09, soft_col, on_top));
+                }
+            }
+        }
+
+        "RigidConstraint" | "AnimationConstraint" => {
+            let link_rgb = if class == "AnimationConstraint" {
+                if details.enabled { [0.14, 0.84, 0.90] } else { [0.46, 0.62, 0.64] }
+            } else {
+                color
+            };
+            let link_col = rgba(link_rgb, base_alpha);
+            let end_col = rgba(lighten(link_rgb, 0.18), (base_alpha + 0.08).min(1.0));
+            out.push(sphere_draw(xf0.pos, 0.12, end_col, on_top));
+            if let Some(x1) = xf1 {
+                let dist = xf0.pos.distance(x1.pos);
+                if dist > 1e-3 {
+                    if let Some(s) = segment_draw(xf0.pos, x1.pos, 0.045, link_col, on_top) {
+                        out.push(s);
+                    }
+                    out.push(cylinder_axis_draw((xf0.pos + x1.pos) * 0.5, (x1.pos - xf0.pos) / dist, 0.075, 0.095, end_col, on_top));
+                    out.push(sphere_draw(x1.pos, 0.12, end_col, on_top));
+                } else {
+                    out.push(cylinder_axis_draw(xf0.pos, xf0.rot.x_axis, 0.18, 0.06, link_col, on_top));
+                }
+            } else {
+                out.push(cylinder_axis_draw(xf0.pos, xf0.rot.x_axis, 0.18, 0.06, link_col, on_top));
+            }
+        }
+
+        "NoCollisionConstraint" => {
+            let nc_rgb = if details.enabled { [0.95, 0.30, 0.16] } else { [0.62, 0.42, 0.38] };
+            let nc_col = rgba(nc_rgb, base_alpha);
+            let dot_col = rgba(lighten(nc_rgb, 0.15), (base_alpha + 0.08).min(1.0));
+            out.push(sphere_draw(xf0.pos, 0.13, dot_col, on_top));
+            if let Some(x1) = xf1 {
+                out.push(sphere_draw(x1.pos, 0.13, dot_col, on_top));
+                dashed_segment_draws(xf0.pos, x1.pos, 0.04, 0.35, 0.25, nc_col, on_top, &mut out);
+                let mid = (xf0.pos + x1.pos) * 0.5;
+                let link_dir = (x1.pos - xf0.pos).normalize_or(Vec3::X);
+                let u = perp_dir(Vec3::Y, link_dir);
+                let v = link_dir.cross(u).normalize_or(Vec3::Z);
+                out.push(cylinder_axis_draw(mid, (u + v).normalize(), 0.24, 0.035, dot_col, on_top));
+                out.push(cylinder_axis_draw(mid, (u - v).normalize(), 0.24, 0.035, dot_col, on_top));
+            }
+        }
+
+        "VectorForce" | "LinearVelocity" => {
+            out.push(sphere_draw(xf0.pos, 0.11, accent_col, on_top));
+            let (dir, len) = if details.vector.length_squared() > 1e-8 {
+                (details.vector.normalize(), scaled_arrow_len(details.vector.length()))
+            } else {
+                (xf0.rot.x_axis.normalize_or(Vec3::X), scaled_arrow_len(details.magnitude))
+            };
+            arrow_draws(xf0.pos, dir, len, 0.048, base_col, on_top, &mut out);
+        }
+
+        "Torque" | "AngularVelocity" => {
+            out.push(sphere_draw(xf0.pos, 0.11, accent_col, on_top));
+            let (axis, len) = if details.vector.length_squared() > 1e-8 {
+                (details.vector.normalize(), scaled_arrow_len(details.vector.length()))
+            } else {
+                (xf0.rot.x_axis.normalize_or(Vec3::Y), 1.35)
+            };
+            double_arrow_draws(xf0.pos, axis, len, 0.045, base_col, on_top, &mut out);
+            let spin_kind = if class == "Torque" { 1 } else { 2 };
+            rotational_actuator_draws(xf0.pos + axis * (len * 0.35), axis, xf0.rot.y_axis, 0.36, spin_kind, base_alpha, on_top, &mut out);
+        }
+
+        "LineForce" => {
+            out.push(sphere_draw(xf0.pos, 0.11, accent_col, on_top));
+            if let Some(x1) = xf1 {
+                out.push(sphere_draw(x1.pos, 0.11, soft_col, on_top));
+                let delta = x1.pos - xf0.pos;
+                let dist = delta.length();
+                if dist > 1e-3 {
+                    dashed_segment_draws(xf0.pos, x1.pos, 0.028, 0.35, 0.25, soft_col, on_top, &mut out);
+                    let dir = (delta / dist) * if details.magnitude < 0.0 { -1.0 } else { 1.0 };
+                    let len = scaled_arrow_len(details.magnitude).min(dist.max(0.8));
+                    arrow_draws(xf0.pos, dir, len, 0.045, base_col, on_top, &mut out);
+                }
+            } else {
+                arrow_draws(xf0.pos, xf0.rot.x_axis, scaled_arrow_len(details.magnitude), 0.045, base_col, on_top, &mut out);
+            }
+        }
+
+        "AlignPosition" => {
+            out.push(sphere_draw(xf0.pos, 0.12, accent_col, on_top));
+            if let Some(tpos) = xf1.map(|x| x.pos).or(details.target_pos) {
+                out.push(sphere_draw(tpos, 0.12, base_col, on_top));
+                let delta = tpos - xf0.pos;
+                let dist = delta.length();
+                if dist > 0.02 {
+                    dashed_segment_draws(xf0.pos, tpos, 0.032, 0.35, 0.22, soft_col, on_top, &mut out);
+                    arrow_draws(xf0.pos, delta / dist, dist.min(1.6), 0.042, base_col, on_top, &mut out);
+                }
+            }
+        }
+
+        "AlignOrientation" => {
+            out.push(sphere_draw(xf0.pos, 0.11, accent_col, on_top));
+            arrow_draws(xf0.pos, xf0.rot.x_axis, 0.9, 0.038, base_col, on_top, &mut out);
+            arrow_draws(xf0.pos, xf0.rot.y_axis, 0.65, 0.032, accent_col, on_top, &mut out);
+            if let Some(x1) = xf1 {
+                out.push(sphere_draw(x1.pos, 0.10, soft_col, on_top));
+                arrow_draws(x1.pos, x1.rot.x_axis, 0.8, 0.032, soft_col, on_top, &mut out);
+                arrow_draws(x1.pos, x1.rot.y_axis, 0.55, 0.026, soft_col, on_top, &mut out);
+                if xf0.pos.distance(x1.pos) > 0.02 {
+                    dashed_segment_draws(xf0.pos, x1.pos, 0.026, 0.35, 0.25, soft_col, on_top, &mut out);
+                }
+            } else if let Some(look_at) = details.target_pos {
+                out.push(sphere_draw(look_at, 0.11, base_col, on_top));
+                let delta = look_at - xf0.pos;
+                let dist = delta.length();
+                if dist > 0.02 {
+                    dashed_segment_draws(xf0.pos, look_at, 0.026, 0.35, 0.25, soft_col, on_top, &mut out);
+                    arrow_draws(xf0.pos, delta / dist, dist.min(1.4), 0.038, base_col, on_top, &mut out);
+                }
+            }
+        }
+
+        _ => {
+            out.push(sphere_draw(xf0.pos, 0.12, base_col, on_top));
+            if let Some(x1) = xf1 {
+                if let Some(s) = segment_draw(xf0.pos, x1.pos, 0.035, soft_col, on_top) {
+                    out.push(s);
+                }
+                out.push(sphere_draw(x1.pos, 0.12, base_col, on_top));
+            }
+        }
+    }
+
+    out
 }
 
 #[repr(C)]
@@ -723,6 +1668,96 @@ mod tests {
                     + Vec3::from(verts[tri[1] as usize].normal)
                     + Vec3::from(verts[tri[2] as usize].normal);
                 assert!(cross.dot(n) > 0.0, "{name} triangle has inward winding");
+            }
+        }
+    }
+
+    #[test]
+    fn brick_color_rgb_resolves_known_and_unknown_codes() {
+        // Bright red = 21 -> RGB(196, 40, 28)
+        let red = brick_color_rgb(21);
+        assert!(red[0] > 0.7 && red[1] < 0.25 && red[2] < 0.2);
+        // Medium stone grey = 194 -> fallback for unknown codes too.
+        let grey = brick_color_rgb(194);
+        assert_eq!(brick_color_rgb(-1), grey);
+        assert_eq!(brick_color_rgb(999_999), grey);
+    }
+
+    #[test]
+    fn bone_and_weld_gizmos_emit_expected_geometry() {
+        let xf = Xform { pos: Vec3::new(0.0, 2.0, 0.0), rot: Mat3::IDENTITY };
+        let leaf = bone_gizmo_draws(xf, &[], false, false);
+        assert_eq!(leaf.len(), 1);
+        assert_eq!(leaf[0].shape, AdornShape::Sphere);
+        assert!(!leaf[0].always_on_top);
+
+        let selected = bone_gizmo_draws(xf, &[Vec3::new(0.0, 4.0, 0.0)], true, true);
+        // 2 cones for child prism + 4 axis arrow draws + 1 joint sphere
+        assert_eq!(selected.len(), 7);
+        assert!(selected.iter().all(|d| d.always_on_top));
+        assert_eq!(selected.last().unwrap().shape, AdornShape::Sphere);
+
+        let weld = weld_gizmo_draws(Vec3::ZERO, Vec3::new(4.0, 0.0, 0.0), true, false, true);
+        assert_eq!(weld.len(), 4);
+        assert!(weld[0].color[1] > 0.8);
+
+        let rigid = weld_gizmo_draws(Vec3::ZERO, Vec3::new(4.0, 0.0, 0.0), false, true, false);
+        assert_eq!(rigid.len(), 5);
+        assert!((rigid[0].color[0] - 0.55).abs() < 1e-4);
+    }
+
+    #[test]
+    fn constraint_gizmos_cover_all_constraint_classes() {
+        let xf0 = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
+        let xf1 = Xform { pos: Vec3::new(3.0, 1.0, 0.5), rot: Mat3::from_rotation_y(0.4) };
+        let params = ConstraintVizParams {
+            enabled: true,
+            visible: false,
+            limits_enabled: true,
+            lower_limit: -30.0,
+            upper_limit: 45.0,
+            twist_limits_enabled: true,
+            actuator_type: 1,
+            angular_actuator_type: 2,
+            inclination_angle: 20.0,
+            rotation_axis_visible: true,
+            vector: Vec3::new(0.0, 5000.0, 0.0),
+            target_pos: Some(Vec3::new(2.0, 3.0, 0.0)),
+            magnitude: 25.0,
+            ..Default::default()
+        };
+        let classes = [
+            "HingeConstraint",
+            "BallSocketConstraint",
+            "PrismaticConstraint",
+            "SlidingBallConstraint",
+            "CylindricalConstraint",
+            "UniversalConstraint",
+            "PlaneConstraint",
+            "Plane",
+            "RodConstraint",
+            "RopeConstraint",
+            "SpringConstraint",
+            "TorsionSpringConstraint",
+            "RigidConstraint",
+            "AnimationConstraint",
+            "NoCollisionConstraint",
+            "AlignPosition",
+            "AlignOrientation",
+            "LinearVelocity",
+            "AngularVelocity",
+            "VectorForce",
+            "Torque",
+            "LineForce",
+        ];
+        for class in classes {
+            let draws = constraint_gizmo_draws(class, xf0, Some(xf1), [0.9, 0.6, 0.2], &params, true, true);
+            assert!(!draws.is_empty(), "{class} emitted no draws");
+            for d in &draws {
+                assert!(d.always_on_top, "{class} ignored on_top");
+                assert!(d.xf.pos.is_finite(), "{class} produced non-finite pos");
+                assert!(d.scale.is_finite() && d.scale.min_element() > 0.0, "{class} bad scale {:?}", d.scale);
+                assert!(d.scale.max_element() <= 55.0, "{class} blew up scale {:?}", d.scale);
             }
         }
     }

@@ -60,6 +60,24 @@ pub struct ClientSim {
     /// unanchored BaseParts before `self.physics` is lazily created.
     scan_pos: u64,
     scanned: bool,
+    /// Replicated parts whose Client `Anchored` was edited to `false` while
+    /// Server `Anchored` is `true`: simulated locally as dynamic bodies.
+    local_unanchored: HashSet<Ref>,
+}
+
+fn is_anchored(doc: &Document, r: Ref) -> bool {
+    matches!(doc.prop(r, "Anchored"), Some(Variant::Bool(true)))
+}
+
+fn is_local_unanchored(
+    sd: &Document,
+    cd: &Document,
+    c2s: &rustudio_core::RefMap,
+    c: Ref,
+) -> bool {
+    c2s.get(&c).is_some_and(|&s| {
+        cd.exists(c) && sd.exists(s) && !is_anchored(cd, c) && is_anchored(sd, s)
+    })
 }
 
 impl ClientSim {
@@ -110,7 +128,7 @@ impl ClientSim {
             }
             let m = (gv(b.linvel()), gv(b.angvel()), gv(b.center_of_mass()));
             for r in &a.parts {
-                if !p.external.contains(r) && !c2s.contains_key(r) {
+                if !p.external.contains(r) && (!c2s.contains_key(r) || self.local_unanchored.contains(r)) {
                     out.insert(*r, m);
                 }
             }
@@ -125,6 +143,7 @@ impl ClientSim {
     pub fn step(
         &mut self,
         server: &Physics,
+        sd: &Document,
         cd: &mut Document,
         s2c: &rustudio_core::RefMap,
         c2s: &rustudio_core::RefMap,
@@ -138,12 +157,15 @@ impl ClientSim {
         self.frame += 1;
         // Skip constructing a second full Physics world (including terrain
         // trimesh colliders) until the client actually owns at least one
-        // non-replicated BasePart in Workspace that needs client simulation or
-        // static client-link collision (unanchored or colliding). Use the
-        // document journal incrementally after the initial scan to avoid
+        // non-replicated BasePart in Workspace (or locally unanchored replicated
+        // part) that needs client simulation or static client-link collision.
+        // Use the document journal incrementally after the initial scan to avoid
         // periodically walking 100k+ Workspace instances.
         if self.physics.is_none() {
             let is_local_part = |r: Ref| -> bool {
+                if is_local_unanchored(sd, cd, c2s, r) {
+                    return true;
+                }
                 !c2s.contains_key(&r)
                     && cd.class_of(r).is_some_and(|c| doc::is_a(&c, "BasePart") && c != "Terrain")
                     && (!matches!(cd.prop(r, "Anchored"), Some(Variant::Bool(true)))
@@ -189,20 +211,27 @@ impl ClientSim {
                 return StepResult::default();
             }
         }
+        let local_unanchored = &mut self.local_unanchored;
         let p = self.physics.get_or_insert_with(|| {
-            // Everything replicated stays out until a client body comes near.
-            let skip: HashSet<Ref> = match cd.workspace() {
-                Some(ws) => cd
-                    .dom
-                    .descendants_of(ws)
-                    .filter(|i| doc::is_a(&i.class, "BasePart") && c2s.contains_key(&i.referent()))
-                    .map(|i| i.referent())
-                    .collect(),
-                None => HashSet::default(),
-            };
+            // Everything replicated stays out until a client body comes near,
+            // except parts locally unanchored on the client while anchored on server.
+            let mut skip: HashSet<Ref> = HashSet::default();
+            if let Some(ws) = cd.workspace() {
+                for i in cd.dom.descendants_of(ws) {
+                    let r = i.referent();
+                    if doc::is_a(&i.class, "BasePart") && c2s.contains_key(&r) {
+                        if is_local_unanchored(sd, cd, c2s, r) {
+                            local_unanchored.insert(r);
+                        } else {
+                            skip.insert(r);
+                        }
+                    }
+                }
+            }
             let mut p = Physics::new_skipping(cd, skip);
             p.groups = server.groups.clone();
             p.fresh = Some(Vec::new());
+            p.anchored_marks = Some(Vec::new());
             p.follower_eps = (FOLLOWER_EPS_POS, FOLLOWER_EPS_ROT);
             p
         });
@@ -226,15 +255,94 @@ impl ClientSim {
         // A new body of the client's gets its neighbourhood before it moves
         // (arriving later, a neighbour can appear inside it and kick it).
         let mut new_body = false;
+
+        // Reconcile replicated parts whose Client `Anchored` diverges from Server `Anchored`.
+        let mut local_requeue: Vec<Ref> = Vec::new();
+        let stale: Vec<Ref> = self
+            .local_unanchored
+            .iter()
+            .copied()
+            .filter(|&r| !is_local_unanchored(sd, cd, c2s, r))
+            .collect();
+        for r in stale {
+            self.local_unanchored.remove(&r);
+            if c2s.contains_key(&r) {
+                if self.near.contains_key(&r) {
+                    p.external.insert(r);
+                } else {
+                    p.skip.insert(r);
+                    p.external.remove(&r);
+                }
+                local_requeue.push(r);
+            }
+        }
+        let anchored_marks = p.anchored_marks.replace(Vec::new()).unwrap_or_default();
+        for r in anchored_marks {
+            let Some(&s) = c2s.get(&r) else { continue };
+            if !cd.exists(r) || !sd.exists(s) {
+                continue;
+            }
+            let c_anch = is_anchored(cd, r);
+            let s_anch = is_anchored(sd, s);
+            if !c_anch && s_anch {
+                if self.local_unanchored.insert(r) {
+                    p.skip.remove(&r);
+                    p.external.remove(&r);
+                    self.near.remove(&r);
+                    local_requeue.push(r);
+                    new_body = true;
+                    // Release client-local parts welded only to this now-dynamic assembly.
+                    let mut group = vec![r];
+                    let mut seen: HashSet<Ref> = [r].into_iter().collect();
+                    let mut i = 0;
+                    while i < group.len() {
+                        let n: Vec<Ref> = p.neighbours(group[i]).collect();
+                        for x in n {
+                            if seen.insert(x) {
+                                group.push(x);
+                            }
+                        }
+                        i += 1;
+                    }
+                    if !group.iter().any(|x| c2s.contains_key(x) && !self.local_unanchored.contains(x)) {
+                        for x in group {
+                            if !c2s.contains_key(&x) && p.external.remove(&x) {
+                                local_requeue.push(x);
+                            }
+                        }
+                    }
+                }
+            } else if !c_anch && !s_anch {
+                // Client re-unanchored a part that is also unanchored on server:
+                // resume synced server-driven motion (and snap pose if server settled).
+                if !server.skip.contains(&s) {
+                    let cframe = ustr("CFrame");
+                    if let Some(sv) = sd.dom.get_by_ref(s).and_then(|i| i.properties.get(&cframe)).cloned() {
+                        if let Some(ci) = cd.dom.get_by_ref_mut(r) {
+                            if ci.properties.get(&cframe) != Some(&sv) {
+                                ci.properties.insert(cframe, sv);
+                                cd.mark_prop(r, cframe);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !local_requeue.is_empty() {
+            p.queued.extend(local_requeue);
+            p.sync(cd);
+        }
+
         // Parts built since last frame: replicated ones not near go back out;
         // a client part welded to a replicated one is the server's assembly.
         let fresh = p.fresh.replace(Vec::new()).unwrap_or_default();
         for r in fresh {
             let Some(pb) = p.parts.get(&r) else { continue };
-            if pb.asm.is_some() && !c2s.contains_key(&r) {
+            let local_dyn = self.local_unanchored.contains(&r);
+            if pb.asm.is_some() && (!c2s.contains_key(&r) || local_dyn) {
                 new_body = true;
             }
-            if c2s.contains_key(&r) {
+            if c2s.contains_key(&r) && !local_dyn {
                 if !self.near.contains_key(&r) {
                     p.skip.insert(r);
                     requeue.push(r);
@@ -254,9 +362,9 @@ impl ClientSim {
                     }
                     i += 1;
                 }
-                if group.iter().any(|x| c2s.contains_key(x)) {
+                if group.iter().any(|x| c2s.contains_key(x) && !self.local_unanchored.contains(x)) {
                     for x in group {
-                        if !c2s.contains_key(&x) && p.external.insert(x) {
+                        if (!c2s.contains_key(&x) || self.local_unanchored.contains(&x)) && p.external.insert(x) {
                             requeue.push(x);
                         }
                     }
@@ -320,6 +428,9 @@ impl ClientSim {
             }
             let frame = self.frame;
             for r in &now {
+                if self.local_unanchored.contains(r) {
+                    continue;
+                }
                 if self.near.insert(*r, frame).is_none() {
                     p.skip.remove(r);
                     p.external.insert(*r);
@@ -327,6 +438,9 @@ impl ClientSim {
                 }
             }
             self.near.retain(|r, seen| {
+                if self.local_unanchored.contains(r) {
+                    return false;
+                }
                 if frame - *seen <= NEAR_KEEP {
                     return true;
                 }
@@ -341,12 +455,12 @@ impl ClientSim {
             p.sync(cd);
             // What that sync built is already sorted.
             if let Some(f) = p.fresh.as_mut() {
-                f.retain(|r| !(c2s.contains_key(r) && self.near.contains_key(r)));
+                f.retain(|r| !(c2s.contains_key(r) && !self.local_unanchored.contains(r) && self.near.contains_key(r)));
             }
         }
         drop(_ex);
         for (r, v) in vel {
-            if !p.external.contains(r) && !c2s.contains_key(r) {
+            if !p.external.contains(r) && (!c2s.contains_key(r) || self.local_unanchored.contains(r)) {
                 p.set_velocity(*r, *v);
             }
         }

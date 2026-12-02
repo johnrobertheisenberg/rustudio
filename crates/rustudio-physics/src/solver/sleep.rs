@@ -675,9 +675,19 @@ fn neighbour_test(b: &BodySet, w: &World, s: u32) -> u8 {
     };
     if let Some(rb) = w.rb.get(b.handle[s as usize]) {
         for &ch in rb.colliders() {
+            if w.colliders.get(ch).is_none_or(|c| c.is_sensor()) {
+                continue;
+            }
             for pair in w.np.contact_pairs_with(ch) {
+                if !pair.has_any_active_contact() {
+                    continue;
+                }
                 let oc = if pair.collider1 == ch { pair.collider2 } else { pair.collider1 };
-                let o = w.colliders.get(oc).and_then(|c| c.parent()).map(|h| b.slot(h)).unwrap_or(NONE);
+                let Some(other_col) = w.colliders.get(oc) else { continue };
+                if other_col.is_sensor() {
+                    continue;
+                }
+                let o = other_col.parent().map(|h| b.slot(h)).unwrap_or(NONE);
                 if o == s {
                     continue;
                 }
@@ -890,5 +900,70 @@ mod tests {
         assert_eq!(reentry(4, 2), 2);
         assert_eq!(reentry(4, 1), 1);
         assert_eq!(reentry(2, 3), 1);
+    }
+
+    #[test]
+    fn broadphase_aabb_overlap_and_sensors_without_active_contact_do_not_block_sleep() {
+        use rapier3d::prelude::{ColliderBuilder, PhysicsWorld, RigidBodyBuilder, Vector};
+
+        let mut pw = PhysicsWorld::new();
+        // Two unit spheres at (0, 0, 0) and (1.5, 1.5, 0): AABBs overlap
+        // ([-1,1]^2 vs [0.5,2.5]^2), but center distance is sqrt(4.5) > 2.0
+        // so there is NO active contact.
+        let body_a = pw.insert_body(RigidBodyBuilder::dynamic().translation(Vector::new(0.0, 0.0, 0.0)));
+        let col_a = pw.insert_collider(ColliderBuilder::ball(1.0), Some(body_a));
+        let body_b = pw.insert_body(RigidBodyBuilder::dynamic().translation(Vector::new(1.5, 1.5, 0.0)));
+        let _col_b = pw.insert_collider(ColliderBuilder::ball(1.0), Some(body_b));
+        pw.detect_collisions(&(), &());
+
+        let mut b = BodySet::default();
+        b.gather(&pw.bodies, None);
+        let sa = b.slot(body_a);
+        let sb = b.slot(body_b);
+        st_mut(&mut b, sa as usize).state = AWAKE;
+        st_mut(&mut b, sa as usize).eligible = true;
+        st_mut(&mut b, sb as usize).state = AWAKE;
+        // Mark body B as visibly moving so any real neighbour edge would block A from sleeping.
+        st_mut(&mut b, sb as usize).hist.var = 10.0 * F * F;
+
+        // Confirm the broad-phase pair exists without active contact.
+        let pairs: Vec<_> = pw.narrow_phase.contact_pairs_with(col_a).collect();
+        assert!(!pairs.is_empty(), "expected broad-phase AABB overlap pair");
+        assert!(pairs.iter().all(|p| !p.has_any_active_contact()));
+
+        let contacts = super::super::contact::ContactStore::default();
+        let joints = super::super::joints::JointList::default();
+        let w = World {
+            contacts: &contacts,
+            joints: &joints,
+            rb: &pw.bodies,
+            colliders: &pw.colliders,
+            np: &pw.narrow_phase,
+        };
+        assert_eq!(neighbour_test(&b, &w, sa), ASLEEP_OUT, "AABB overlap without active contact must not block sleep");
+
+        // Now move B to actually touch A (distance 1.5 < 2.0): solid contact MUST block sleep.
+        pw.bodies.get_mut(body_b).unwrap().set_translation(Vector::new(1.5, 0.0, 0.0), true);
+        pw.detect_collisions(&(), &());
+        let w = World {
+            contacts: &contacts,
+            joints: &joints,
+            rb: &pw.bodies,
+            colliders: &pw.colliders,
+            np: &pw.narrow_phase,
+        };
+        assert_eq!(neighbour_test(&b, &w, sa), AWAKE, "real active contact with moving neighbour must block sleep");
+
+        // Make A a sensor (CanCollide = false): overlapping sensor must NOT block sleep.
+        pw.colliders.get_mut(col_a).unwrap().set_sensor(true);
+        pw.detect_collisions(&(), &());
+        let w = World {
+            contacts: &contacts,
+            joints: &joints,
+            rb: &pw.bodies,
+            colliders: &pw.colliders,
+            np: &pw.narrow_phase,
+        };
+        assert_eq!(neighbour_test(&b, &w, sa), ASLEEP_OUT, "sensor overlap must not block sleep");
     }
 }

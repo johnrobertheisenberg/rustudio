@@ -3414,9 +3414,9 @@ impl Game {
             return true;
         };
         // An avatar that arrived after Play started (it wasn't waited for:
-        // CharacterAutoLoads off, or async fetch on wasm32) is applied right
-        // away on wasm32 (respawning the temporary default body) and used for
-        // the next LoadCharacter.
+        // CharacterAutoLoads off, or async fetch on wasm32) is stored on both
+        // worlds now and, on wasm32, respawns the temporary default body once
+        // `server_front()` swaps the server DataModel into `self.doc` below.
         let mut newly_arrived = false;
         if let (Some(look), Some(s)) = (self.account.avatar(), self.play.as_mut()) {
             for w in [s.server.as_mut().and_then(|server| server.world.as_mut()), s.client.as_mut().and_then(|c| c.world.as_mut())].into_iter().flatten() {
@@ -3425,13 +3425,6 @@ impl Game {
                     newly_arrived = true;
                 }
             }
-        }
-        #[cfg(target_arch = "wasm32")]
-        if newly_arrived
-            && self.character_auto_loads()
-            && self.play.as_ref().is_some_and(|s| s.character.is_some())
-        {
-            self.respawn();
         }
         #[cfg(not(target_arch = "wasm32"))]
         let _ = newly_arrived;
@@ -3485,6 +3478,16 @@ impl Game {
             }
         }
         self.server_front();
+        // Respawn into the newly arrived avatar only after `server_front()`,
+        // because `respawn()` / `spawn_character()` operate on the server
+        // DataModel (`self.doc`) and replicate to `other_doc` (client).
+        #[cfg(target_arch = "wasm32")]
+        if newly_arrived
+            && self.character_auto_loads()
+            && self.play.as_ref().is_some_and(|s| s.character.is_some())
+        {
+            self.respawn();
+        }
         if let Some(h) = self.play.as_mut().and_then(|s| {
             std::mem::take(&mut s.game.reset_request)
                 .then(|| s.character.as_ref().map(|c| c.humanoid))
@@ -4593,7 +4596,7 @@ impl Game {
                     s.client_sim.kick(&kicks, &bodies);
                 }
                 if let Some(cd) = s.other_doc.as_mut() {
-                    let out = s.client_sim.step(&s.physics, cd, &s.map.s2c, &s.map.c2s, &vel, dt);
+                    let out = s.client_sim.step(&s.physics, &self.doc, cd, &s.map.s2c, &s.map.c2s, &vel, dt);
                     if linked {
                         let motion = s.client_sim.link_motion();
                         s.physics.link_note_motion(&motion, dt);
@@ -6815,6 +6818,238 @@ mod respawn_gui_tests {
                 Side::Client,
                 r#"local got = table.concat(_G.received or {}, ",")
                 assert(got == "early-1,early-2", "expected queued remotes, got: " .. got)"#,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn client_anchored_toggle_updates_replicated_parts() {
+        let mut game = Game::new(None);
+        let ws = game.doc.workspace().unwrap();
+        game.doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("Floor")
+                .with_property("Size", Variant::Vector3(rbx_types::Vector3::new(200.0, 2.0, 200.0)))
+                .with_property("CFrame", Variant::CFrame(rbx_types::CFrame::new(
+                    rbx_types::Vector3::new(0.0, 0.0, 0.0),
+                    rbx_types::Matrix3::identity(),
+                )))
+                .with_property("Anchored", Variant::Bool(true)),
+        );
+        game.doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("AnchoredBox")
+                .with_property("Size", Variant::Vector3(rbx_types::Vector3::new(4.0, 4.0, 4.0)))
+                .with_property("CFrame", Variant::CFrame(rbx_types::CFrame::new(
+                    rbx_types::Vector3::new(20.0, 80.0, 0.0),
+                    rbx_types::Matrix3::identity(),
+                )))
+                .with_property("Anchored", Variant::Bool(true)),
+        );
+        game.doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("FallingBox")
+                .with_property("Size", Variant::Vector3(rbx_types::Vector3::new(4.0, 4.0, 4.0)))
+                .with_property("CFrame", Variant::CFrame(rbx_types::CFrame::new(
+                    rbx_types::Vector3::new(-20.0, 500.0, 0.0),
+                    rbx_types::Matrix3::identity(),
+                )))
+                .with_property("Anchored", Variant::Bool(false)),
+        );
+
+        game.start_play(RunMode::Play, &mut (), false, None);
+        assert!(game.is_playing());
+        assert_eq!(game.play.as_ref().unwrap().showing, Side::Client);
+        let ctx = egui::Context::default();
+        let tick = |game: &mut Game, n: usize| {
+            for _ in 0..n {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+        };
+        let client_y = |game: &Game, name: &str| {
+            let ws = game.doc.workspace().unwrap();
+            let r = game.doc.find_named(ws, name).unwrap();
+            match game.doc.prop(r, "CFrame") {
+                Some(Variant::CFrame(cf)) => cf.position.y,
+                other => panic!("missing CFrame for {name}: {other:?}"),
+            }
+        };
+
+        tick(&mut game, 15);
+        assert!((client_y(&game, "AnchoredBox") - 80.0).abs() < 0.01, "AnchoredBox should start stationary");
+        let falling_y0 = client_y(&game, "FallingBox");
+        assert!(falling_y0 < 499.0, "FallingBox should be falling, got {falling_y0}");
+
+        // 1. Unanchoring a server-anchored part in Client view makes it fall locally.
+        let ws_c = game.doc.workspace().unwrap();
+        let anchored_c = game.doc.find_named(ws_c, "AnchoredBox").unwrap();
+        game.doc.set_prop_live(anchored_c, rbx_dom_weak::ustr("Anchored"), Variant::Bool(false));
+        tick(&mut game, 30);
+        let unanchored_y = client_y(&game, "AnchoredBox");
+        assert!(unanchored_y < 75.0, "Client-unanchored part should fall under gravity, got {unanchored_y}");
+
+        // Re-anchoring it back to match server freezes it cleanly.
+        game.doc.set_prop_live(anchored_c, rbx_dom_weak::ustr("Anchored"), Variant::Bool(true));
+        tick(&mut game, 2);
+        let reanchored_y = client_y(&game, "AnchoredBox");
+        tick(&mut game, 20);
+        assert!(
+            (client_y(&game, "AnchoredBox") - reanchored_y).abs() < 0.05,
+            "Re-anchored part should stop falling: {reanchored_y} -> {}",
+            client_y(&game, "AnchoredBox")
+        );
+
+        // 2. Anchoring a falling replicated part in Client view freezes it despite server updates.
+        let falling_c = game.doc.find_named(ws_c, "FallingBox").unwrap();
+        game.doc.set_prop_live(falling_c, rbx_dom_weak::ustr("Anchored"), Variant::Bool(true));
+        let frozen_y = client_y(&game, "FallingBox");
+        tick(&mut game, 30);
+        assert!(
+            (client_y(&game, "FallingBox") - frozen_y).abs() < 1e-3,
+            "Client-anchored falling part must stay frozen at {frozen_y}, got {}",
+            client_y(&game, "FallingBox")
+        );
+
+        // Toggling back to Anchored = false resumes synced behavior with the server.
+        game.doc.set_prop_live(falling_c, rbx_dom_weak::ustr("Anchored"), Variant::Bool(false));
+        tick(&mut game, 10);
+        let resumed_y = client_y(&game, "FallingBox");
+        let server_y = {
+            let sdoc = game.play.as_ref().unwrap().other_doc.as_ref().unwrap();
+            let ws_s = sdoc.workspace().unwrap();
+            let r = sdoc.find_named(ws_s, "FallingBox").unwrap();
+            match sdoc.prop(r, "CFrame") {
+                Some(Variant::CFrame(cf)) => cf.position.y,
+                other => panic!("missing server CFrame: {other:?}"),
+            }
+        };
+        assert!(
+            resumed_y < frozen_y - 5.0 && (resumed_y - server_y).abs() < 0.05,
+            "Unanchoring back to match server should resume synced CFrame (frozen {frozen_y}, resumed {resumed_y}, server {server_y})"
+        );
+    }
+
+    #[test]
+    fn proximity_prompt_fallback_ui_shows_and_hides() {
+        struct PromptUiGuard(bool);
+        impl Drop for PromptUiGuard {
+            fn drop(&mut self) {
+                rustudio_engine::runtime::domains::gui_input::set_disable_studio_prompt_ui(self.0);
+            }
+        }
+        let _guard = PromptUiGuard(
+            rustudio_engine::runtime::domains::gui_input::set_disable_studio_prompt_ui(true),
+        );
+
+        let mut game = Game::new(None);
+        let ws = game.doc.workspace().unwrap();
+        game.doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("Floor")
+                .with_property("Size", Variant::Vector3(rbx_types::Vector3::new(200.0, 2.0, 200.0)))
+                .with_property("CFrame", Variant::CFrame(rbx_types::CFrame::new(
+                    rbx_types::Vector3::new(0.0, 0.0, 0.0),
+                    rbx_types::Matrix3::identity(),
+                )))
+                .with_property("Anchored", Variant::Bool(true)),
+        );
+        let door = game.doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("PromptHost")
+                .with_property("Size", Variant::Vector3(rbx_types::Vector3::new(2.0, 2.0, 2.0)))
+                .with_property("CFrame", Variant::CFrame(rbx_types::CFrame::new(
+                    rbx_types::Vector3::new(0.0, 5.0, -5.0),
+                    rbx_types::Matrix3::identity(),
+                )))
+                .with_property("Anchored", Variant::Bool(true)),
+        );
+        game.doc.dom.insert(
+            door,
+            InstanceBuilder::new("ProximityPrompt")
+                .with_name("DoorPrompt")
+                .with_property("Enabled", Variant::Bool(true))
+                .with_property("ActionText", Variant::String("Open Door".into()))
+                .with_property("ObjectText", Variant::String("Vault".into()))
+                .with_property("MaxActivationDistance", Variant::Float32(15.0))
+                .with_property("RequiresLineOfSight", Variant::Bool(false)),
+        );
+
+        game.start_play(RunMode::Play, &mut (), false, None);
+        let ctx = egui::Context::default();
+        let tick = |game: &mut Game, n: usize| {
+            for _ in 0..n {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+        };
+        tick(&mut game, 15);
+
+        // Place PromptHost directly in front of the character and camera so it is in range and on screen.
+        assert_eq!(
+            game.run_luau(
+                Side::Client,
+                r#"
+                local plr = game:GetService("Players").LocalPlayer
+                local root = plr.Character:WaitForChild("HumanoidRootPart")
+                local host = workspace:WaitForChild("PromptHost")
+                local target = root.Position + Vector3.new(0, 1, -6)
+                host.CFrame = CFrame.new(target)
+                local cam = workspace.CurrentCamera
+                cam.CameraType = Enum.CameraType.Scriptable
+                cam.CFrame = CFrame.lookAt(root.Position + Vector3.new(0, 2, 4), target)
+                "#,
+            ),
+            None
+        );
+        tick(&mut game, 5);
+
+        assert_eq!(
+            game.run_luau(
+                Side::Client,
+                r#"
+                local pg = game:GetService("Players").LocalPlayer:FindFirstChildOfClass("PlayerGui")
+                assert(pg, "PlayerGui missing")
+                local sg = pg:FindFirstChild("ProximityPrompts")
+                assert(sg and sg:IsA("ScreenGui"), "ProximityPrompts ScreenGui missing")
+                local bb = sg:FindFirstChildOfClass("BillboardGui")
+                assert(bb, "fallback BillboardGui missing under PlayerGui.ProximityPrompts")
+                assert(bb.Adornee == workspace.PromptHost, "BillboardGui Adornee mismatch")
+                local foundAction = false
+                for _, d in bb:GetDescendants() do
+                    if d:IsA("TextLabel") and d.Text == "Open Door" then
+                        foundAction = true
+                    end
+                end
+                assert(foundAction, "ActionText 'Open Door' not found in fallback BillboardGui")
+                "#,
+            ),
+            None
+        );
+
+        // Move PromptHost out of MaxActivationDistance and verify the BillboardGui is cleaned up.
+        assert_eq!(
+            game.run_luau(
+                Side::Client,
+                r#"workspace.PromptHost.CFrame = CFrame.new(0, 5, -200)"#,
+            ),
+            None
+        );
+        tick(&mut game, 5);
+
+        assert_eq!(
+            game.run_luau(
+                Side::Client,
+                r#"
+                local pg = game:GetService("Players").LocalPlayer:FindFirstChildOfClass("PlayerGui")
+                local sg = pg and pg:FindFirstChild("ProximityPrompts")
+                local bb = sg and sg:FindFirstChildOfClass("BillboardGui")
+                assert(bb == nil, "fallback BillboardGui should be removed when out of range")
+                "#,
             ),
             None
         );

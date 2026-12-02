@@ -1,5 +1,5 @@
 //! Playback engine, transport controls, and time formatting/parsing for
-//! RusTudio's native `AnimationClipEditor` (derived from
+//! Rustudio's native `AnimationClipEditor` (derived from
 //! `Components/Playback`, `Thunks/Playback/*`, and
 //! `Util/StringUtils`).
 

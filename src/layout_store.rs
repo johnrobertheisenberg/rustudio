@@ -32,6 +32,7 @@ pub enum SavedTab {
     Explorer,
     Properties,
     Output,
+    Drafts,
     AvatarSettings,
     TerrainEditor,
     AnimationEditor,
@@ -48,6 +49,7 @@ impl SavedTab {
             Tab::Explorer => SavedTab::Explorer,
             Tab::Properties => SavedTab::Properties,
             Tab::Output => SavedTab::Output,
+            Tab::Drafts => SavedTab::Drafts,
             Tab::AvatarSettings => SavedTab::AvatarSettings,
             Tab::TerrainEditor => SavedTab::TerrainEditor,
             Tab::Toolbox => SavedTab::Toolbox,
@@ -67,6 +69,7 @@ impl SavedTab {
             SavedTab::Explorer => Tab::Explorer,
             SavedTab::Properties => Tab::Properties,
             SavedTab::Output => Tab::Output,
+            SavedTab::Drafts => Tab::Drafts,
             SavedTab::AvatarSettings => Tab::AvatarSettings,
             SavedTab::TerrainEditor => Tab::TerrainEditor,
             SavedTab::AnimationEditor => return None,
@@ -161,7 +164,6 @@ impl Harness {
             && self.run.input.actions.is_empty()
             && self.run.shots.is_empty()
             && !self.run.start_play
-            && self.open_roblox.is_none()
             && self.roblox_picker.is_none()
             && !self.roblox_settings
             && self.run.result.is_none()
@@ -622,5 +624,15 @@ mod tests {
             }
             other => panic!("expected leaf node, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn open_roblox_keeps_plain_layout() {
+        let mut h = Harness::test_empty();
+        h.run.no_ui = false;
+        h.open_roblox = Some((7090309283, false));
+        assert!(h.plain(), "opening a place via --open-roblox must keep saved layout");
+        h.run.no_ui = true;
+        assert!(!h.plain(), "--no-ui must disable saved layout");
     }
 }

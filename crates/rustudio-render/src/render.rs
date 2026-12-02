@@ -50,10 +50,9 @@ pub struct LightShadows {
 }
 
 impl LightShadows {
-    fn new(device: &wgpu::Device, reduced: bool) -> Self {
-        // Reduced-binding devices (OpenGL / WebGL2) never bind or render the
-        // local light shadow atlas; avoid allocating 50 MB of unused 2048x2048
-        // RGBA16F + Depth32F VRAM.
+    fn new(device: &wgpu::Device, reduced: bool, storage_buffers: bool) -> Self {
+        // Reduced-binding / mobile devices never bind or render the local light
+        // shadow atlas; avoid allocating 50 MB of unused 2048x2048 VRAM.
         let side = if reduced { 1 } else { rustudio_core::mech::LSHADOW_ATLAS };
         let tex = |label: &str, format, usage| {
             device
@@ -81,15 +80,14 @@ impl LightShadows {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let has_storage = device.limits().max_storage_buffers_per_shader_stage >= 1;
         let n = rustudio_core::mech::LSHADOW_MAX_LIGHTS.max(1);
         let slots_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("light shadow slots"),
-            size: if has_storage { (n * (6 * 64 + 16)) as u64 } else { 16 },
-            usage: if has_storage {
+            size: if storage_buffers { (n * (6 * 64 + 16)) as u64 } else { 16 },
+            usage: if storage_buffers {
                 wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST
             } else {
-                wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST
+                wgpu::BufferUsages::COPY_DST
             },
             mapped_at_creation: false,
         });
@@ -463,11 +461,10 @@ pub mod gpu_check {
     use super::*;
 
     pub fn build_and_draw(instance: &wgpu::Instance, adapter: &wgpu::Adapter, limits: Option<wgpu::Limits>) {
-        // `render_thread` uses process-global `HELD` / worker state; serialize
-        // GPU tests that create separate wgpu Devices so parallel tests never
-        // submit one device's held command buffer on another device's queue.
-        static GPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // `render_thread::HELD` is process-global, so parallel tests using
+        // distinct `wgpu::Device`s must serialize their `build_and_draw` calls.
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let info = adapter.get_info();
         let limits = limits.unwrap_or_else(|| crate::gpu_caps::required_limits(&adapter.limits()));
         let desc = wgpu::DeviceDescriptor {
@@ -514,6 +511,50 @@ pub mod gpu_check {
             ..scene.parts[0].draw
         };
         r.set_item(Ref::new(), vec![empty_draw]);
+        let test_lights: Vec<LightRaw> = (0..70)
+            .map(|i| LightRaw {
+                pos_range: [i as f32, 4.0, 0.0, 12.0],
+                color: [1.0, 0.9, 0.8, 0.0],
+                dir: [0.0, -1.0, 0.0, 0.0],
+                extra: [0.0, 0.0, 0.0, -1.0],
+                surface_u: [0.0; 4],
+                surface_v: [0.0; 4],
+            })
+            .collect();
+        let mut test_fx = crate::world_gui::FxFrame {
+            vp: (proj * view).to_cols_array_2d(),
+            cam: [cam.x, cam.y, cam.z, 0.0],
+            right: [1.0, 0.0, 0.0, 0.0],
+            cam_back: [0.0, 0.0, 1.0, 0.0],
+            light: [[0.2, 0.2, 0.2, 0.0], [0.3, 0.3, 0.3, 0.0], [1.0, 1.0, 1.0, 0.0], [0.1, 0.1, 0.1, 0.0]],
+            glass: vec![crate::world_gui::FxGlass {
+                x: [1.0, 0.0, 0.0, 2.0],
+                y: [0.0, 1.0, 0.0, 2.0],
+                z: [0.0, 0.0, 1.0, 2.0],
+                pos: [0.0, 2.0, 5.0, 0.5],
+            }],
+            glass_idx: vec![0],
+            ..Default::default()
+        };
+        test_fx.push_particles(
+            egui::TextureId::default(),
+            &[crate::world_gui::FxParticle {
+                centre: [0.0, 2.0, 0.0],
+                zoffset: 0.0,
+                e1: [1.0, 0.0, 0.0],
+                soft: 0.0,
+                e2: [0.0, 1.0, 0.0],
+                blend: 0.0,
+                uv0: [0.0, 0.0],
+                uv1: [0.0, 0.0],
+                cell: [1.0, 1.0],
+                color: [255, 255, 255, 255],
+                look: [0.0, 1.0, 1.0, 1.0],
+                check: [0.0; 3],
+                glass: [0, 1],
+            }],
+        );
+        globals.params[0] = test_lights.len() as f32;
         for quality in [None, Some(crate::quality::Profile::at(1)), Some(crate::quality::Profile::at(17))] {
             let frame = Frame {
                 globals,
@@ -521,7 +562,7 @@ pub mod gpu_check {
                 quality,
                 cull_view_proj: proj * view,
                 fov_y: 1.0,
-                lights: &[],
+                lights: &test_lights,
                 shadows: true,
                 sun_cascades: cascades,
                 overlay: &[],
@@ -538,6 +579,7 @@ pub mod gpu_check {
                 probe: None,
             };
             r.render(&rs, [320, 180], &frame);
+            r.draw_world_gui(&rs, (0, None), &[], Some(&test_fx), None);
             r.finish_frame(&rs);
         }
         // The env probe's faces and a ViewportFrame: drawn with the startup
@@ -808,6 +850,34 @@ mod gpu_tests {
         limits.max_storage_textures_per_shader_stage = 8;
         limits.max_storage_buffer_binding_size = 128 << 20;
         limits.max_uniform_buffer_binding_size = 64 << 10;
+        build_and_draw(&instance, &adapter, Some(limits));
+    }
+
+    /// OpenGL 4.0 / Intel HD 4000 profile (GitHub #56): zero storage buffers
+    /// per shader stage and a 16 KiB uniform buffer binding limit. Both the
+    /// main renderer and `WorldGuiPass` must bind fixed-size uniform arrays
+    /// and draw without validation errors.
+    #[test]
+    fn renderer_builds_without_storage_buffers() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+            eprintln!("no GPU adapter here: skipped");
+            return;
+        };
+        let mut limits = wgpu::Limits::downlevel_defaults().or_better_values_from(&wgpu::Limits {
+            max_sampled_textures_per_shader_stage: 16,
+            max_samplers_per_shader_stage: 16,
+            ..wgpu::Limits::downlevel_defaults()
+        });
+        limits.max_sampled_textures_per_shader_stage = 16;
+        limits.max_samplers_per_shader_stage = 16;
+        limits.max_texture_dimension_2d = 8192;
+        limits.max_texture_dimension_3d = 2048;
+        limits.max_storage_buffers_per_shader_stage = 0;
+        limits.max_storage_textures_per_shader_stage = 0;
+        limits.max_storage_buffer_binding_size = 0;
+        limits.max_uniform_buffer_binding_size = 16 << 10;
+        limits.max_compute_workgroups_per_dimension = 0;
         build_and_draw(&instance, &adapter, Some(limits));
     }
 
@@ -1486,14 +1556,22 @@ struct TerrainChunk {
 
 /// Layers with their own Studio material constants in `MaterialArrays::params`.
 const MAT_PARAM_LAYERS: usize = 256;
-/// Compact layer count for 16 KiB UBO devices (e.g. iOS Safari WebGL2).
-const COMPACT_MAT_PARAM_LAYERS: usize = 128;
+/// Compact material parameter capacity for GPUs with a 16 KiB uniform binding
+/// limit (`128 * 5 + 256 = 896` vec4 = 14,336 B < 16 KiB, omitting the 16 KiB
+/// Wang table in favor of a deterministic hash).
+const MAT_PARAM_LAYERS_COMPACT: usize = 128;
+const FULL_MAT_PARAMS_BYTES: u64 = ((MAT_PARAM_LAYERS * 5 + 256 + 1024) * 16) as u64;
+
+fn full_mat_params(caps: &crate::gpu_caps::GpuCaps) -> bool {
+    caps.limits.max_uniform_buffer_binding_size >= FULL_MAT_PARAMS_BYTES
+}
 
 /// Two RGBA8 texture arrays of material maps (layer = pack), mipmapped, and
 /// the part shader's per-layer material constants (shader `mat_params`):
 /// 5 vec4 per layer: detail/tiling, noise/type, far tiling/emissive R,
 /// cutoffs/emissive G, cutoff scales/emissive B; then Studio's 32²
-/// noise and 128² (or 32² on 16 KiB UBOs) Wang index, packed as exact integers in f32 lanes.
+/// noise and (when uniform budget >= 40 KiB) 128² Wang index, packed as
+/// exact integers in f32 lanes.
 struct MaterialArrays {
     albedo: wgpu::Texture,
     surface: wgpu::Texture,
@@ -1512,13 +1590,10 @@ struct MaterialArrays {
 
 impl MaterialArrays {
     /// The default constants: no detail map, textureTiling 1, tiled; noise.
-    fn default_params(param_layers: usize) -> Vec<[f32; 4]> {
-        let wang = if param_layers == COMPACT_MAT_PARAM_LAYERS {
-            crate::matpack::wang_index_32()
-        } else {
-            crate::matpack::wang_index()
-        };
-        let mut p = Vec::with_capacity(param_layers * 5 + 256 + wang.len());
+    fn default_params(full: bool) -> (usize, Vec<[f32; 4]>) {
+        let param_layers = if full { MAT_PARAM_LAYERS } else { MAT_PARAM_LAYERS_COMPACT };
+        let wang = if full { 1024 } else { 0 };
+        let mut p = Vec::with_capacity(param_layers * 5 + 256 + wang);
         for _ in 0..param_layers {
             p.push([-1.0, 0.0, 0.0, 1.0]);
             p.push([0.0, 0.0, 4.0, 1.0]);
@@ -1527,17 +1602,15 @@ impl MaterialArrays {
             p.push([1.0, 1.0, 1.0, 0.0]);
         }
         p.extend(crate::matpack::detile_noise().chunks(4).map(|c| [c[0], c[1], c[2], c[3]]));
-        p.extend(wang);
-        p
+        if full {
+            p.extend(crate::matpack::wang_index());
+        }
+        (param_layers, p)
     }
 
-    fn new(device: &wgpu::Device, size: u32, capacity: u32) -> Self {
-        let param_layers = if crate::gpu_caps::compact_mat_params(device) {
-            COMPACT_MAT_PARAM_LAYERS
-        } else {
-            MAT_PARAM_LAYERS
-        };
-        Self::with_params(device, size, capacity, param_layers, Self::default_params(param_layers))
+    fn new(device: &wgpu::Device, size: u32, capacity: u32, full: bool) -> Self {
+        let (param_layers, params) = Self::default_params(full);
+        Self::with_params(device, size, capacity, param_layers, params)
     }
 
     fn with_params(device: &wgpu::Device, size: u32, capacity: u32, param_layers: usize, params: Vec<[f32; 4]>) -> Self {
@@ -2340,8 +2413,10 @@ impl ViewportPipelines {
         terrain_bgl: &wgpu::BindGroupLayout,
         samples: u32,
         reduced: bool,
+        storage_lights: bool,
+        full_mat: bool,
     ) -> Self {
-        let source = shader_source(reduced).replace("const VIEWPORT_SAMPLES: i32 = 4;", &format!("const VIEWPORT_SAMPLES: i32 = {samples};"));
+        let source = shader_source(reduced, storage_lights, full_mat).replace("const VIEWPORT_SAMPLES: i32 = 4;", &format!("const VIEWPORT_SAMPLES: i32 = {samples};"));
         let spec_base = std::sync::Arc::new(crate::gpu_caps::shader_for(device, &if samples == 1 { single_sample_shader(source) } else { source }));
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("viewport color and depth"),
@@ -2624,13 +2699,16 @@ impl ViewportPipelines {
             bind_group_layouts: &[Some(&bgl), Some(&terrain_bgl)],
             immediate_size: 0,
         });
-        let terrain_pipeline = |constants| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("terrain"),
+        let terrain_pipeline = |constants: &[(&str, f64)]| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(if constants.is_empty() { "terrain" } else { "terrain-low" }),
             layout: Some(&terrain_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_terrain"),
-                compilation_options: wgpu::PipelineCompilationOptions { constants, ..Default::default() },
+                // vs_terrain does not reference override TERRAIN_LOW; passing
+                // an unreferenced override constant to a vertex stage fails
+                // strict WebGPU pipeline validation (WebKit / iOS Safari).
+                compilation_options: Default::default(),
                 buffers: &[Some(terrain_vertex_layout.clone())],
             },
             primitive: wgpu::PrimitiveState {
@@ -2661,8 +2739,8 @@ impl ViewportPipelines {
         });
         let terrain = terrain_pipeline(&[]);
         let terrain_low = (samples == 1).then(|| terrain_pipeline(&[("TERRAIN_LOW", 1.0)]));
-        let grass_pipeline = |constants| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("grass"),
+        let grass_pipeline = |constants: &[(&str, f64)]| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(if constants.is_empty() { "grass" } else { "grass-low" }),
             layout: Some(&terrain_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
@@ -3208,11 +3286,15 @@ impl Renderer {
     /// (REDUCED_BINDINGS) and skips the passes that only fed those bindings.
     pub fn with_caps(device: &wgpu::Device, queue: &wgpu::Queue, caps: &crate::gpu_caps::GpuCaps) -> Self {
         let reduced = caps.reduced_bindings();
+        let storage_lights = caps.storage_buffers();
+        let full_mat = full_mat_params(caps);
         let texture_vram_budget = caps.texture_vram_budget();
         let caps = caps.clone();
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("rustudio viewport"),
-            source: wgpu::ShaderSource::Wgsl(crate::gpu_caps::shader_for(device, &shader_source(reduced)).into()),
+            source: wgpu::ShaderSource::Wgsl(
+                crate::gpu_caps::shader_for(device, &shader_source(reduced, storage_lights, full_mat)).into(),
+            ),
         });
         let uniform_entry = wgpu::BindGroupLayoutEntry {
             binding: 0,
@@ -3395,10 +3477,14 @@ impl Renderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let lights_max = if storage_lights {
+            rustudio_core::mech::MAX_LIGHTS.max(1)
+        } else {
+            UNIFORM_MAX_LIGHTS
+        };
         let lights_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("lights"),
-            size: (if storage_lights { rustudio_core::mech::MAX_LIGHTS.max(1) } else { 64 }
-                * std::mem::size_of::<LightRaw>()) as u64,
+            size: (lights_max * std::mem::size_of::<LightRaw>()) as u64,
             usage: if storage_lights {
                 wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST
             } else {
@@ -3495,7 +3581,7 @@ impl Renderer {
             ..Default::default()
         });
         let studs_view = Self::studs_texture(device, queue, 1, 1, &[128, 128, 128, 255]);
-        let materials = MaterialArrays::new(device, 1, 1);
+        let materials = MaterialArrays::new(device, 1, 1, full_mat);
         let studs_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("studs"),
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -3521,6 +3607,7 @@ impl Renderer {
         let lshadow = LightShadows::new(
             device,
             reduced || (cfg!(target_arch = "wasm32") && rustudio_core::rustudio_settings::mobile_ui()),
+            storage_lights,
         );
         let sun = crate::sun_shadow::SunShadows::new(device, &shadow_view);
         // Studio's scene environment probe (env_probe.rs): binding 13 is its
@@ -4057,12 +4144,20 @@ impl Renderer {
             && std::env::var_os("RUSTUDIO_NO_PIPELINE_PREBUILD").is_none()
         {
             let (device, queue) = (device.clone(), queue.clone());
-            let (g, t, gl, tr, reduced) = (r.globals_layout.clone(), r.tex_layout.clone(), r.glass_layout.clone(), r.terrain_layout.clone(), r.reduced);
+            let (g, t, gl, tr, reduced, storage_lights, full_mat) = (
+                r.globals_layout.clone(),
+                r.tex_layout.clone(),
+                r.glass_layout.clone(),
+                r.terrain_layout.clone(),
+                r.reduced,
+                r.caps.storage_buffers(),
+                full_mat_params(&r.caps),
+            );
             let (tx, rx) = std::sync::mpsc::channel();
             let spawned = std::thread::Builder::new().name("rustudio-pipelines".into()).spawn(move || {
                 let Some(_gpu) = crate::render_thread::gpu_work() else { return };
                 let (device, queue, g, t, gl, tr, tx) = (device, queue, g, t, gl, tr, tx);
-                let _ = tx.send(ViewportPipelines::new(&device, &queue, &g, &t, &gl, &tr, 1, reduced));
+                let _ = tx.send(ViewportPipelines::new(&device, &queue, &g, &t, &gl, &tr, 1, reduced, storage_lights, full_mat));
             });
             if spawned.is_ok() {
                 r.lower_pending = Some(rx);
@@ -4128,6 +4223,76 @@ impl Renderer {
         drop(data);
         buf.unmap();
         Some((w, h, out))
+    }
+
+    /// Non-blocking GPU readback of the last rendered frame (RGBA8, top row first).
+    /// Works on `wasm32` WebGPU/WebGL2 where synchronous `device.poll(Wait)` cannot block.
+    pub fn read_frame_async(
+        &self,
+        rs: &egui_wgpu::RenderState,
+    ) -> Option<std::sync::mpsc::Receiver<Result<(u32, u32, Vec<u8>), String>>> {
+        let target = self.target.as_ref()?;
+        let [w, h] = target.size;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let row = (w * 4).div_ceil(256) * 256;
+        let buf = std::sync::Arc::new(rs.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("read frame async"),
+            size: (row * h) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        }));
+        let mut enc = rs
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("read frame async"),
+            });
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &target.display,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        rs.queue.submit([enc.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let buf_cb = buf.clone();
+        buf.slice(..).map_async(wgpu::MapMode::Read, move |res| {
+            let outcome = res
+                .map_err(|e| format!("GPU readback map failed: {e:?}"))
+                .and_then(|()| {
+                    let slice = buf_cb.slice(..);
+                    let data = slice
+                        .get_mapped_range()
+                        .map_err(|e| format!("GPU readback range failed: {e:?}"))?;
+                    let mut out = Vec::with_capacity((w * h * 4) as usize);
+                    for y in 0..h {
+                        let o = (y * row) as usize;
+                        out.extend_from_slice(&data[o..o + (w * 4) as usize]);
+                    }
+                    drop(data);
+                    buf_cb.unmap();
+                    Ok((w, h, out))
+                });
+            let _ = tx.send(outcome);
+        });
+        let _ = rs.device.poll(wgpu::PollType::Poll);
+        Some(rx)
     }
 
     /// Bumps whenever the static scene is rebuilt: the scene environment
@@ -5185,7 +5350,8 @@ impl Renderer {
                 let t0 = Instant::now();
                 let made = ViewportPipelines::new(
                     &rs.device, &rs.queue, &self.globals_layout, &self.tex_layout, &self.glass_layout,
-                    &self.terrain_layout, samples, self.reduced,
+                    &self.terrain_layout, samples, self.reduced, self.caps.storage_buffers(),
+                    full_mat_params(&self.caps),
                 );
                 if rustudio_core::load_trace::startup_trace() {
                     eprintln!("[startup] viewport pipelines for {samples} sample(s) a pixel built in {} ms", t0.elapsed().as_millis());
@@ -5614,6 +5780,12 @@ impl Renderer {
             writeln!(f,"{}",serde_json::json!({"frame":n,"shader_time":globals.cam_pos[3],"camera":globals.cam_pos,"spheres":globals.sun_sphere,"matrices":globals.sun_casc,"rects":globals.sun_rect,"viewport":size,"wall":self.material_epoch.elapsed().as_secs_f64()})).unwrap();
         }
         self.update_sky_env(queue, &mut globals);
+        let max_lights = if self.caps.storage_buffers() {
+            rustudio_core::mech::MAX_LIGHTS
+        } else {
+            UNIFORM_MAX_LIGHTS
+        };
+        globals.params[0] = globals.params[0].min(max_lights as f32);
         queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
         self.vf.base = Some(globals);
         self.gui_fog = Self::gui_fog(&frame.globals);
@@ -6014,10 +6186,10 @@ impl Renderer {
         }
 
         drop(r_scope);
-        let max_lights = if self.caps.limits.max_storage_buffers_per_shader_stage >= 1 {
+        let max_lights = if self.caps.storage_buffers() {
             rustudio_core::mech::MAX_LIGHTS
         } else {
-            64
+            UNIFORM_MAX_LIGHTS
         };
         let n_lights = frame.lights.len().min(max_lights);
         self.gui_n_lights = n_lights as u32;
@@ -6091,7 +6263,15 @@ impl Renderer {
                     None => (&self.globals_layout, &self.globals_bg),
                 };
                 let clouds = self.clouds[cloud_slot].get_or_insert_with(|| {
-                    crate::clouds::CloudsGpu::new(device, queue, globals_layout, &shader_source(self.reduced), HDR_FORMAT, DEPTH_FORMAT, samples)
+                    crate::clouds::CloudsGpu::new(
+                        device,
+                        queue,
+                        globals_layout,
+                        &shader_source(self.reduced, self.caps.storage_buffers(), full_mat_params(&self.caps)),
+                        HDR_FORMAT,
+                        DEPTH_FORMAT,
+                        samples,
+                    )
                 });
                 clouds.encode(device, queue, &mut encoder, globals_bg, look, -frame.globals.sun_dir[1], target.size);
             }
@@ -8499,11 +8679,17 @@ fn to_raw(p: &PartDraw, bias: f32) -> InstanceRaw {
     }
 }
 
+/// Maximum local lights when the adapter has no storage buffers (OpenGL 4.0 /
+/// Intel HD 4000): `lights` is bound as a fixed-size uniform array (`64 * 96 =
+/// 6144` bytes < 16 KiB).
+pub const UNIFORM_MAX_LIGHTS: usize = 64;
+
 /// shader.wgsl with the measured constants from mech.rs put in front.
 /// Globals bindings the reduced set leaves out: the local light shadow
-/// atlas (15), local light shadow slots (17), the BRDF table (14) and the
-/// scene probe's blend target (21). With them the part pass binds 10 + 3 + 2
-/// textures, post 10 + 3 + 3: OpenGL's 16 texture units per pipeline.
+/// atlas (15), local light shadow slots (17), the BRDF table (14) and
+/// the scene probe's blend target (21). With them the part pass binds
+/// 10 + 3 + 2 textures, post 10 + 3 + 3: OpenGL's 16 texture units per
+/// pipeline, and zero storage buffers on OpenGL 4.0 / WebGL2.
 pub const REDUCED_BINDINGS: [u32; 4] = [14, 15, 17, 21];
 
 fn reduce_bindings<T>(reduced: bool, mut entries: Vec<T>, binding: impl Fn(&T) -> u32) -> Vec<T> {
@@ -8513,29 +8699,53 @@ fn reduce_bindings<T>(reduced: bool, mut entries: Vec<T>, binding: impl Fn(&T) -
     entries
 }
 
-/// shader.wgsl's `//#if FULL_BINDINGS` / `//#else` / `//#endif` blocks:
-/// the first branch for the full binding set, the second for the reduced
-/// one. The full source is shader.wgsl's code unchanged.
-fn select_bindings(src: &str, reduced: bool) -> String {
+/// shader.wgsl's `//#if FULL_BINDINGS` / `//#if STORAGE_LIGHTS` / `//#else` /
+/// `//#endif` blocks: the first branch when the flag is on, the second when
+/// off. The full source is shader.wgsl's code unchanged.
+fn select_bindings(src: &str, reduced: bool, storage_lights: bool, full_mat: bool) -> String {
     let mut out = String::with_capacity(src.len());
-    let mut branch: Option<bool> = None;
+    // Active block: Some((flag_enabled, in_then_branch)).
+    let mut branch: Option<(bool, bool)> = None;
     for line in src.split_inclusive('\n') {
         match line.trim() {
-            "//#if FULL_BINDINGS" => { assert!(branch.is_none(), "nested //#if FULL_BINDINGS"); branch = Some(true); continue; }
-            "//#else" => { branch = Some(false); continue; }
-            "//#endif" => { branch = None; continue; }
+            "//#if FULL_BINDINGS" => {
+                assert!(branch.is_none(), "nested //#if");
+                branch = Some((!reduced, true));
+                continue;
+            }
+            "//#if STORAGE_LIGHTS" => {
+                assert!(branch.is_none(), "nested //#if");
+                branch = Some((storage_lights, true));
+                continue;
+            }
+            "//#if FULL_MAT_PARAMS" => {
+                assert!(branch.is_none(), "nested //#if");
+                branch = Some((full_mat, true));
+                continue;
+            }
+            "//#else" => {
+                let (flag, in_then) = branch.expect("//#else without //#if");
+                assert!(in_then, "duplicate //#else");
+                branch = Some((flag, false));
+                continue;
+            }
+            "//#endif" => {
+                assert!(branch.is_some(), "//#endif without //#if");
+                branch = None;
+                continue;
+            }
             _ => {}
         }
-        if branch.is_none_or(|full| full != reduced) {
+        if branch.is_none_or(|(flag, in_then)| flag == in_then) {
             out.push_str(line);
         }
     }
-    assert!(branch.is_none(), "unterminated //#if FULL_BINDINGS");
+    assert!(branch.is_none(), "unterminated //#if");
     out
 }
 
-fn shader_source(reduced: bool) -> String {
-    select_bindings(&shader_source_all(), reduced)
+fn shader_source(reduced: bool, storage_lights: bool, full_mat: bool) -> String {
+    select_bindings(&shader_source_all(), reduced, storage_lights, full_mat)
 }
 
 fn shader_source_all() -> String {

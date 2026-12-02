@@ -123,13 +123,22 @@ impl GpuCaps {
         }
     }
 
+    /// Whether the adapter supports storage buffers in shaders (OpenGL 4.0 /
+    /// WebGL2 / Intel HD 4000 report 0; storage buffers require OpenGL 4.3+).
+    pub fn storage_buffers(&self) -> bool {
+        self.limits.max_storage_buffers_per_shader_stage > 0
+    }
+
     /// The renderer's main pass binds 13 + 3 + 2 textures in one stage; under
     /// 24 (OpenGL's 16) it drops the local light shadow atlas, the scene
     /// probe's blend target and the BRDF table (render.rs REDUCED_BINDINGS).
     /// OpenGL also numbers texture units across every group of a pipeline
-    /// layout, whatever the stage, with 16 in all.
+    /// layout, whatever the stage, with 16 in all. Adapters without storage
+    /// buffers (OpenGL 4.0) also use reduced bindings to drop `lshadow_slots`.
     pub fn reduced_bindings(&self) -> bool {
-        self.backend == wgpu::Backend::Gl || self.limits.max_sampled_textures_per_shader_stage < FULL_SAMPLED_TEXTURES
+        self.backend == wgpu::Backend::Gl
+            || self.limits.max_sampled_textures_per_shader_stage < FULL_SAMPLED_TEXTURES
+            || !self.storage_buffers()
     }
 
     /// Multisampled textures the shaders read (the 3D view's MSAA colour,
@@ -140,6 +149,10 @@ impl GpuCaps {
     /// (as Studio does through quality level 16), which also leaves out the
     /// 4x-only HBAO.
     pub fn sampled_msaa(&self) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        if self.weak_reason().is_some() {
+            return false;
+        }
         self.backend != wgpu::Backend::Gl
     }
 
@@ -148,6 +161,7 @@ impl GpuCaps {
         self.downlevel.contains(wgpu::DownlevelFlags::COMPUTE_SHADERS)
             && self.limits.max_compute_workgroups_per_dimension > 0
             && self.limits.max_compute_invocations_per_workgroup >= 64
+            && self.storage_buffers()
     }
 
 
@@ -238,7 +252,16 @@ pub(crate) fn texture_vram_budget_for(
             share.min(headroom).max(floor)
         }
         Some(v) => (v * 35 / 100).clamp(256 * MIB, 4096 * MIB),
-        None => if weak { 384 * MIB } else { 2048 * MIB },
+        None => {
+            #[cfg(target_arch = "wasm32")]
+            {
+                if weak { 96 * MIB } else { 512 * MIB }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                if weak { 384 * MIB } else { 2048 * MIB }
+            }
+        }
     };
     bytes.min(usize::MAX as u64) as usize
 }
@@ -257,7 +280,16 @@ pub(crate) fn gui_vram_budget_for(
             (v / 8).clamp(128 * MIB, 2048 * MIB)
         }
         Some(v) => (v / 10).clamp(192 * MIB, 2048 * MIB),
-        None => if weak { 256 * MIB } else { 1024 * MIB },
+        None => {
+            #[cfg(target_arch = "wasm32")]
+            {
+                if weak { 64 * MIB } else { 256 * MIB }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                if weak { 256 * MIB } else { 1024 * MIB }
+            }
+        }
     };
     bytes.min(usize::MAX as u64) as usize
 }
@@ -286,6 +318,13 @@ pub fn gui_vram_budget() -> usize {
 
 /// Process-wide GPU memory budget (bytes) for `WorldGuiPass` mipmap copies.
 pub fn world_gui_mips_budget() -> usize {
+    #[cfg(target_arch = "wasm32")]
+    if rustudio_core::rustudio_settings::weak_gpu() {
+        // Mobile browsers (especially iOS Safari) run under strict ~350–500 MB
+        // process Jetsam limits; skip duplicate mipmapped copies of world GUI /
+        // particle textures and sample the base textures directly instead.
+        return 0;
+    }
     let b = gui_vram_budget();
     if b == usize::MAX { usize::MAX } else { (b / 2).max(64 * 1024 * 1024) }
 }
@@ -484,35 +523,12 @@ pub fn shader_for(device: &wgpu::Device, src: &str) -> String {
     if device.limits().max_storage_buffers_per_shader_stage == 0 {
         out = out
             .replace(
-                "@group(0) @binding(1) var<storage, read> lights: array<Light>;",
-                "@group(0) @binding(1) var<uniform> lights: array<Light, 64>;",
-            )
-            .replace(
                 "f32(textureNumLevels(sky_tex))",
                 "(floor(log2(max(f32(textureDimensions(sky_tex).x), 1.0))) + 1.0)",
             )
             .replace(
                 "f32(textureNumLevels(indoor_tex))",
                 "(floor(log2(max(f32(textureDimensions(indoor_tex).x), 1.0))) + 1.0)",
-            );
-    }
-    if compact_mat_params(device) {
-        out = out
-            .replace(
-                "const MAT_PARAM_LAYERS: u32 = 256u;",
-                "const MAT_PARAM_LAYERS: u32 = 128u;",
-            )
-            .replace(
-                "@group(0) @binding(18) var<uniform> mat_params: array<vec4<f32>, 2560>;",
-                "@group(0) @binding(18) var<uniform> mat_params: array<vec4<f32>, 960>;",
-            )
-            .replace(
-                "let cell = vec2<i32>(floor(tile)) & vec2<i32>(127);",
-                "let cell = vec2<i32>(floor(tile)) & vec2<i32>(31);",
-            )
-            .replace(
-                "let n = u32(cell.y * 128 + cell.x);",
-                "let n = u32(cell.y * 32 + cell.x);",
             );
     }
     out

@@ -32,6 +32,33 @@ pub use rustudio_engine::runtime::domains::plugin_api::{set_user_id, user_id};
 static LOCK: Mutex<()> = Mutex::new(());
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Retry backoff (in ms) after transient read, parse, or rename errors (6 attempts total).
+const RETRY_DELAYS_MS: [u64; 5] = [10, 20, 40, 80, 120];
+
+struct FileLockGuard(std::fs::File);
+
+impl Drop for FileLockGuard {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn lock_settings_dir(dir: &std::path::Path, exclusive: bool) -> Result<Option<FileLockGuard>, String> {
+    if !exclusive && !dir.exists() {
+        return Ok(None);
+    }
+    let lock_path = dir.join(".settings.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|e| format!("{}: {e}", lock_path.display()))?;
+    let res = if exclusive { file.lock() } else { file.lock_shared() };
+    res.map_err(|e| format!("{}: {e}", lock_path.display()))?;
+    Ok(Some(FileLockGuard(file)))
+}
+
 pub fn data_root() -> PathBuf {
     match std::env::var_os("RUSTUDIO_PLUGIN_DATA") {
         Some(p) if !p.is_empty() => PathBuf::from(p),
@@ -63,59 +90,75 @@ pub fn file(key: &str) -> PathBuf {
         .join("settings.json")
 }
 
-fn read_json_map(path: &std::path::Path) -> Option<Map<String, Json>> {
-    for attempt in 0..2 {
+fn read_json_map(path: &std::path::Path) -> Result<Option<Map<String, Json>>, String> {
+    for attempt in 0..=RETRY_DELAYS_MS.len() {
         match std::fs::read(path) {
             Ok(bytes) => match serde_json::from_slice::<Json>(&bytes) {
-                Ok(Json::Object(m)) => return Some(m),
+                Ok(Json::Object(m)) => return Ok(Some(m)),
                 Ok(_) => {
-                    log::warn!("plugin settings file {} is not a JSON object", path.display());
-                    return None;
-                }
-                Err(err) if attempt == 0 => {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                    let _ = err;
+                    let msg = format!("plugin settings file {} is not a JSON object", path.display());
+                    log::warn!("{msg}");
+                    return Err(msg);
                 }
                 Err(err) => {
-                    log::warn!("could not parse plugin settings {}: {err}", path.display());
-                    return None;
+                    if let Some(&delay) = RETRY_DELAYS_MS.get(attempt) {
+                        std::thread::sleep(std::time::Duration::from_millis(delay));
+                        let _ = err;
+                        continue;
+                    }
+                    let msg = format!("could not parse plugin settings {}: {err}", path.display());
+                    log::warn!("{msg}");
+                    return Err(msg);
                 }
             },
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
-            Err(_) if attempt == 0 => std::thread::sleep(std::time::Duration::from_millis(10)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(err) => {
-                log::warn!("could not read plugin settings {}: {err}", path.display());
-                return None;
+                if let Some(&delay) = RETRY_DELAYS_MS.get(attempt) {
+                    std::thread::sleep(std::time::Duration::from_millis(delay));
+                    let _ = err;
+                    continue;
+                }
+                let msg = format!("could not read plugin settings {}: {err}", path.display());
+                log::warn!("{msg}");
+                return Err(msg);
             }
         }
     }
-    None
+    unreachable!()
 }
 
-fn read_all(key: &str) -> Map<String, Json> {
-    let path = file(key);
-    if let Some(m) = read_json_map(&path) {
-        return m;
+fn read_all(path: &std::path::Path, legacy: Option<&std::path::Path>) -> Result<Option<Map<String, Json>>, String> {
+    if let Some(m) = read_json_map(path)? {
+        return Ok(Some(m));
     }
-    if !path.exists() {
-        if let Some(old) = legacy_file(key) {
-            if let Some(m) = read_json_map(&old) {
-                return m;
-            }
+    if let Some(old) = legacy {
+        if let Some(m) = read_json_map(old)? {
+            return Ok(Some(m));
         }
     }
-    Map::new()
+    Ok(None)
 }
 
-pub fn get(key: &str, name: &str) -> Option<Json> {
+fn get_at(path: &std::path::Path, legacy: Option<&std::path::Path>, name: &str) -> Option<Json> {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    read_all(key).remove(name)
+    let _flock = path.parent().and_then(|dir| lock_settings_dir(dir, false).ok().flatten());
+    match read_all(path, legacy) {
+        Ok(Some(mut m)) => m.remove(name),
+        Ok(None) | Err(_) => None,
+    }
 }
 
-/// Sets (or with None removes) one setting and writes the file atomically.
-pub fn set(key: &str, name: &str, value: Option<Json>) -> Result<(), String> {
+fn set_at(
+    path: &std::path::Path,
+    legacy: Option<&std::path::Path>,
+    name: &str,
+    value: Option<Json>,
+) -> Result<(), String> {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut all = read_all(key);
+    let dir = path.parent().ok_or_else(|| format!("no parent for {}", path.display()))?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let _flock = lock_settings_dir(dir, true)?;
+    let mut all = read_all(path, legacy)?.unwrap_or_default();
     match value {
         Some(v) => {
             all.insert(name.to_string(), v);
@@ -124,27 +167,37 @@ pub fn set(key: &str, name: &str, value: Option<Json>) -> Result<(), String> {
             all.remove(name);
         }
     }
-    let path = file(key);
-    let dir = path.parent().ok_or_else(|| format!("no parent for {}", path.display()))?;
-    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let text = studio_json(&Json::Object(all), true);
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = dir.join(format!(".settings.{}.{seq}.tmp", std::process::id()));
     std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
     let mut last_err = None;
-    for attempt in 0..3 {
-        match std::fs::rename(&tmp, &path) {
+    for attempt in 0..=RETRY_DELAYS_MS.len() {
+        match std::fs::rename(&tmp, path) {
             Ok(()) => return Ok(()),
             Err(e) => {
                 last_err = Some(e);
-                if attempt < 2 {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
+                if let Some(&delay) = RETRY_DELAYS_MS.get(attempt) {
+                    std::thread::sleep(std::time::Duration::from_millis(delay));
                 }
             }
         }
     }
     let _ = std::fs::remove_file(&tmp);
     Err(format!("{}: {}", path.display(), last_err.unwrap()))
+}
+
+pub fn get(key: &str, name: &str) -> Option<Json> {
+    let path = file(key);
+    let legacy = legacy_file(key);
+    get_at(&path, legacy.as_deref(), name)
+}
+
+/// Sets (or with None removes) one setting and writes the file atomically.
+pub fn set(key: &str, name: &str, value: Option<Json>) -> Result<(), String> {
+    let path = file(key);
+    let legacy = legacy_file(key);
+    set_at(&path, legacy.as_deref(), name, value)
 }
 
 /// Studio's own layout for the file: `{ "a":1, "t":{  "x":[ true,"y" ] } }`.
@@ -294,5 +347,71 @@ mod tests {
         let v: Value = lua.load(r#"return { ["user_Plugin.rbxm"] = { ["1.2.3"] = true } }"#).eval().unwrap();
         let j = to_json(&lua, &v, 0).unwrap();
         assert_eq!(j["user_Plugin.rbxm"]["1.2.3"], Json::Bool(true));
+    }
+
+    #[test]
+    fn corrupt_settings_file_is_not_wiped_by_set() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustudio-settings-corrupt-{}-{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+
+        // Corrupt JSON must cause set() to return Err and leave the file untouched.
+        let corrupt = r#"{ "eclipse_key": 123, broken"#;
+        std::fs::write(&path, corrupt).unwrap();
+        let err = set_at(&path, None, "new_key", Some(Json::Bool(true))).unwrap_err();
+        assert!(err.contains("could not parse"), "unexpected error: {err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), corrupt);
+
+        // Non-object JSON must also be preserved rather than silently overwritten.
+        let non_obj = "[1, 2, 3]";
+        std::fs::write(&path, non_obj).unwrap();
+        let err = set_at(&path, None, "new_key", Some(Json::Bool(true))).unwrap_err();
+        assert!(err.contains("not a JSON object"), "unexpected error: {err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), non_obj);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_set_preserves_all_keys() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustudio-settings-concurrent-{}-{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+
+        let mut threads = Vec::new();
+        for t in 0..8 {
+            let p = path.clone();
+            threads.push(std::thread::spawn(move || {
+                for i in 0..10 {
+                    let key = format!("t{t}_k{i}");
+                    set_at(&p, None, &key, Some(Json::from((t * 100 + i) as i64))).unwrap();
+                    assert_eq!(get_at(&p, None, &key), Some(Json::from((t * 100 + i) as i64)));
+                }
+            }));
+        }
+        for th in threads {
+            th.join().unwrap();
+        }
+
+        for t in 0..8 {
+            for i in 0..10 {
+                let key = format!("t{t}_k{i}");
+                assert_eq!(
+                    get_at(&path, None, &key),
+                    Some(Json::from((t * 100 + i) as i64)),
+                    "missing key {key} after concurrent writes"
+                );
+            }
+        }
+        assert!(dir.join(".settings.lock").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

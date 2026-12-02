@@ -83,3 +83,16 @@ LUACODE_API void luau_set_compile_constant_integer64(lua_CompileConstant* consta
 LUACODE_API void luau_set_compile_constant_vector(lua_CompileConstant* constant, float x, float y, float z, float w);
 LUACODE_API void luau_set_compile_constant_vectord(lua_CompileConstant* constant, double x, double y, double z, double w);
 LUACODE_API void luau_set_compile_constant_string(lua_CompileConstant* constant, const char* s, size_t l);
+
+// Parse source with Luau's recovering parser and report every syntax error via callback.
+typedef struct lua_ParseErrorItem
+{
+    uint32_t beginLine;   // 1-based
+    uint32_t beginColumn; // 1-based
+    uint32_t endLine;     // 1-based
+    uint32_t endColumn;   // 1-based
+    const char* message;
+} lua_ParseErrorItem;
+
+typedef void (*lua_ParseErrorCallback)(void* userdata, const lua_ParseErrorItem* err);
+LUACODE_API void luau_parse_errors(const char* source, size_t size, lua_ParseErrorCallback cb, void* userdata);

@@ -349,3 +349,171 @@ fn fixed_joint_builds_six_rigid_rows() {
     assert!(dp.x < -0.05, "position lane corrects +X offset: {dp:?}");
     assert!(dq.y < -0.05, "position lane corrects +Y yaw offset: {dq:?}");
 }
+
+/// Studio P1 oracle (studio_physics_oracle.txt): RocketPropulsion tick-1 matches
+/// v = (0.873177, 0.305612, 0.436588) and CartoonFactor=0 / 0.7 / 1.0 angular velocities.
+#[test]
+fn rocket_propulsion_tick1_matches_studio_oracle() {
+    let h = 1.0 / 240.0f32;
+    let mass = 11.2f32;
+    let diag_i = Vec3::new(11.2 * (4.0 + 16.0) / 12.0, 11.2 * (4.0 + 16.0) / 12.0, 11.2 * (4.0 + 4.0) / 12.0);
+    let f_acc = Vec3::new(0.0, -mass * 196.2, 0.0);
+    let pos = Vec3::new(0.0, 100.0, 0.0);
+    let goal = Vec3::new(20.0, 107.0, 10.0);
+
+    for (cf, want_w) in [
+        (0.7, Vec3::new(0.295917, -0.525554, 0.0)),
+        (0.0, Vec3::new(0.496534, -0.386036, 0.0)),
+        (1.0, Vec3::new(0.196548, -0.561565, 0.0)),
+    ] {
+        let (f, tau) = eval_rocket(
+            pos,
+            Mat3::IDENTITY,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            diag_i,
+            f_acc,
+            Vec3::ZERO,
+            goal,
+            4.0,
+            cf,
+            30.0,
+            4000.0,
+            Vec3::new(400000.0, 400000.0, 0.0),
+            3000.0,
+            500.0,
+        )
+        .expect("rocket not yet within TargetRadius");
+        let v1 = ((f_acc + f) / mass) * h;
+        let w1 = (tau / diag_i) * h;
+        let want_v = Vec3::new(0.873177, 0.305612, 0.436588);
+        assert!((v1 - want_v).length() < 1e-5, "cf={cf} v1={v1:?} vs {want_v:?}");
+        assert!((w1 - want_w).length() < 1e-5, "cf={cf} w1={w1:?} vs {want_w:?}");
+    }
+    assert!(eval_rocket(
+        pos,
+        Mat3::IDENTITY,
+        Vec3::ZERO,
+        Vec3::ZERO,
+        diag_i,
+        f_acc,
+        Vec3::ZERO,
+        Vec3::new(0.0, 100.0, -3.0),
+        4.0,
+        0.7,
+        30.0,
+        4000.0,
+        Vec3::new(400000.0, 400000.0, 0.0),
+        3000.0,
+        500.0,
+    )
+    .is_none());
+}
+
+/// AlignOrientation AlignType.PrimaryAxisLookAt (4): 2 rows, rigid (mask 3) & servo (mask 0),
+/// covering general, near-parallel, and anti-parallel orientations.
+#[test]
+fn align_axis_to_chord_builds_rigid_and_servo_rows() {
+    let h = 1.0 / 240.0;
+    let cfg = JointCfg::for_level(1);
+    for rigid in [false, true] {
+        let desc = Desc {
+            class: Class::AlignOrientation {
+                one_attachment: true,
+                target: Mat3::IDENTITY,
+                look_at: Vec3::new(0.0, 110.0, 0.0),
+                align_type: 4,
+                primary_only: false,
+                max_ang_vel: f32::INFINITY,
+                max_torque: 10000.0,
+                responsiveness: 10.0,
+                reaction: false,
+                rigid,
+            },
+            a: End { body: None, pos: Vec3::ZERO, rot: Mat3::IDENTITY, mass: 5.6 },
+            b: End::WORLD,
+            in_world: true,
+        };
+        let mut next = 0;
+        let mut inst = Inst::new(&desc, &mut next);
+        assert_eq!(inst.active, 1 << 3);
+        let conn = &mut inst.conns[3];
+        assert_eq!((conn.n_rows, conn.mask), (2, if rigid { 3 } else { 0 }));
+
+        for look_pos in [
+            Vec3::new(0.0, 110.0, 0.0),
+            Vec3::new(10.0, 100.0001, 0.0),
+            Vec3::new(-10.0, 100.0, 0.0),
+        ] {
+            if let Kind::AlignAxisToChord(c) = &mut conn.kind {
+                c.p_b = look_pos;
+            }
+            let ra = Rec { com: Vec3::new(0.0, 100.0, 0.0), ..Default::default() };
+            let rb = Rec::default();
+            let pa = Pose { r: Mat3::IDENTITY, p: Vec3::new(0.0, 100.0, 0.0) };
+            let cx = Ctx { ra: &ra, rb: &rb, pa: &pa, pb: &Pose::IDENTITY, cfg: &cfg, h, gs: None, lam0: [0.0; MAX_ROWS] };
+            let mut rows = [DualRow::default(); MAX_ROWS];
+            conn.prepare_rows(&mut rows, h, &cfg);
+            conn.build(&mut rows, &cx);
+            for k in 0..2 {
+                assert!(rows[k].rhs[0].is_finite() && rows[k].rhs[1].is_finite());
+                assert!(rows[k].jv.iter().all(|v| v.is_finite()));
+                if rigid {
+                    assert!(rows[k].hi[0].is_infinite());
+                } else {
+                    assert!((rows[k].hi[0] - h * 10000.0).abs() < 1e-3);
+                    assert_eq!(rows[k].rhs[1], 0.0);
+                }
+            }
+        }
+    }
+}
+
+/// Non-kinematic AnimationConstraint (IsKinematic == false): builds AchievePosition +
+/// Orientation soft spring rows (mask 0) with exact floor[0] = 1 / (2ζhω0 + (hω0)²)
+/// and A0 * Transform target frame.
+#[test]
+fn animation_constraint_soft_spring_rows_and_floor() {
+    let h = 1.0 / 240.0f32;
+    let cfg = JointCfg::for_level(1);
+    let desc = Desc {
+        class: Class::AnimationConstraint {
+            transform_pos: Vec3::new(2.0, 1.0, 0.0),
+            transform_rot: Mat3::from_rotation_y(0.5),
+            linear_strength: 1.0,
+            linear_damping: 1.0,
+            max_force: 10000.0,
+            angular_strength: 1.0,
+            angular_damping: 1.0,
+            max_torque: 10000.0,
+        },
+        a: End { body: None, pos: Vec3::new(0.0, 100.0, 0.0), rot: Mat3::IDENTITY, mass: 5.6 },
+        b: End { body: None, pos: Vec3::ZERO, rot: Mat3::IDENTITY, mass: 5.6 },
+        in_world: true,
+    };
+    let mut next = 0;
+    let mut inst = Inst::new(&desc, &mut next);
+    assert_eq!(inst.active, 0b11);
+    let hw0 = h * dual_rows::TAU * dual_rows::ANIM_REF_HZ;
+    let want_floor = 1.0 / (2.0 * hw0 + hw0 * hw0);
+    let want_g = (dual_rows::TAU * dual_rows::ANIM_REF_HZ) / (2.0 + hw0);
+    for ci in 0..2 {
+        assert_eq!(inst.conns[ci].mask, 0);
+        let fl = inst.conns[ci].kind.floor(inst.conns[ci].floor, h);
+        assert!((fl[0] - want_floor).abs() < 1e-5, "ci={ci} floor={:?} vs {want_floor}", fl[0]);
+    }
+    let ra = Rec::default();
+    let rb = Rec { com: Vec3::new(0.0, 100.0, 0.0), ..Default::default() };
+    let pb = Pose { r: Mat3::IDENTITY, p: Vec3::new(0.0, 100.0, 0.0) };
+    let cx = Ctx { ra: &ra, rb: &rb, pa: &Pose::IDENTITY, pb: &pb, cfg: &cfg, h, gs: None, lam0: [0.0; MAX_ROWS] };
+    let mut rows = [DualRow::default(); MAX_ROWS];
+    inst.conns[0].prepare_rows(&mut rows, h, &cfg);
+    inst.conns[0].build(&mut rows, &cx);
+    assert!((rows[0].rhs[0] - (-2.0 * want_g)).abs() < 1e-3);
+    assert!((rows[1].rhs[0] - (-1.0 * want_g)).abs() < 1e-3);
+    assert!((rows[0].hi[0] - h * 10000.0).abs() < 1e-3);
+    inst.conns[1].prepare_rows(&mut rows, h, &cfg);
+    inst.conns[1].build(&mut rows, &cx);
+    assert!((rows[1].rhs[0] - (-0.5 * want_g)).abs() < 1e-3);
+    assert!((rows[1].hi[0] - h * 10000.0).abs() < 1e-3);
+}

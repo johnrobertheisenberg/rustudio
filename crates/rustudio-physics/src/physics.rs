@@ -56,6 +56,32 @@ fn pose(xf: &Xform) -> rp::Pose {
     rp::Pose::from_parts(rv(xf.pos), rp::Rotation::from_xyzw(q.x, q.y, q.z, q.w))
 }
 
+fn joint_transform_pose(doc: &Document, j: Ref) -> rp::Pose {
+    let Some(inst) = doc.dom.get_by_ref(j) else {
+        return rp::Pose::IDENTITY;
+    };
+    if !matches!(inst.class.as_str(), "Motor" | "Motor6D" | "AnimationConstraint") {
+        return rp::Pose::IDENTITY;
+    }
+    if let Some(Variant::CFrame(cf)) = inst.properties.get(&rustudio_core::ukey!("Transform")) {
+        let xf = Xform::from_cframe(cf);
+        if xf.pos.length_squared() > 1e-12 || !xf.rot.abs_diff_eq(Mat3::IDENTITY, 1e-6) {
+            return pose(&xf);
+        }
+    }
+    if matches!(inst.class.as_str(), "Motor" | "Motor6D") {
+        let angle = match inst.properties.get(&rustudio_core::ukey!("CurrentAngle")) {
+            Some(Variant::Float32(v)) if v.is_finite() => *v,
+            Some(Variant::Float64(v)) if v.is_finite() => *v as f32,
+            _ => 0.0,
+        };
+        if angle != 0.0 {
+            return rp::Pose::from_parts(rp::Vector::ZERO, rp::Rotation::from_rotation_z(angle));
+        }
+    }
+    rp::Pose::IDENTITY
+}
+
 // ------------------------------------------------------------------ mass
 
 /// A part's Size as a Vec3 (absent: None, so `part_mass` uses Vec3::ONE).
@@ -325,9 +351,20 @@ struct Sig {
     friction_weight: f32,
     elasticity_weight: f32,
     /// A moving part's mass as GetMass reads it (0 while anchored: its
-    /// body is fixed) and Massless.
+    /// body is fixed), Massless, and RootPriority (-127..=127).
     mass: f32,
     massless: bool,
+    root_priority: i32,
+}
+
+fn root_priority(doc: &Document, r: Ref) -> i32 {
+    match doc.prop(r, "RootPriority") {
+        Some(Variant::Int32(n)) => n.clamp(-127, 127),
+        Some(Variant::Int64(n)) => (n as i32).clamp(-127, 127),
+        Some(Variant::Float32(n)) if n.is_finite() => (n.round() as i32).clamp(-127, 127),
+        Some(Variant::Float64(n)) if n.is_finite() => (n.round() as i32).clamp(-127, 127),
+        _ => 0,
+    }
 }
 
 /// Lightweight pose + size read for `follow_client`: avoids `part_sig`'s
@@ -441,6 +478,7 @@ fn part_sig(doc: &Document, r: Ref) -> Option<(Xform, Sig)> {
             elasticity_weight: props.elasticity_weight,
             mass: if anchored { 0.0 } else { part_mass(doc, r).mass },
             massless: matches!(doc.prop(r, "Massless"), Some(Variant::Bool(true))),
+            root_priority: root_priority(doc, r),
         },
     ))
 }
@@ -1173,6 +1211,7 @@ type PublishedPose = ([u32; 3], [u32; 4], Option<[u32; 9]>);
 
 struct Assembly {
     body: rp::RigidBodyHandle,
+    root: Ref,
     parts: Vec<Ref>,
     /// Bit-exact body pose last published to the Document (invalidated on
     /// rebuild, teleport, or concurrent script edit). Avoids re-writing and
@@ -1414,6 +1453,8 @@ pub struct Physics {
     pub(super) follower_eps: (f32, f32),
     /// Parts built since last taken (recorded only when Some: the client).
     fresh: Option<Vec<Ref>>,
+    /// Parts whose `Anchored` property (or tree) changed since last taken (recorded only when Some: the client).
+    anchored_marks: Option<Vec<Ref>>,
     /// Parts to re-check on the next sync (e.g. after `skip` changed).
     queued: HashSet<Ref>,
     /// Mesh parts colliding with a stand-in until their decomposition is ready.
@@ -1671,6 +1712,7 @@ impl Physics {
             sj_cache: None,
             follower_eps: (1e-5, 1e-9),
             fresh: None,
+            anchored_marks: None,
             queued: HashSet::default(),
             mesh_pending: HashMap::default(),
             union_offsets: HashMap::default(),
@@ -1742,20 +1784,29 @@ impl Physics {
     }
 
     /// The moving assemblies holding an owned part: (root part, linear
-    /// velocity, angular velocity). The root is the assembly's largest part
-    /// (Roblox's rule for parts without RootPriority, Roblox docs
-    /// "Assemblies"; RootPriority isn't read).
+    /// velocity, angular velocity). Root priority order matches Studio:
+    /// Anchored > non-Massless > RootPriority > bounding volume.
     pub fn owned_assemblies(&self, doc: &Document) -> Vec<(Ref, Vec3, Vec3)> {
-        let volume = |r: Ref| match doc.prop(r, "Size") {
-            Some(Variant::Vector3(s)) => s.x * s.y * s.z,
-            _ => 0.0,
+        let root_key = |r: Ref| {
+            let anchored = matches!(doc.prop(r, "Anchored"), Some(Variant::Bool(true)));
+            let massless = matches!(doc.prop(r, "Massless"), Some(Variant::Bool(true)));
+            let prio = root_priority(doc, r);
+            let vol = match doc.prop(r, "Size") {
+                Some(Variant::Vector3(s)) => s.x * s.y * s.z,
+                _ => 0.0,
+            };
+            ((anchored, !massless, prio), vol)
         };
         self.asms
             .values()
             .filter(|a| a.parts.iter().any(|r| self.simulates(r)))
             .filter_map(|a| {
                 let b = self.world.bodies.get(a.body).filter(|b| b.is_dynamic())?;
-                let root = a.parts.iter().copied().max_by(|x, y| volume(*x).total_cmp(&volume(*y)))?;
+                let root = a.parts.iter().copied().max_by(|x, y| {
+                    let (kx, vx) = root_key(*x);
+                    let (ky, vy) = root_key(*y);
+                    kx.cmp(&ky).then_with(|| vx.total_cmp(&vy))
+                })?;
                 Some((root, gv(b.linvel()), gv(b.angvel())))
             })
             .collect()
@@ -1838,6 +1889,7 @@ impl Physics {
             sj_cache: None,
             follower_eps: (1e-5, 1e-9),
             fresh: None,
+            anchored_marks: None,
             queued: HashSet::default(),
             mesh_pending: HashMap::default(),
             union_offsets: HashMap::default(),
@@ -2077,10 +2129,10 @@ impl Physics {
             }
         }
         let class = doc.class_of(j);
-        // A kinematic AnimationConstraint (Studio's upgraded avatar joint)
-        // holds its parts like a Motor6D; its parts come from its attachments.
+        // Only a kinematic AnimationConstraint (IsKinematic == true; Studio default is false)
+        // merges its parts rigidly like a Motor6D; non-kinematic ones run as soft springs.
         let animc = class.is_some_and(|c| c == "AnimationConstraint")
-            && !matches!(doc.prop(j, "IsKinematic"), Some(Variant::Bool(false)));
+            && matches!(doc.prop(j, "IsKinematic"), Some(Variant::Bool(true)));
         let rigid = if class.is_some_and(|c| c == "AnimationConstraint") {
             animc
         } else {
@@ -2120,6 +2172,7 @@ impl Physics {
             return;
         };
         self.by_collider.remove(&pb.collider);
+        self.union_offsets.remove(&pb.collider);
         if let Some(sv) = self.studio.as_mut() {
             sv.support_changed(pb.collider);
         }
@@ -2137,6 +2190,13 @@ impl Physics {
         }
     }
 
+    /// Whether `r` is the workspace's `Terrain` instance: an immovable BasePart
+    /// not stored in `self.parts`, so rigid welds to it ground their assembly
+    /// without merging unrelated assemblies through `Terrain`.
+    fn is_terrain(doc: &Document, ws: Ref, r: Ref) -> bool {
+        doc.class_of(r).is_some_and(|c| c == "Terrain") && doc.is_ancestor(ws, r)
+    }
+
     /// Rebuilds the assemblies around `seeds`: everything welded to them and
     /// everything that shared an assembly with them.
     fn build(&mut self, doc: &Document, ws: Ref, seeds: HashSet<Ref>) {
@@ -2150,6 +2210,9 @@ impl Physics {
         stack.sort_unstable_by_key(|r| rbx_dom_weak::ref_order(*r));
         while let Some(r) = stack.pop() {
             if !all.insert(r) {
+                continue;
+            }
+            if Self::is_terrain(doc, ws, r) {
                 continue;
             }
             if let Some(id) = self.parts.get(&r).and_then(|p| p.asm) {
@@ -2237,7 +2300,10 @@ impl Physics {
                 stack.extend(self.neighbours(r));
             }
             group.sort_unstable_by_key(|r| rbx_dom_weak::ref_order(*r));
-            self.add_assembly(doc, &group, &info, &prev_vel);
+            let terrain_grounded = group
+                .iter()
+                .any(|&r| self.neighbours(r).any(|n| Self::is_terrain(doc, ws, n)));
+            self.add_assembly(doc, &group, &info, &prev_vel, terrain_grounded);
             self.rebuilt += 1;
         }
     }
@@ -2248,12 +2314,13 @@ impl Physics {
         group: &[Ref],
         info: &HashMap<Ref, (Xform, Sig)>,
         prev_vel: &HashMap<Ref, (Vec3, Vec3)>,
+        terrain_grounded: bool,
     ) {
         let filtered_out = self
             .step_filter
             .as_ref()
             .is_some_and(|allowed| !group.iter().any(|r| allowed.contains(r)));
-        let anchored = filtered_out || group.iter().any(|r| info[r].1.anchored);
+        let anchored = filtered_out || terrain_grounded || group.iter().any(|r| info[r].1.anchored);
         if anchored {
             // Anchored assembly: plain fixed colliders, never simulated.
             for r in group {
@@ -2295,13 +2362,18 @@ impl Physics {
             }
             return;
         }
-        // The biggest part is the assembly's root.
+        // Studio assembly root priority: Anchored > non-Massless > RootPriority > bounding volume.
         let root = *group
             .iter()
             .max_by(|a, b| {
-                let va = info[*a].1.size;
-                let vb = info[*b].1.size;
-                (va.x * va.y * va.z).total_cmp(&(vb.x * vb.y * vb.z))
+                let sa = &info[*a].1;
+                let sb = &info[*b].1;
+                (sa.anchored, !sa.massless, sa.root_priority)
+                    .cmp(&(sb.anchored, !sb.massless, sb.root_priority))
+                    .then_with(|| {
+                        (sa.size.x * sa.size.y * sa.size.z)
+                            .total_cmp(&(sb.size.x * sb.size.y * sb.size.z))
+                    })
             })
             .expect("non-empty assembly");
         let root_pose = pose(&info[&root].0);
@@ -2433,6 +2505,9 @@ impl Physics {
             if let (Some(sv), Some(co)) = (self.studio.as_mut(), self.world.colliders.get(c)) {
                 sv.note_collider(c, *r, co.shape());
             }
+            if sig.mesh.as_deref().is_some_and(|m| rustudio_core::mesh_bvh::union_offset(m) != Vec3::ZERO) {
+                self.union_offsets.insert(c, offset);
+            }
             if let Some(f) = self.fresh.as_mut() {
                 f.push(*r);
             }
@@ -2482,6 +2557,7 @@ impl Physics {
             id,
             Assembly {
                 body,
+                root,
                 parts: group.to_vec(),
                 last_published: None,
             },
@@ -2676,6 +2752,14 @@ impl Physics {
                 };
                 self.queued.clear();
                 self.reconcile(doc);
+                if let Some(am) = self.anchored_marks.as_mut() {
+                    am.extend(
+                        doc.dom
+                            .descendants_of(ws)
+                            .filter(|i| i.class != "Terrain" && doc::is_a(&i.class, "BasePart"))
+                            .map(|i| i.referent()),
+                    );
+                }
                 for (r, v, w) in saved_vel {
                     if let Some(body) = self.body_of(r) {
                         if let Some(b) = self.world.bodies.get_mut(body) {
@@ -2734,11 +2818,13 @@ impl Physics {
                     | "Material"
                     | "CustomPhysicalProperties"
                     | "Massless"
+                    | "RootPriority"
             )
         };
         // Movers to re-read, attachments that moved between parts, terrain.
         let mut movers: HashSet<Ref> = HashSet::default();
         let mut attachments: HashSet<Ref> = HashSet::default();
+        let mut joint_moved: HashSet<Ref> = HashSet::default();
         let mut terrain = false;
         // Queued refs lost their property names: re-check them all ways.
         for r in &seeds {
@@ -2755,6 +2841,11 @@ impl Physics {
                         }
                         continue;
                     }
+                    if matches!(name.as_str(), "C0" | "C1" | "Transform" | "CurrentAngle")
+                        && self.joints.contains_key(&r)
+                    {
+                        joint_moved.insert(r);
+                    }
                     if self.movers.contains_key(&r)
                         || doc.class_of(r).is_some_and(|c| is_mover_class(&c))
                     {
@@ -2766,6 +2857,11 @@ impl Physics {
                         terrain = true;
                     }
                     if structural(name.as_str()) {
+                        if name == "Anchored" {
+                            if let Some(am) = self.anchored_marks.as_mut() {
+                                am.push(r);
+                            }
+                        }
                         if self.joints.contains_key(&r)
                             || doc.class_of(r).is_some_and(|c| is_rigid_joint(&c))
                         {
@@ -2778,6 +2874,13 @@ impl Physics {
                 doc::Mark::Tree(r) => {
                     for d in doc.subtree(r) {
                         self.note_other(doc, d, &mut movers, &mut attachments, &mut terrain);
+                        if self.anchored_marks.is_some()
+                            && doc.class_of(d).is_some_and(|c| c != "Terrain" && doc::is_a(&c, "BasePart"))
+                        {
+                            if let Some(am) = self.anchored_marks.as_mut() {
+                                am.push(d);
+                            }
+                        }
                         if self.joints.contains_key(&d)
                             || doc.class_of(d).is_some_and(|c| is_rigid_joint(&c))
                         {
@@ -2832,13 +2935,168 @@ impl Physics {
             rustudio_core::bench::add("ps_seeds", 0.0, seeds.len() as u64);
             self.build(doc, ws, seeds.clone());
         }
+        let mut reposed_asms: HashSet<u32> = HashSet::default();
+        if !joint_moved.is_empty() {
+            for &j in &joint_moved {
+                let Some(&(p0, p1)) = self.joints.get(&j) else { continue };
+                if seeds.contains(&p0) || seeds.contains(&p1) {
+                    continue;
+                }
+                if let (Some(a0), Some(a1)) = (
+                    self.parts.get(&p0).and_then(|p| p.asm),
+                    self.parts.get(&p1).and_then(|p| p.asm),
+                ) {
+                    if a0 == a1 {
+                        reposed_asms.insert(a0);
+                    }
+                }
+            }
+            for &asm_id in &reposed_asms {
+                self.repose_assembly(doc, asm_id, &joint_moved);
+            }
+        }
         for r in moved {
             self.server_moved.insert(r);
             if seeds.contains(&r) {
                 continue;
             }
+            // Non-root parts whose CFrame moved due to a rigid joint C0/C1/Transform edit
+            // already had their local pose updated inside the assembly; teleporting the
+            // assembly body to them would yank the whole vehicle/rig instead of the part.
+            if let Some(id) = self.parts.get(&r).and_then(|p| p.asm) {
+                if reposed_asms.contains(&id)
+                    && self.asms.get(&id).is_some_and(|a| a.root != r)
+                {
+                    continue;
+                }
+            }
             let Some(xf) = xform_of(doc, r) else { continue };
             self.teleport(r, &xf);
+        }
+    }
+
+    /// Updates the local poses and collider offsets inside a dynamic assembly when
+    /// one or more of its rigid joints changed `C0`, `C1`, `Transform`, or `CurrentAngle`,
+    /// preserving the rigid body and its velocity without rebuilding or teleporting it.
+    fn repose_assembly(&mut self, doc: &Document, asm_id: u32, edited: &HashSet<Ref>) {
+        let Some((body, root, parts)) = self
+            .asms
+            .get(&asm_id)
+            .map(|a| (a.body, a.root, a.parts.clone()))
+        else {
+            return;
+        };
+        let mut new_local: HashMap<Ref, rp::Pose> = HashMap::default();
+        new_local.insert(root, rp::Pose::IDENTITY);
+        let mut queue: std::collections::VecDeque<Ref> = std::collections::VecDeque::from([root]);
+        while let Some(u) = queue.pop_front() {
+            let u_new = new_local[&u];
+            let Some(u_old) = self.parts.get(&u).map(|p| p.local) else {
+                continue;
+            };
+            let Some(joints) = self.adj.get(&u) else {
+                continue;
+            };
+            for &j in joints {
+                let Some(&(p0, p1)) = self.joints.get(&j) else {
+                    continue;
+                };
+                let forward = u == p0;
+                let v = if forward { p1 } else { p0 };
+                if new_local.contains_key(&v) {
+                    continue;
+                }
+                let Some(v_old) = self
+                    .parts
+                    .get(&v)
+                    .filter(|p| p.asm == Some(asm_id))
+                    .map(|p| p.local)
+                else {
+                    continue;
+                };
+                let rel = if edited.contains(&j) {
+                    if let Some((jp0, jp1, c0, c1)) = joint_frames(doc, j) {
+                        if jp0 == p0 && jp1 == p1 {
+                            let tf = joint_transform_pose(doc, j);
+                            let edge = pose(&c0) * tf * pose(&c1).inverse();
+                            if forward { edge } else { edge.inverse() }
+                        } else {
+                            u_old.inverse() * v_old
+                        }
+                    } else {
+                        u_old.inverse() * v_old
+                    }
+                } else {
+                    u_old.inverse() * v_old
+                };
+                new_local.insert(v, u_new * rel);
+                queue.push_back(v);
+            }
+        }
+        let mut changed_any = false;
+        for &r in &parts {
+            let Some(&nl) = new_local.get(&r) else {
+                continue;
+            };
+            let Some(pb) = self.parts.get(&r) else {
+                continue;
+            };
+            let old = pb.local;
+            let same = (old.translation - nl.translation).length_squared() < 1e-10
+                && old.rotation.dot(nl.rotation).abs() > 1.0 - 1e-7;
+            if same {
+                continue;
+            }
+            let col = pb.collider;
+            let shape_offset = self.shape_offset(col);
+            if let Some(pb_mut) = self.parts.get_mut(&r) {
+                pb_mut.local = nl;
+            }
+            if let Some(c) = self.world.colliders.get_mut(col) {
+                c.set_position_wrt_parent(nl * shape_offset);
+            }
+            changed_any = true;
+        }
+        if !changed_any {
+            return;
+        }
+        if let Some(b) = self.world.bodies.get_mut(body) {
+            b.recompute_mass_properties_from_colliders(&self.world.colliders);
+            b.wake_up(true);
+        }
+        if let Some(sv) = self.studio.as_mut() {
+            let (mut lo, mut hi) = (
+                glam::Vec3::splat(f32::INFINITY),
+                glam::Vec3::splat(f32::NEG_INFINITY),
+            );
+            for &r in &parts {
+                let Some(pb) = self.parts.get(&r) else {
+                    continue;
+                };
+                let Some((_, sig)) = part_sig(doc, r) else {
+                    continue;
+                };
+                let rm = glam::Mat3::from_quat(crate::solver::body::q(pb.local.rotation));
+                let t = crate::solver::body::v(pb.local.translation);
+                let h = studio_extent(&sig) * 0.5;
+                let e = glam::Vec3::new(
+                    rm.row(0).abs().dot(h),
+                    rm.row(1).abs().dot(h),
+                    rm.row(2).abs().dot(h),
+                );
+                lo = lo.min(t - e);
+                hi = hi.max(t + e);
+            }
+            if lo.x.is_finite() {
+                sv.note_box(body, lo, hi);
+                let rlen = if parts.len() == 1 {
+                    part_sig(doc, parts[0])
+                        .map_or(0.5 * (hi - lo).length(), |(_, s)| 0.5 * studio_extent(&s).length())
+                } else {
+                    0.5 * (hi - lo).length()
+                };
+                sv.note_char_len(body, rlen);
+            }
         }
     }
 
@@ -3379,7 +3637,11 @@ impl Physics {
                 let Some(state) = live::rocket(m.inst) else {
                     return None;
                 };
-                let goal = self.part_xform(doc, target).map(|x| x.pos + offset)?;
+                let goal = if target.is_some() {
+                    self.part_xform(doc, target)?.apply(offset)
+                } else {
+                    offset
+                };
                 let f = match state {
                     // Hovering where it reached the target.
                     Some(hold) => force_for((hold - part.pos) * 0.5 / h),
@@ -4708,10 +4970,12 @@ impl Physics {
         sv.throttle_exempt.extend(humanoid_assemblies(&self.hums, &self.parts, &self.asms));
         sv.throttle_exempt.extend(self.link.proxy_bodies());
         let mut ticks = 0u64;
+        let mut catchup_ms = 0.0f32;
         // The floor: after ENV_STARVE_MAX frames without a tick the environment takes one
         // frame's worth even when hurried.
         let floor = if self.env_starved >= ENV_STARVE_MAX { 4 } else { 0 };
         while self.env_owed > 0 && (ticks < floor || !self.hurry.load(std::sync::atomic::Ordering::Relaxed)) {
+            let tick_start = rustudio_core::time::Instant::now();
             let phase = ((4 - self.env_owed % 4) % 4) as u8;
             if let Some(sv) = self.studio.as_mut() {
                 sv.env_phase = Some(phase);
@@ -4731,6 +4995,9 @@ impl Physics {
             self.world_step();
             drop(wsc);
             self.track_velocity_constraints();
+            let tick_ms = tick_start.elapsed().as_secs_f32() * 1000.0;
+            catchup_ms += tick_ms;
+            ema(&mut self.tick_full_ms, tick_ms + self.tick_hurried_ms);
             self.env_owed -= 1;
             ticks += 1;
         }
@@ -4741,6 +5008,11 @@ impl Physics {
         }
         if ticks > 0 {
             self.env_starved = 0;
+            let frame_est = (catchup_ms / ticks as f32 + self.tick_hurried_ms) * 4.0;
+            let frames = ((ticks + 3) / 4).max(1);
+            for _ in 0..frames {
+                self.throttle.record_full_frame(frame_est);
+            }
             rustudio_core::bench::add("physics_env_catchup_ticks", 0.0, ticks);
         }
     }
@@ -5135,6 +5407,23 @@ impl Physics {
     /// inside TargetRadius of its target, then hovers there.
     fn mover_events(&mut self, doc: &Document) {
         let mut reached = Vec::new();
+        let studio_reached: Vec<Ref> = self
+            .studio
+            .as_mut()
+            .map(|sv| sv.joints.reached_rockets.drain(..).collect())
+            .unwrap_or_default();
+        for r in studio_reached {
+            if matches!(live::rocket(r), Some(None)) {
+                let at = self
+                    .movers
+                    .get(&r)
+                    .and_then(|m| self.part_xform(doc, m.part))
+                    .map(|x| x.pos)
+                    .unwrap_or(Vec3::ZERO);
+                live::rocket_hold(r, at);
+                reached.push(r);
+            }
+        }
         for m in self.movers.values() {
             match m.law {
                 Law::BodyPosition { pos, .. } => {
@@ -5146,7 +5435,12 @@ impl Physics {
                 Law::Rocket { target, offset, radius, .. } => {
                     let Some(Some(None)) = Some(live::rocket(m.inst)) else { continue };
                     let Some(at) = self.part_xform(doc, m.part).map(|x| x.pos) else { continue };
-                    let Some(goal) = self.part_xform(doc, target).map(|x| x.pos + offset) else { continue };
+                    let goal = if target.is_some() {
+                        let Some(txf) = self.part_xform(doc, target) else { continue };
+                        txf.apply(offset)
+                    } else {
+                        offset
+                    };
                     if (goal - at).length() <= radius {
                         live::rocket_hold(m.inst, at);
                         reached.push(m.inst);
@@ -7677,6 +7971,89 @@ mod tests {
         assert_eq!(p.counts(), (1, 3));
     }
 
+    #[test]
+    fn weld_c0_update_reposes_child_without_teleporting_assembly() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        // Root (larger volume) + welded child ("Wheel") moving at horizontal velocity.
+        let root = doc.dom.insert(
+            ws,
+            part("Root", Vec3::new(0.0, 50.0, 0.0), false)
+                .with_property("Size", Vector3::new(4.0, 2.0, 4.0)),
+        );
+        let wheel = doc.dom.insert(
+            ws,
+            part("Wheel", Vec3::new(0.0, 49.0, 0.0), false)
+                .with_property("Size", Vector3::new(1.0, 1.0, 1.0))
+                .with_property("CanCollide", false),
+        );
+        let weld = doc.dom.insert(
+            root,
+            InstanceBuilder::new("Weld")
+                .with_property("Part0", root)
+                .with_property("Part1", wheel)
+                .with_property(
+                    "C0",
+                    Xform { pos: Vec3::new(0.0, -1.0, 0.0), rot: Mat3::IDENTITY }.to_cframe(),
+                ),
+        );
+        let mut p = Physics::new(&mut doc);
+        assert_eq!(p.counts().0, 1, "one dynamic assembly");
+        p.set_velocity(root, Vec3::new(24.0, 0.0, 0.0));
+        p.sync(&mut doc);
+        p.step(&mut doc, 1.0 / 60.0);
+
+        let root_before = xform_of(&doc, root).unwrap();
+        let new_c0 = Xform {
+            pos: Vec3::new(0.0, 0.75, 0.0),
+            rot: Mat3::from_rotation_y(std::f32::consts::FRAC_PI_4),
+        };
+        let expected_wheel = Xform {
+            pos: root_before.apply(new_c0.pos),
+            rot: root_before.rot * new_c0.rot,
+        };
+        // Mimic runtime.rs: editing Weld.C0 marks both Weld.C0 and Wheel.CFrame.
+        doc.set_prop_live(weld, ustr("C0"), Variant::CFrame(new_c0.to_cframe()));
+        doc.set_prop_live(wheel, ustr("CFrame"), Variant::CFrame(expected_wheel.to_cframe()));
+        p.sync(&mut doc);
+        p.step(&mut doc, 1.0 / 60.0);
+
+        let root_after = xform_of(&doc, root).unwrap();
+        let wheel_after = xform_of(&doc, wheel).unwrap();
+        // Root must NOT have teleported up by +1.75 or rotated by 45 deg!
+        assert!(
+            (root_after.pos.y - root_before.pos.y).abs() < 0.25,
+            "root jumped vertically: before={:?} after={:?}",
+            root_before.pos,
+            root_after.pos
+        );
+        assert!(
+            root_after.pos.x > root_before.pos.x + 0.2,
+            "root preserved horizontal motion: before={:?} after={:?}",
+            root_before.pos,
+            root_after.pos
+        );
+        assert!(
+            root_after.rot.abs_diff_eq(root_before.rot, 0.05),
+            "root did not twist with wheel steer: before={:?} after={:?}",
+            root_before.rot,
+            root_after.rot
+        );
+        // Wheel must sit at Root * new_c0 in both doc and collider.
+        let rel_pos = root_after.rot.transpose() * (wheel_after.pos - root_after.pos);
+        let rel_rot = root_after.rot.transpose() * wheel_after.rot;
+        assert!(
+            (rel_pos - new_c0.pos).length() < 1e-3,
+            "wheel local pos follows C0: got={rel_pos:?} want={:?}",
+            new_c0.pos
+        );
+        assert!(
+            rel_rot.abs_diff_eq(new_c0.rot, 1e-3),
+            "wheel local rot follows C0: got={rel_rot:?} want={:?}",
+            new_c0.rot
+        );
+    }
+
     /// A live Team Create place (and a file) keeps a WeldConstraint's parts
     /// as Part0Internal / Part1Internal and its Enabled as State: Studio
     /// saves 3 enabled / 0 disabled, the live wire sends 1 (Place E's back rod
@@ -8208,6 +8585,87 @@ mod tests {
             vel.y > 0.25 && vel.y < 0.75,
             "R6 submerged float rate while swimming forward should match Studio (~0.45): got {:.3}",
             vel.y
+        );
+    }
+
+    #[test]
+    fn unanchored_parts_welded_to_terrain_stay_static() {
+        for joint_class in ["Weld", "Snap", "WeldConstraint"] {
+            let mut doc = Document::new_place();
+            let ws = doc.workspace().unwrap();
+            let terrain = doc
+                .find_child(ws, "Terrain")
+                .unwrap_or_else(|| doc.dom.insert(ws, InstanceBuilder::new("Terrain").with_name("Terrain")));
+            let p1 = doc.dom.insert(ws, part("Base", Vec3::new(0.0, 50.0, 0.0), false));
+            let p2 = doc.dom.insert(ws, part("Top", Vec3::new(0.0, 54.0, 0.0), false));
+            doc.dom.insert(
+                p1,
+                InstanceBuilder::new(joint_class)
+                    .with_property("Part0", Variant::Ref(terrain))
+                    .with_property("Part1", Variant::Ref(p1)),
+            );
+            doc.dom.insert(
+                p2,
+                InstanceBuilder::new("WeldConstraint")
+                    .with_property("Part0", Variant::Ref(p1))
+                    .with_property("Part1", Variant::Ref(p2)),
+            );
+            let mut p = Physics::new(&mut doc);
+            run(&mut p, &mut doc, 30);
+            let y1 = xform_of(&doc, p1).unwrap().pos.y;
+            let y2 = xform_of(&doc, p2).unwrap().pos.y;
+            assert!(
+                (y1 - 50.0).abs() < 1e-3 && (y2 - 54.0).abs() < 1e-3,
+                "{joint_class} to Terrain should keep assembly static, got y1={y1}, y2={y2}"
+            );
+            assert!(p.parts[&p1].asm.is_none(), "{joint_class}: p1 should be grounded");
+            assert!(p.parts[&p2].asm.is_none(), "{joint_class}: p2 should be grounded");
+        }
+    }
+
+    #[test]
+    fn parts_separately_welded_to_terrain_do_not_fuse_when_one_weld_breaks() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let terrain = doc
+            .find_child(ws, "Terrain")
+            .unwrap_or_else(|| doc.dom.insert(ws, InstanceBuilder::new("Terrain").with_name("Terrain")));
+        let a = doc.dom.insert(ws, part("PartA", Vec3::new(-10.0, 50.0, 0.0), false));
+        let b = doc.dom.insert(ws, part("PartB", Vec3::new(10.0, 50.0, 0.0), false));
+        let wa = doc.dom.insert(
+            a,
+            InstanceBuilder::new("WeldConstraint")
+                .with_property("Part0", Variant::Ref(terrain))
+                .with_property("Part1", Variant::Ref(a)),
+        );
+        let _wb = doc.dom.insert(
+            b,
+            InstanceBuilder::new("WeldConstraint")
+                .with_property("Part0", Variant::Ref(terrain))
+                .with_property("Part1", Variant::Ref(b)),
+        );
+        let mut p = Physics::new(&mut doc);
+        run(&mut p, &mut doc, 10);
+        assert!((xform_of(&doc, a).unwrap().pos.y - 50.0).abs() < 1e-3);
+        assert!((xform_of(&doc, b).unwrap().pos.y - 50.0).abs() < 1e-3);
+        let col_b_before = p.parts[&b].collider;
+
+        // Break PartA's weld to Terrain; PartA must fall while PartB stays static and untouched.
+        doc.dom
+            .get_by_ref_mut(wa)
+            .unwrap()
+            .properties
+            .insert(ustr("Enabled"), Variant::Bool(false));
+        doc.mark_prop(wa, ustr("Enabled"));
+        run(&mut p, &mut doc, 30);
+
+        let ya = xform_of(&doc, a).unwrap().pos.y;
+        let yb = xform_of(&doc, b).unwrap().pos.y;
+        assert!(ya < 45.0, "PartA should fall after its Terrain weld breaks, got y={ya}");
+        assert!((yb - 50.0).abs() < 1e-3, "PartB must stay static, got y={yb}");
+        assert_eq!(
+            p.parts[&b].collider, col_b_before,
+            "DFS must stop at Terrain so breaking PartA's weld does not rebuild PartB"
         );
     }
 }

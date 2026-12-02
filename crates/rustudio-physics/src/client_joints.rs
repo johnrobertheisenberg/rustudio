@@ -23,7 +23,7 @@ use rustudio_core::doc::{self, Document};
 use rustudio_core::math::Xform;
 
 /// Joint classes that hold two parts by C0 / C1.
-const JOINTS: [&str; 7] = ["Motor6D", "Weld", "Motor", "ManualWeld", "Snap", "Glue", "AnimationConstraint"];
+const JOINTS: [&str; 8] = ["Motor6D", "Weld", "Motor", "ManualWeld", "Snap", "Glue", "ManualGlue", "AnimationConstraint"];
 /// Rigid constraints without C0 / C1 (see the module note).
 const RIGID: [&str; 2] = ["WeldConstraint", "RigidConstraint"];
 
@@ -150,6 +150,33 @@ fn part_ref(d: &Document, j: Ref, k: Ustr) -> Option<Ref> {
 
 fn anchored(d: &Document, p: Ref) -> bool {
     matches!(d.prop_key(p, ukey!("Anchored")), Some(Variant::Bool(true)))
+}
+
+/// Resolves an Attachment or Bone (including nested Attachments/Bones) to its
+/// owning BasePart and frame in that part's local space.
+fn attachment_in_part(cd: &Document, a: Ref) -> Option<(Ref, Xform)> {
+    rustudio_core::attachment::in_part(cd, a, true)
+}
+
+fn is_identity(xf: &Xform) -> bool {
+    xf.pos.length_squared() < 1e-12 && xf.rot.abs_diff_eq(glam::Mat3::IDENTITY, 1e-6)
+}
+
+/// Joint's Transform, falling back to `CurrentAngle` (rotation around local Z)
+/// for `Motor` / `Motor6D` when `Transform` is identity.
+fn joint_transform(joint: &Instance, ident: Xform) -> Xform {
+    let t = cframe_for(joint, ukey!("Transform")).unwrap_or(ident);
+    if matches!(joint.class.as_str(), "Motor" | "Motor6D") && is_identity(&t) {
+        let angle = match joint.properties.get(&ukey!("CurrentAngle")) {
+            Some(Variant::Float32(v)) if v.is_finite() => *v,
+            Some(Variant::Float64(v)) if v.is_finite() => *v as f32,
+            _ => 0.0,
+        };
+        if angle != 0.0 {
+            return Xform { pos: glam::Vec3::ZERO, rot: glam::Mat3::from_rotation_z(angle) };
+        }
+    }
+    t
 }
 
 impl ClientJoints {
@@ -310,7 +337,7 @@ impl ClientJoints {
                 continue;
             }
             let ident = Xform::from_cframe(&rbx_dom_weak::types::CFrame::identity());
-            let t = cframe_for(joint, ukey!("Transform")).unwrap_or(ident);
+            let t = joint_transform(joint, ident);
             let i = edges.len();
             edges.push((p0, p1, compose(&c0, &t), c1));
             by_part.entry(p0).or_default().push(i);
@@ -385,17 +412,24 @@ impl ClientJoints {
             if disabled {
                 return None;
             }
+            if class == "AnimationConstraint" {
+                if let (Some(a0), Some(a1)) = (part_ref(cd, j, ukey!("Attachment0")), part_ref(cd, j, ukey!("Attachment1"))) {
+                    let ((p0, c0), (p1, c1)) = (attachment_in_part(cd, a0)?, attachment_in_part(cd, a1)?);
+                    return Some((p0, p1, c0, c1));
+                }
+            }
             return rustudio_core::body::joint_frames_for(cd, joint);
         }
         if !rustudio_core::body::joint_enabled(cd, j) {
             return None;
         }
-        let (p0, p1) = rustudio_core::body::joint_parts(cd, j)?;
         let ident = Xform::from_cframe(&rbx_dom_weak::types::CFrame::identity());
         if class == "RigidConstraint" {
-            let a = |k: Ustr| part_ref(cd, j, k).and_then(|a| cframe(cd, a, ukey!("CFrame"))).unwrap_or(ident);
-            return Some((p0, p1, a(ukey!("Attachment0")), a(ukey!("Attachment1"))));
+            let (a0, a1) = (part_ref(cd, j, ukey!("Attachment0"))?, part_ref(cd, j, ukey!("Attachment1"))?);
+            let ((p0, c0), (p1, c1)) = (attachment_in_part(cd, a0)?, attachment_in_part(cd, a1)?);
+            return Some((p0, p1, c0, c1));
         }
+        let (p0, p1) = rustudio_core::body::joint_parts(cd, j)?;
         match self.welds.get(&j) {
             Some(&(a, b, rel)) if a == p0 && b == p1 => Some((p0, p1, rel, ident)),
             _ => {
@@ -600,6 +634,18 @@ impl ClientJoints {
                         if let Some(Variant::Ref(r)) = joint.properties.get(&k) {
                             if r.is_some() {
                                 reads.push(*r);
+                                // Track ancestor Attachments / Bones up to the owning BasePart.
+                                if k == ukey!("Attachment0") || k == ukey!("Attachment1") {
+                                    let mut cur = cd.dom.get_by_ref(*r).map(|i| i.parent());
+                                    while let Some(anc) = cur.filter(|x| x.is_some()) {
+                                        let Some(ai) = cd.dom.get_by_ref(anc) else { break };
+                                        if doc::is_a(&ai.class, "BasePart") {
+                                            break;
+                                        }
+                                        reads.push(anc);
+                                        cur = Some(ai.parent());
+                                    }
+                                }
                             }
                         }
                     }
@@ -610,7 +656,7 @@ impl ClientJoints {
                 if track {
                     reads.extend([p0, p1]);
                 }
-                let t = cframe_for(joint, ukey!("Transform")).unwrap_or(ident);
+                let t = joint_transform(joint, ident);
                 scratch.edges.push(RigEdge {
                     parts: [p0, p1],
                     frames: [compose(&c0, &t), c1],

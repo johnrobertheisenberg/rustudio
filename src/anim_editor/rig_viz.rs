@@ -1,5 +1,5 @@
 //! 3D Viewport Microbone Visualization, FloorGrid, and SelectionBox adornments
-//! for RusTudio's native `AnimationClipEditor`.
+//! for Rustudio's native `AnimationClipEditor`.
 //!
 //! Derived from:
 //! - `Util/RigVisualization` & `Util/Adorn`

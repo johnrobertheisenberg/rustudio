@@ -47,6 +47,36 @@ pub fn world(d: &Document, r: Ref, transformed: bool) -> Option<Xform> {
     Some(compose(parent(d, r, true)?, local(d, r, transformed)))
 }
 
+/// Resolves an Attachment or Bone (including nested Attachments/Bones) to its
+/// owning BasePart and frame in that part's local space, without round-tripping
+/// through the part's world CFrame.
+pub fn in_part(d: &Document, r: Ref, transformed: bool) -> Option<(Ref, Xform)> {
+    let mut chain = Vec::new();
+    let mut cur = d.dom.get_by_ref(r)?.parent();
+    let mut steps = 0u32;
+    while let Some(i) = d.dom.get_by_ref(cur) {
+        steps += 1;
+        if steps > 4096 { return None; }
+        if doc::is_a(&i.class, "Attachment") {
+            chain.push(cur);
+            cur = i.parent();
+        } else if doc::is_a(&i.class, "BasePart") {
+            if chain.is_empty() {
+                return Some((cur, local(d, r, transformed)));
+            }
+            let mut result = identity();
+            for a in chain.into_iter().rev() {
+                result = compose(result, local(d, a, true));
+            }
+            result = compose(result, local(d, r, transformed));
+            return Some((cur, result));
+        } else {
+            cur = i.parent();
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 #[path = "selftest/attachment.rs"]
 mod tests;

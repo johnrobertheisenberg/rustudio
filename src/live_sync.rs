@@ -361,18 +361,35 @@ pub fn renew_shared_script_guids(doc: &mut Document, model: &LiveModel, marks: &
 /// properties from `api-dump.json`.
 pub fn server_owned(class: &str, name: &str) -> bool {
     use rbx_reflection::{PropertyKind, PropertySerialization, PropertyTag};
-    if matches!(name, "numExpectedDirectChildren" | "NetworkOwnerV3" | "NetworkOwnerV2" | "NetworkIsSleeping") {
+    if matches!(
+        name,
+        "numExpectedDirectChildren" | "NetworkOwnerV3" | "NetworkOwnerV2" | "NetworkIsSleeping"
+    ) {
+        return true;
+    }
+    // Terrain voxel grids replicate over 0x8d ClusterItem, never as a 0x03
+    // ChangeProperty; sending SmoothGrid as a property fails sync and blocks saving.
+    if class == "Terrain" && matches!(name, "SmoothGrid" | "PhysicsGrid") {
+        return true;
+    }
+    // Local-only Studio viewport toggle (Explorer eye icon on StarterGui).
+    if class == "StarterGui" && name == "ShowDevelopmentGui" {
         return true;
     }
     let has_wire_alias = rustudio_net::writer::wire_name(name) != name;
     let db = rustudio_core::doc::db();
     if let Some(cls) = db.classes.get(class) {
         if let Some(p) = db.superclasses_iter(cls).find_map(|c| c.properties.get(name)) {
+            if !has_wire_alias
+                && !matches!(name, "Source" | "ScriptGuid")
+                && p.tags.contains(&PropertyTag::NotReplicated)
+            {
+                return true;
+            }
             if !matches!(p.kind, PropertyKind::Canonical { serialization: PropertySerialization::DoesNotSerialize }) {
                 return false;
             }
-            return p.tags.contains(&PropertyTag::NotScriptable)
-                || (!has_wire_alias && p.tags.contains(&PropertyTag::NotReplicated));
+            return p.tags.contains(&PropertyTag::NotScriptable);
         }
     }
     if !has_wire_alias {

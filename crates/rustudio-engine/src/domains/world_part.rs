@@ -79,7 +79,7 @@ pub struct Graph {
 }
 
 fn rigid_joint(class: &str) -> bool {
-    class == "WeldConstraint"
+    matches!(class, "WeldConstraint" | "RigidConstraint")
         || doc::is_a(class, "JointInstance")
             && !matches!(class, "Rotate" | "RotateP" | "RotateV" | "VelocityMotor")
 }
@@ -88,11 +88,13 @@ fn anchored(d: &Document, r: Ref) -> bool {
     boolp(d, r, "Anchored", false) || d.class_of(r).is_some_and(|c| c == "Terrain")
 }
 
-/// 0 other, 1 part, 2 joint, 3 constraint.
+/// 0 other, 1 part, 2 Part0/Part1 joint, 3 Attachment0/Attachment1 constraint.
 fn kind_of(class: &str) -> u8 {
     if doc::is_a(class, "BasePart") {
         1
-    } else if rigid_joint(class) || doc::is_a(class, "JointInstance") {
+    } else if class == "WeldConstraint"
+        || (doc::is_a(class, "JointInstance") && class != "VelocityMotor")
+    {
         2
     } else if doc::is_a(class, "Constraint") && class != "NoCollisionConstraint" {
         3
@@ -112,7 +114,7 @@ fn joint_rec(d: &Document, ws: Ref, r: Ref, kind: u8, class: &str) -> JointRec {
                 rec.atts.push(a);
             }
         }
-        let pp = |k: &str| refp(d, r, k).and_then(|a| d.dom.get_by_ref(a)).map(|a| a.parent());
+        let pp = |k: &str| refp(d, r, k).and_then(|a| rustudio_core::body::attachment_part(d, a));
         (pp("Attachment0"), pp("Attachment1"))
     };
     for p in [pair.0, pair.1].into_iter().flatten() {
@@ -122,13 +124,14 @@ fn joint_rec(d: &Document, ws: Ref, r: Ref, kind: u8, class: &str) -> JointRec {
     }
     if let (Some(a), Some(b)) = pair {
         // A kinematic AnimationConstraint (the avatar joint upgrade's rig
-        // joint) holds its parts rigidly, like a Motor6D: Studio reports
-        // one 14.2551 assembly rooted at the HumanoidRootPart.
+        // joint) holds its parts rigidly, like a Motor6D; non-kinematic
+        // AnimationConstraints (Studio's default IsKinematic=false) are soft
+        // spring constraints between separate assemblies.
         let kinematic_ac = class == "AnimationConstraint"
-            && boolp(d, r, "IsKinematic", true);
+            && boolp(d, r, "IsKinematic", false);
         if a != b
             && (rigid_joint(class) || kinematic_ac)
-            && boolp(d, r, "Enabled", true)
+            && rustudio_core::body::joint_enabled(d, r)
             && is_part(d, a)
             && is_part(d, b)
             && d.is_ancestor(ws, a)
@@ -315,13 +318,12 @@ fn pick_root(d: &Document, members: &[Ref]) -> (Ref, bool) {
     if let Some(a) = members.iter().find(|r| anchored(d, **r)) {
         return (*a, true);
     }
+    // Studio Section 4 oracle: Anchored > non-Massless > RootPriority > bounding volume.
     let key = |r: Ref| {
         let s = v3p(d, r, "Size").unwrap_or(Vec3::ONE);
-        let hrp = d.dom.get_by_ref(r).is_some_and(|i| i.name == "HumanoidRootPart");
         (
             !boolp(d, r, "Massless", false),
             rustudio_render::scene::f32_of(d.prop(r, "RootPriority")).unwrap_or(0.0) as i32,
-            hrp,
             s.x * s.y * s.z,
             s.max_element(),
         )
@@ -330,9 +332,9 @@ fn pick_root(d: &Document, members: &[Ref]) -> (Ref, bool) {
     let mut bk = key(best);
     for r in &members[1..] {
         let k = key(*r);
-        let better = (k.0, k.1, k.2) > (bk.0, bk.1, bk.2)
-            || (k.0, k.1, k.2) == (bk.0, bk.1, bk.2)
-                && (k.3 > bk.3 + 1e-6 || (k.3 - bk.3).abs() <= 1e-6 && k.4 > bk.4);
+        let better = (k.0, k.1) > (bk.0, bk.1)
+            || (k.0, k.1) == (bk.0, bk.1)
+                && (k.2 > bk.2 + 1e-6 || (k.2 - bk.2).abs() <= 1e-6 && k.3 > bk.3);
         if better {
             best = *r;
             bk = k;
@@ -350,7 +352,17 @@ thread_local! {
 fn structural_prop(name: &str) -> bool {
     matches!(
         name,
-        "Part0" | "Part1" | "Attachment0" | "Attachment1" | "Enabled" | "Anchored" | "Massless" | "RootPriority" | "Parent"
+        "Part0"
+            | "Part1"
+            | "Attachment0"
+            | "Attachment1"
+            | "Enabled"
+            | "State"
+            | "IsKinematic"
+            | "Anchored"
+            | "Massless"
+            | "RootPriority"
+            | "Parent"
     )
 }
 
@@ -418,8 +430,8 @@ impl Graph {
                     let n = name.as_str();
                     if structural_prop(n) {
                         self.touch(d, r, &mut dj, &mut dp);
-                    } else if matches!(n, "Size" | "Name") && self.in_multi(r) {
-                        // the root pick weighs these among joined parts
+                    } else if n == "Size" && self.in_multi(r) {
+                        // the root pick weighs bounding volume among joined parts
                         dp.insert(r);
                     }
                 }
@@ -827,7 +839,7 @@ impl Graph {
 }
 
 fn joint_class(class: &str) -> bool {
-    doc::is_a(class, "JointInstance")
+    (doc::is_a(class, "JointInstance") && class != "VelocityMotor")
         || class == "WeldConstraint"
         || (doc::is_a(class, "Constraint") && class != "NoCollisionConstraint")
 }
@@ -902,6 +914,9 @@ impl Graph {
     }
     pub fn joints_of(&self, r: Ref) -> Vec<Ref> {
         self.joints.get(&r).cloned().unwrap_or_default()
+    }
+    pub fn has_joints(&self, r: Ref) -> bool {
+        self.joints.contains_key(&r)
     }
 
     /// The other parts a script's CFrame write on `r` carries along: `r`'s
@@ -1165,10 +1180,14 @@ fn pose_walk(
                     pos: a.rot.transpose() * (b.pos - a.pos),
                     rot: a.rot.transpose() * b.rot,
                 };
+                // Only Motor / Motor6D carry a stepped Transform / CurrentAngle between
+                // C0 and C1; rigid Weld / Snap / Glue joints always satisfy Part1 = Part0 * C0 * C1^-1.
+                let is_motor = d.class_of(*j).is_some_and(|c| matches!(c.as_str(), "Motor" | "Motor6D"));
                 let offset = match edit {
                     JointPoseEdit::Activate => cf_mul(&c0, &cf_inv(&c1)),
-                    JointPoseEdit::C0(old) => cf_mul(&cf_mul(&c0, &cf_inv(old)), &relative(a, b)),
-                    JointPoseEdit::C1(old) => cf_mul(&relative(a, b), &cf_mul(old, &cf_inv(&c1))),
+                    JointPoseEdit::C0(old) if is_motor => cf_mul(&cf_mul(&c0, &cf_inv(old)), &relative(a, b)),
+                    JointPoseEdit::C1(old) if is_motor => cf_mul(&relative(a, b), &cf_mul(old, &cf_inv(&c1))),
+                    JointPoseEdit::C0(_) | JointPoseEdit::C1(_) => cf_mul(&c0, &cf_inv(&c1)),
                 };
                 child_after = cf_mul(&after, &if forward { offset } else { cf_inv(&offset) });
             } else if before != after {
@@ -2192,10 +2211,190 @@ fn parts_of(d: &Document, objs: &[Ref]) -> Vec<Ref> {
     set
 }
 
+/// Local `(u, v, n)` right-handed face basis for face index
+/// `0=+X, 1=+Y, 2=+Z, 3=-X, 4=-Y, 5=-Z` (matches Studio Section 2 `C0`/`C1` frames).
+fn face_local_basis(face: usize) -> (Vec3, Vec3, Vec3) {
+    match face {
+        0 => (Vec3::NEG_Z, Vec3::Y, Vec3::X),      // +X Right
+        1 => (Vec3::NEG_X, Vec3::Z, Vec3::Y),      // +Y Top
+        2 => (Vec3::X, Vec3::Y, Vec3::Z),          // +Z Back
+        3 => (Vec3::Z, Vec3::Y, Vec3::NEG_X),      // -X Left
+        4 => (Vec3::X, Vec3::Z, Vec3::NEG_Y),      // -Y Bottom
+        _ => (Vec3::NEG_X, Vec3::Y, Vec3::NEG_Z),  // -Z Front
+    }
+}
+
+/// Half-extents `(hu, hv, hn)` of box `size` along `(u, v, n)` of `face`.
+fn face_half_extents(size: Vec3, face: usize) -> (f32, f32, f32) {
+    let h = size * 0.5;
+    match face {
+        0 | 3 => (h.z, h.y, h.x),
+        1 | 4 => (h.x, h.z, h.y),
+        _ => (h.x, h.y, h.z),
+    }
+}
+
+/// Computes Studio's exact contact joint `(C0, C1, half_u, half_v)` for `Part0`
+/// (face `f0`) touching `Part1` (face `f1`).
+fn contact_joint_frames(
+    p0: &(Xform, Vec3),
+    f0: usize,
+    p1: &(Xform, Vec3),
+    f1: usize,
+) -> (Xform, Xform, f32, f32) {
+    let (u0_l, v0_l, n0_l) = face_local_basis(f0);
+    let (hu0, hv0, hn0) = face_half_extents(p0.1, f0);
+    let (u1_l, v1_l, n1_l) = face_local_basis(f1);
+    let (hu1, hv1, hn1) = face_half_extents(p1.1, f1);
+
+    let rot_w = p0.0.rot * Mat3::from_cols(u0_l, v0_l, n0_l);
+    let u_w = rot_w.x_axis;
+    let v_w = rot_w.y_axis;
+    let face0_center = p0.0.pos + (p0.0.rot * n0_l) * hn0;
+    let face1_center = p1.0.pos + (p1.0.rot * n1_l) * hn1;
+
+    let project_bounds = |center: Vec3, tu: Vec3, tv: Vec3, hu: f32, hv: f32| -> (f32, f32, f32, f32) {
+        let mut u_min = f32::INFINITY;
+        let mut u_max = f32::NEG_INFINITY;
+        let mut v_min = f32::INFINITY;
+        let mut v_max = f32::NEG_INFINITY;
+        for su in [-1.0f32, 1.0] {
+            for sv in [-1.0f32, 1.0] {
+                let pt = center + tu * (su * hu) + tv * (sv * hv) - face0_center;
+                let u = pt.dot(u_w);
+                let v = pt.dot(v_w);
+                u_min = u_min.min(u);
+                u_max = u_max.max(u);
+                v_min = v_min.min(v);
+                v_max = v_max.max(v);
+            }
+        }
+        (u_min, u_max, v_min, v_max)
+    };
+
+    let (u0_min, u0_max, v0_min, v0_max) =
+        project_bounds(face0_center, p0.0.rot * u0_l, p0.0.rot * v0_l, hu0, hv0);
+    let (u1_min, u1_max, v1_min, v1_max) =
+        project_bounds(face1_center, p1.0.rot * u1_l, p1.0.rot * v1_l, hu1, hv1);
+
+    let u_lo = u0_min.max(u1_min);
+    let u_hi = u0_max.min(u1_max);
+    let v_lo = v0_min.max(v1_min);
+    let v_hi = v0_max.min(v1_max);
+    let (center_u, half_u) = if u_hi >= u_lo {
+        ((u_lo + u_hi) * 0.5, (u_hi - u_lo) * 0.5)
+    } else {
+        (0.0, 0.0)
+    };
+    let (center_v, half_v) = if v_hi >= v_lo {
+        ((v_lo + v_hi) * 0.5, (v_hi - v_lo) * 0.5)
+    } else {
+        (0.0, 0.0)
+    };
+
+    let joint_w = Xform {
+        pos: face0_center + u_w * center_u + v_w * center_v,
+        rot: rot_w,
+    };
+    let c0 = mul(&p0.0.inverse(), &joint_w).orthonormalized();
+    let c1 = mul(&p1.0.inverse(), &joint_w).orthonormalized();
+    (c0, c1, half_u, half_v)
+}
+
+/// Studio's exact 10×10 `SurfaceType` matrix for `MakeJoints` (82 created, 18 empty).
+/// Given target part `B` (`sb`) touching neighbor `A` (`sa`), returns
+/// `(joint_class, p0_is_a)`.
+fn surface_joint_spec(sb: u32, sa: u32) -> Option<(&'static str, bool)> {
+    let rotating = |s: u32| match s {
+        6 => Some("Rotate"),
+        7 => Some("RotateV"),
+        8 => Some("RotateP"),
+        _ => None,
+    };
+    if let Some(cls) = rotating(sb) {
+        return Some((cls, false));
+    }
+    if let Some(cls) = rotating(sa) {
+        return Some((cls, true));
+    }
+    if sb == 2 || sa == 2 {
+        return Some(("Weld", false));
+    }
+    if sb == 1 || sa == 1 {
+        return Some(("Glue", false));
+    }
+    if matches!((sb, sa), (3, 4) | (4, 3) | (3, 5) | (5, 3) | (4, 5) | (5, 4) | (5, 5)) {
+        return Some(("Snap", false));
+    }
+    None
+}
+
+/// `BasePart:MakeJoints()` / `Model:MakeJoints()`: creates surface joints for
+/// touching coplanar faces using Studio's exact 10×10 `SurfaceType` matrix.
+pub fn make_surface_joints(lua: &Lua, target: Ref) -> mlua::Result<()> {
+    let specs: Vec<(&'static str, Ref, Ref, Xform, Xform, f32, f32)> = {
+        let w = world(lua)?;
+        let d = w.d();
+        let Some(ws) = d.workspace() else { return Ok(()) };
+        let targets: Vec<Ref> = parts_of(d, &[target])
+            .into_iter()
+            .filter(|r| d.is_ancestor(ws, *r) && d.class_of(*r).is_some_and(|c| c != "Terrain"))
+            .collect();
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let all_parts: Vec<Ref> = parts_of(d, &[ws])
+            .into_iter()
+            .filter(|r| d.class_of(*r).is_some_and(|c| c != "Terrain"))
+            .collect();
+        let mut seen: HashSet<(Ref, Ref)> = HashSet::new();
+        let mut out = Vec::new();
+        for &b in &targets {
+            let Some(ob) = part_obb(d, b) else { continue };
+            for &a in &all_parts {
+                if a == b || seen.contains(&(b, a)) || seen.contains(&(a, b)) {
+                    continue;
+                }
+                let Some(oa) = part_obb(d, a) else { continue };
+                let Some((fb, fa)) = touching_faces(&ob, &oa) else { continue };
+                let sb = rustudio_render::scene::enum_u32(d.prop(b, surface_prop(fb))).unwrap_or(0);
+                let sa = rustudio_render::scene::enum_u32(d.prop(a, surface_prop(fa))).unwrap_or(0);
+                let Some((cls, p0_is_a)) = surface_joint_spec(sb, sa) else { continue };
+                seen.insert((b, a));
+                let (p0, p1, c0, c1, hu, hv) = if p0_is_a {
+                    let (c0, c1, hu, hv) = contact_joint_frames(&oa, fa, &ob, fb);
+                    (a, b, c0, c1, hu, hv)
+                } else {
+                    let (c0, c1, hu, hv) = contact_joint_frames(&ob, fb, &oa, fa);
+                    (b, a, c0, c1, hu, hv)
+                };
+                out.push((cls, p0, p1, c0, c1, hu, hv));
+            }
+        }
+        out
+    };
+    for (cls, p0, p1, c0, c1, hu, hv) in specs {
+        let j = crate::runtime::ext::create_any(lua, cls)?;
+        store_prop(lua, j, "Part0", Variant::Ref(p0))?;
+        store_prop(lua, j, "Part1", Variant::Ref(p1))?;
+        store_prop(lua, j, "C0", Variant::CFrame(c0.to_cframe()))?;
+        store_prop(lua, j, "C1", Variant::CFrame(c1.to_cframe()))?;
+        if cls == "Glue" {
+            let v3 = |x: f32, y: f32| Variant::Vector3(rbx_dom_weak::types::Vector3::new(x, y, 0.0));
+            store_prop(lua, j, "F0", v3(-hu, -hv))?;
+            store_prop(lua, j, "F1", v3(-hu, hv))?;
+            store_prop(lua, j, "F2", v3(hu, hv))?;
+            store_prop(lua, j, "F3", v3(hu, -hv))?;
+        }
+        set_parent(lua, j, p0)?;
+    }
+    Ok(())
+}
+
 /// Welds parts of `set` to the `others` whose faces they sit on (mode 0
 /// All: any touching faces; 1 Surface: a joinable surface on either side).
 fn weld_touching(lua: &Lua, set: &[Ref], others: &[Ref], mode: u32) -> mlua::Result<()> {
-    let pairs: Vec<(Ref, Ref)> = {
+    let pairs: Vec<(Ref, Ref, Xform, Xform)> = {
         let w = world(lua)?;
         let d = w.d();
         let mut v = Vec::new();
@@ -2209,25 +2408,19 @@ fn weld_touching(lua: &Lua, set: &[Ref], others: &[Ref], mode: u32) -> mlua::Res
                 if let Some((fa, fb)) = touching_faces(&oa, &ob) {
                     let st = |r: Ref, f: usize| rustudio_render::scene::enum_u32(d.prop(r, surface_prop(f))).unwrap_or(0);
                     if mode == 0 || JOINABLE.contains(&st(*a, fa)) || JOINABLE.contains(&st(*b, fb)) {
-                        v.push((*a, *b));
+                        let (c0, c1, _, _) = contact_joint_frames(&oa, fa, &ob, fb);
+                        v.push((*a, *b, c0, c1));
                     }
                 }
             }
         }
         v
     };
-    for (a, b) in pairs {
+    for (a, b, c0, c1) in pairs {
         let j = crate::runtime::ext::create_any(lua, "Weld")?;
-        let c1 = {
-            let w = world(lua)?;
-            let d = w.d();
-            let id = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
-            let xa = xf(d, a, "CFrame").unwrap_or(id);
-            let xb = xf(d, b, "CFrame").unwrap_or(id);
-            mul(&xb.inverse(), &xa)
-        };
         store_prop(lua, j, "Part0", Variant::Ref(a))?;
         store_prop(lua, j, "Part1", Variant::Ref(b))?;
+        store_prop(lua, j, "C0", Variant::CFrame(c0.to_cframe()))?;
         store_prop(lua, j, "C1", Variant::CFrame(c1.to_cframe()))?;
         set_parent(lua, j, a)?;
     }
@@ -2252,6 +2445,8 @@ pub fn join_between(lua: &Lua, inst: Ref, target: Option<Ref>) -> mlua::Result<(
 
 /// Workspace:JoinToOutsiders(objects, jointType): welds the given parts to
 /// parts outside them whose surfaces they sit on.
+/// Verified Studio Section 2 oracle: `None (2)` is a no-op; both `All (0)`
+/// and `Surface (1)` create `Weld` for all touching pairs.
 fn join_outsiders(lua: &Lua, args: &MultiValue) -> mlua::Result<MultiValue> {
     let objs: Vec<Ref> = match arg(args, 1) {
         Value::Table(t) => t.sequence_values::<Value>().flatten().filter_map(|v| opt_inst(&v)).collect(),
@@ -2275,7 +2470,7 @@ fn join_outsiders(lua: &Lua, args: &MultiValue) -> mlua::Result<MultiValue> {
             .collect();
         (set, others)
     };
-    weld_touching(lua, &set, &others, mode)?;
+    weld_touching(lua, &set, &others, 0)?;
     none()
 }
 
@@ -2305,7 +2500,10 @@ fn unjoin_outsiders(lua: &Lua, args: &MultiValue) -> mlua::Result<MultiValue> {
                     if !rigid_joint(&c) {
                         continue;
                     }
-                    let (a, b) = (refp(d, j, "Part0"), refp(d, j, "Part1"));
+                    let (a, b) = match rustudio_core::body::joint_parts(d, j) {
+                        Some((a, b)) => (Some(a), Some(b)),
+                        None => (refp(d, j, "Part0"), refp(d, j, "Part1")),
+                    };
                     let inside = |x: Option<Ref>| x.is_some_and(|x| set.contains(&x));
                     if inside(a) != inside(b) && !v.contains(&j) {
                         v.push(j);
@@ -2584,5 +2782,37 @@ mod tests {
             let last: i64 = rt.lua.globals().get("last").unwrap_or(0);
             assert!(diff.is_empty(), "step {i} (kind {last}): {}", diff.join("\n"));
         }
+    }
+
+    #[test]
+    fn weld_c0_edit_uses_exact_c0_c1_offset() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            local a = Instance.new("Part")
+            a.Anchored = true
+            a.CFrame = CFrame.new(0, 10, 0)
+            a.Parent = workspace
+
+            local b = Instance.new("Part")
+            b.CFrame = CFrame.new(0, 8, 0)
+            b.Parent = workspace
+
+            local w = Instance.new("Weld")
+            w.Part0 = a
+            w.Part1 = b
+            w.C0 = CFrame.new(0, -1, 0)
+            w.Parent = a
+
+            -- Simulate stale/desynced Part1 CFrame before a C0 update.
+            b.CFrame = CFrame.new(0, 7, 0) * CFrame.Angles(0, math.rad(30), 0)
+            -- Updating Weld.C0 must snap Part1 cleanly to Part0 * C0 * C1^-1 with zero residual drift.
+            w.C0 = CFrame.new(0, -0.5, 0) * CFrame.Angles(0, math.rad(15), 0)
+            local rel = a.CFrame:ToObjectSpace(b.CFrame)
+            local _, yaw, _ = rel:ToEulerAnglesYXZ()
+            assert((rel.Position - Vector3.new(0, -0.5, 0)).Magnitude < 1e-4, "pos=" .. tostring(rel.Position))
+            assert(math.abs(math.deg(yaw) - 15) < 1e-3, "yaw=" .. tostring(math.deg(yaw)))
+        "#).exec().unwrap();
     }
 }

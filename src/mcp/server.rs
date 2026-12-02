@@ -13,18 +13,25 @@
 //! runs them between frames (src/mcp/exec.rs).
 
 use std::collections::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::{BufRead, BufReader, Read, Write};
+#[cfg(not(target_arch = "wasm32"))]
 use std::net::{TcpListener, TcpStream};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::mpsc::{channel, Receiver, Sender};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
+use rustudio_core::time::{Duration, Instant};
 use serde_json::{json, Value as J};
 
-pub const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
+pub const PROTOCOL_VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_BODY: usize = 64 << 20;
 /// How long a connection's thread waits for the editor to answer a call.
+#[cfg(not(target_arch = "wasm32"))]
 const CALL_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 /// A client not heard from for this long no longer counts as connected.
 pub const CLIENT_IDLE: Duration = Duration::from_secs(10 * 60);
@@ -56,13 +63,21 @@ impl ToolResult {
     }
 }
 
+/// Where a finished tool call delivers its result.
+pub enum ReplySink {
+    #[cfg(not(target_arch = "wasm32"))]
+    Channel(Sender<ToolResult>),
+    #[cfg(target_arch = "wasm32")]
+    Web { req_id: String, rpc_id: J },
+}
+
 /// A tool call for the UI thread.
 pub struct Job {
     pub tool: String,
     pub args: J,
     /// The client's name (initialize's clientInfo), for the activity log.
     pub client: String,
-    pub reply: Sender<ToolResult>,
+    pub reply: ReplySink,
 }
 
 #[derive(Clone, Debug)]
@@ -91,6 +106,7 @@ impl Shared {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub struct Server {
     pub port: u16,
     pub jobs: Receiver<Job>,
@@ -98,6 +114,7 @@ pub struct Server {
     stop: Arc<AtomicBool>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for Server {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
@@ -106,6 +123,7 @@ impl Drop for Server {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Server {
     /// Listens on 127.0.0.1:`port`, or the next free one of `tries` ports.
     pub fn start(port: u16, tries: u16, shared: Arc<Mutex<Shared>>) -> Result<Server, String> {
@@ -139,6 +157,7 @@ impl Server {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct Request {
     method: String,
     path: String,
@@ -146,12 +165,14 @@ struct Request {
     body: Vec<u8>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Request {
     fn header(&self, name: &str) -> Option<&str> {
         self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn read_request(r: &mut BufReader<TcpStream>) -> Result<Option<Request>, String> {
     let mut line = String::new();
     if r.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
@@ -205,6 +226,7 @@ fn read_request(r: &mut BufReader<TcpStream>) -> Result<Option<Request>, String>
     Ok(Some(req))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn respond(out: &mut TcpStream, status: &str, headers: &[(&str, String)], body: &[u8]) -> std::io::Result<()> {
     let mut head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n", body.len());
     for (k, v) in headers {
@@ -232,6 +254,7 @@ pub fn token_ok(header: Option<&str>, token: &str) -> bool {
     given.len() == token.len() && given.bytes().zip(token.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn connection(stream: TcpStream, tx: &Sender<Job>, shared: &Arc<Mutex<Shared>>, stop: &AtomicBool) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
     let Ok(mut out) = stream.try_clone() else { return };
@@ -255,6 +278,7 @@ fn connection(stream: TcpStream, tx: &Sender<Job>, shared: &Arc<Mutex<Shared>>, 
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn handle(req: &Request, out: &mut TcpStream, tx: &Sender<Job>, shared: &Arc<Mutex<Shared>>) -> std::io::Result<()> {
     let path = req.path.split('?').next().unwrap_or("");
     if !origin_allowed(req.header("origin")) {
@@ -319,9 +343,10 @@ fn handle(req: &Request, out: &mut TcpStream, tx: &Sender<Job>, shared: &Arc<Mut
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn call_editor(tx: &Sender<Job>, shared: &Arc<Mutex<Shared>>, tool: &str, args: J, client: &str) -> ToolResult {
     let (reply, rx) = channel();
-    if tx.send(Job { tool: tool.to_string(), args, client: client.to_string(), reply }).is_err() {
+    if tx.send(Job { tool: tool.to_string(), args, client: client.to_string(), reply: ReplySink::Channel(reply) }).is_err() {
         return ToolResult::error("rustudio's MCP server stopped");
     }
     if let Some(ctx) = shared.lock().unwrap().ctx.clone() {
@@ -366,7 +391,7 @@ pub fn handle_message(msg: &J, info: &J, call: &mut dyn FnMut(&str, J) -> ToolRe
             let mut r = ok(json!({
                 "protocolVersion": version,
                 "capabilities": { "tools": { "listChanged": false } },
-                "serverInfo": { "name": "rustudio", "title": "RuStudio", "version": env!("CARGO_PKG_VERSION") },
+                "serverInfo": { "name": "rustudio", "title": "Rustudio", "version": env!("CARGO_PKG_VERSION") },
                 "instructions": instructions(info),
             }));
             r.initialized = Some(client);
@@ -393,8 +418,19 @@ pub fn handle_message(msg: &J, info: &J, call: &mut dyn FnMut(&str, J) -> ToolRe
 
 fn instructions(info: &J) -> String {
     let place = info.get("title").and_then(|t| t.as_str()).unwrap_or("?");
+    #[cfg(target_arch = "wasm32")]
+    {
+        return format!(
+            "This is an open Rustudio Web browser tab (\"{place}\"): Roblox Studio running in the browser. Tools act on it live: \
+             the Explorer tree, properties, scripts, Play / Run and Luau in Play DataModels, Output, 3D viewport screenshots, \
+             MicroProfiler captures, and a live Team Create session when one is open. Paths are GetFullName paths (\"Workspace.Map.Door\"). \
+             Writes are undoable (undo). On a live Team Create place, writes reach every collaborator and script edits become \
+             drafts to commit (team_create_commit_drafts), then team_create_wait. Tool groups the person turned off fail with a message saying so."
+        );
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     format!(
-        "This is one open RuStudio window (pid {}, \"{place}\"): a native Roblox Studio. Tools act on it live: \
+        "This is one open Rustudio window (pid {}, \"{place}\"): a native Roblox Studio. Tools act on it live: \
          the Explorer tree, properties, scripts and Luau in the edit DataModel, Play / Run and their DataModels, Output, \
          screenshots, and a live Team Create session when one is open. Paths are GetFullName paths (\"Workspace.Map.Door\"). \
          Writes are undoable (undo). On a live Team Create place, writes reach every collaborator and script edits become \
@@ -455,6 +491,7 @@ mod tests {
         assert!(!token_ok(None, "abc123"));
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn http_round_trip_with_token() {
         let shared = Arc::new(Mutex::new(Shared { token: "t0k".into(), require_token: true, ..Default::default() }));
@@ -464,7 +501,8 @@ mod tests {
         let jobs = std::mem::replace(&mut server.jobs, channel().1);
         std::thread::spawn(move || {
             while let Ok(job) = jobs.recv() {
-                let _ = job.reply.send(ToolResult::text(format!("ran {}", job.tool)));
+                let ReplySink::Channel(reply) = job.reply;
+                let _ = reply.send(ToolResult::text(format!("ran {}", job.tool)));
             }
         });
         let post = |auth: Option<&str>, body: &str| -> (String, String) {

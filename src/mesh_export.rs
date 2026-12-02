@@ -45,7 +45,204 @@ fn color(doc: &Document, r: Ref) -> [f32;3] {
         _ => [0.64;3],
     }
 }
-fn build(doc: &Document, roots: &[Ref], scale: f32, mtl_name: &str, mut gltf: Option<&mut GltfScene>) -> Result<(String,String,usize,usize),String> {
+// Export-only texture handling. Read permitted cached assets; never start downloads.
+use rustudio_core::texture::Rgba;
+use std::sync::Arc;
+
+#[derive(Clone)]
+struct ExportImage { key: String, rgba: Arc<Rgba> }
+#[derive(Default)]
+struct ExportImageCache { images: HashMap<String, Result<Arc<Rgba>, String>> }
+impl ExportImageCache {
+    fn load(&mut self, doc: &Document, id: &str) -> Result<ExportImage, String> {
+        let key = format!("source:{id}");
+        let rgba = self.images.entry(key.clone()).or_insert_with(|| {
+            if !assets::place_content_ok(id) { return Err("texture access denied".into()); }
+            let bytes = assets::cached_bytes(id, doc.path.as_deref().and_then(Path::parent))
+                .ok_or_else(|| format!("texture not cached: {id}"))?;
+            let rgba = rustudio_core::texture::decode(&bytes)?;
+            if rgba.width == 0 || rgba.height == 0 || rgba.width > 8192 || rgba.height > 8192
+                || (rgba.width as usize).checked_mul(rgba.height as usize).and_then(|n| n.checked_mul(4)) != Some(rgba.pixels.len()) {
+                return Err("invalid or oversized export texture".into());
+            }
+            Ok(Arc::new(rgba))
+        }).clone()?;
+        Ok(ExportImage { key, rgba })
+    }
+    fn derived(&mut self, key: String, make: impl FnOnce() -> Rgba) -> ExportImage {
+        let rgba = self.images.entry(key.clone()).or_insert_with(|| Ok(Arc::new(make())))
+            .as_ref().expect("derived image cache entry").clone();
+        ExportImage { key, rgba }
+    }
+}
+fn srgb_linear(v: f32) -> f32 { if v <= 0.04045 { v / 12.92 } else { ((v+0.055)/1.055).powf(2.4) } }
+fn linear_srgb(v: f32) -> f32 { let v=v.clamp(0.0,1.0); if v<=0.0031308 {v*12.92} else {1.055*v.powf(1.0/2.4)-0.055} }
+fn pixel_byte(v:f32)->u8 { (v.clamp(0.0,1.0)*255.0).round() as u8 }
+fn image_png(image: &Rgba) -> Result<Vec<u8>, String> {
+    use image::ImageEncoder;
+    let mut bytes=Vec::new();
+    image::codecs::png::PngEncoder::new(&mut bytes)
+        .write_image(&image.pixels,image.width,image.height,image::ExtendedColorType::Rgba8)
+        .map_err(|e|format!("PNG encode: {e}"))?;
+    Ok(bytes)
+}
+#[derive(Clone)]
+struct ExportMaterial {
+    color: [f32;3], alpha: f32, roughness: f32, metallic: f32,
+    base: Option<ExportImage>, normal: Option<ExportImage>, rough: Option<ExportImage>, metal: Option<ExportImage>,
+    packed: Option<ExportImage>, opacity: Option<ExportImage>, emissive: Option<ExportImage>, emission: [f32;3],
+    texture_alpha: bool, name: String, variant_tiles: Option<f32>,
+}
+impl Default for ExportMaterial {
+    fn default()->Self { Self {color:[1.0;3],alpha:1.0,roughness:1.0,metallic:0.0,base:None,normal:None,rough:None,metal:None,packed:None,opacity:None,emissive:None,emission:[0.0;3],texture_alpha:false,name:String::new(),variant_tiles:None} }
+}
+fn scalar_image(cache: &mut ExportImageCache, image: &ExportImage, channel: usize) -> ExportImage {
+    cache.derived(format!("scalar:{channel}:{}",image.key), || {
+        let mut rgba=(*image.rgba).clone();
+        for p in rgba.pixels.chunks_exact_mut(4) { let v=p[channel]; p.copy_from_slice(&[v,v,v,255]); }
+        rgba
+    })
+}
+fn packed_pbr(cache: &mut ExportImageCache, rough: Option<&ExportImage>, metal: Option<&ExportImage>) -> Option<ExportImage> {
+    if rough.is_none() && metal.is_none() {return None;}
+    let width=rough.map_or(1,|i|i.rgba.width).max(metal.map_or(1,|i|i.rgba.width));
+    let height=rough.map_or(1,|i|i.rgba.height).max(metal.map_or(1,|i|i.rgba.height));
+    let key=format!("pbr:{:?}:{:?}",rough.map(|i|&i.key),metal.map(|i|&i.key));
+    Some(cache.derived(key, || {
+        let sample=|img:Option<&ExportImage>, x:u32,y:u32, fallback:u8| -> u8 {
+            let Some(img)=img else{return fallback;}; let a=&img.rgba;
+            let sx=(x as u64*a.width as u64/width as u64) as usize;
+            let sy=(y as u64*a.height as u64/height as u64) as usize;
+            a.pixels[(sy*a.width as usize+sx)*4]
+        };
+        let mut pixels=Vec::with_capacity(width as usize*height as usize*4);
+        for y in 0..height {for x in 0..width {pixels.extend_from_slice(&[255,sample(rough,x,y,255),sample(metal,x,y,255),255]);}}
+        Rgba{width,height,pixels}
+    }))
+}
+// Resolve the same explicit/MaterialService override as scene.rs, read-only.
+fn export_variant_maps(doc:&Document, part:Ref, material:u32)->Option<[Option<String>;4]> {
+    let service=doc.find_child(doc.dom.root_ref(),"MaterialService")?;
+    let mat_name=doc::enum_item_name("Material",material)?;
+    let name=match doc.prop(part,"MaterialVariant") {
+        Some(Variant::String(s)) if !s.is_empty()=>s,
+        _=>match doc.prop(service,&format!("{mat_name}Name")) {Some(Variant::String(s)) if !s.is_empty()=>s,_=>return None},
+    };
+    let variant=doc.dom.descendants_of(service).find(|i|i.class=="MaterialVariant" && i.name==name
+        && doc::enum_u32(doc.prop(i.referent(),"BaseMaterial")).unwrap_or(256)==material)?.referent();
+    Some(["ColorMap","NormalMap","RoughnessMap","MetalnessMap"].map(|key|
+        doc::content_string(doc.prop(variant,key)).or_else(||doc::content_string(doc.prop(variant,&format!("{key}Content"))))))
+}
+fn variant_uvs(corners:&mut [Corner],size:Vec3,tile:f32){
+    for tri in corners.chunks_exact_mut(3){
+        let n=(tri[1].p-tri[0].p).cross(tri[2].p-tri[0].p);
+        let face=scene::decal_face_of(n).unwrap_or(1);
+        let repeat=match face {0|3=>Vec2::new(size.z,size.y),1|4=>Vec2::new(size.x,size.z),_=>Vec2::new(size.x,size.y)}/tile;
+        for v in tri {v.uv=scene::decal_face_uv(face,v.p)*repeat;}
+    }
+}
+fn export_material(doc:&Document, r:Ref, sp:&scene::ScenePart, color:[f32;3], alpha:f32,
+    cache:&mut ExportImageCache, gltf:bool, notes:&mut Vec<String>) -> ExportMaterial {
+    use render::TexMode;
+    let name=doc::enum_item_name("Material",sp.draw.material_id).unwrap_or_else(||"Material".into());
+    let (metallic,roughness)=match name.as_str() {
+        "Metal"=>(1.0,0.35), "DiamondPlate"=>(1.0,0.45), "CorrodedMetal"=>(0.7,0.85),
+        "Foil"=>(1.0,0.25), "Glass"|"Ice"=>(0.0,0.12), "SmoothPlastic"=>(0.0,0.4),
+        "Plastic"=>(0.0,0.55), _=>(0.0,0.9),
+    };
+    let mut m=ExportMaterial {color,alpha,metallic,roughness,name,..Default::default()};
+    let variant=if sp.variant && sp.mesh_asset.is_none(){export_variant_maps(doc,r,sp.draw.material_id)}else{None};
+    let tile=if variant.is_some(){sp.decals.iter().find(|d|d.base_surface).and_then(|d|d.tiling).map(|t|t[0]).filter(|v|v.is_finite()&&*v>0.0)}else{None};
+    if sp.variant && tile.is_none(){notes.push(format!("{r:?}: MaterialVariant projection unavailable for this mesh"));}
+    if sp.decals.iter().any(|d|!d.base_surface)||sp.clothing.is_some(){notes.push(format!("{r:?}: layered decals/clothing are not baked"));}
+    let mut load=|id:&str| match cache.load(doc,id) {Ok(i)=>Some(i),Err(e)=>{notes.push(format!("{r:?}: {e}"));None}};
+    let variant_base=tile.and_then(|_|variant.as_ref().and_then(|v|v[0].as_deref()));
+    let source=sp.texture_id.as_deref().or(variant_base).and_then(&mut load);
+    let maps=if tile.is_some(){variant.as_ref().map(|v|[v[1].clone(),v[2].clone(),v[3].clone()]).unwrap_or_default()}else{scene::surface_maps(doc,r).unwrap_or_default()};
+    m.normal=maps[0].as_deref().and_then(&mut load);
+    m.rough=maps[1].as_deref().and_then(&mut load);
+    m.metal=maps[2].as_deref().and_then(&mut load);
+    if let Some((id,tint))=&sp.emissive {m.emissive=load(id);if m.emissive.is_some(){m.emission=tint.map(|v|if v.is_finite(){v.max(0.0)}else{0.0});}}
+    drop(load);
+    if m.name=="Neon" && m.emissive.is_none() {m.emission=color.map(srgb_linear);}
+    if tile.is_some() && (source.is_some() || m.normal.is_some() || m.rough.is_some() || m.metal.is_some()) {m.variant_tiles=tile;}
+    if let Some(src)=source {
+        let tint=sp.draw.surface_tint.unwrap_or([1.0;3]).map(|v|if v.is_finite(){v.clamp(0.0,1.0)}else{1.0});
+        let vertex=sp.draw.color.map(|v|if v.is_finite(){v.max(0.0).sqrt().clamp(0.0,1.0)}else{1.0});
+        let mode=if variant_base.is_some(){TexMode::Opaque}else{sp.tex_kind};
+        let key=if variant_base.is_some(){format!("variant:{color:?}:{}",src.key)}else{match mode {
+            TexMode::Over=>format!("base:{mode:?}:{color:?}:{tint:?}:{}",src.key),
+            TexMode::TintMask|TexMode::Cutout=>format!("base:{mode:?}:{tint:?}:{}",src.key),
+            TexMode::OpaqueTinted=>format!("base:{mode:?}:{vertex:?}:{}",src.key),
+            _=>format!("base:{mode:?}:{}",src.key),
+        }};
+        let img=if variant_base.is_none() && mode==TexMode::Opaque && src.rgba.pixels.chunks_exact(4).all(|p|p[3]==255){src.clone()}else{cache.derived(key,||{
+            let mut out=(*src.rgba).clone();
+            for px in out.pixels.chunks_exact_mut(4) {
+                let a=px[3] as f32/255.0;
+                for k in 0..3 {
+                    let tex=srgb_linear(px[k] as f32/255.0);
+                    let value=if variant_base.is_some(){tex*srgb_linear(color[k])}else{match mode {
+                        TexMode::Over => srgb_linear(color[k])*(1.0-a)+tex*srgb_linear(tint[k])*a,
+                        TexMode::TintMask => tex*((1.0-a)+srgb_linear(tint[k])*a),
+                        TexMode::OpaqueTinted => tex*srgb_linear(vertex[k]),
+                        TexMode::Cutout => tex*srgb_linear(tint[k]),
+                        _ => tex,
+                    }};
+                    px[k]=pixel_byte(linear_srgb(value));
+                }
+                if mode!=TexMode::Cutout && mode!=TexMode::Decal {px[3]=255;}
+            }
+            out
+        })};
+        m.texture_alpha=img.rgba.pixels.chunks_exact(4).any(|p|p[3]!=255);
+        if m.texture_alpha && !gltf {
+            m.opacity=Some(cache.derived(format!("alpha:{}:{alpha}",img.key),||{
+                let mut rgba=(*img.rgba).clone();for p in rgba.pixels.chunks_exact_mut(4){let v=pixel_byte(p[3] as f32/255.0*alpha);p.copy_from_slice(&[v,v,v,255]);}rgba
+            }));
+        }
+        m.base=Some(img);m.color=[1.0;3];
+    }
+    if maps.iter().any(Option::is_some) || sp.draw.surface_tint.is_some() {m.metallic=0.0;m.roughness=1.0;}
+    if m.rough.is_some(){m.roughness=1.0;}
+    if m.metal.is_some(){m.metallic=1.0;}
+    if gltf {m.packed=packed_pbr(cache,m.rough.as_ref(),m.metal.as_ref());}
+    else {
+        m.rough=m.rough.as_ref().map(|i|scalar_image(cache,i,0));
+        m.metal=m.metal.as_ref().map(|i|scalar_image(cache,i,0));
+    }
+    m
+}
+#[derive(Default)]
+struct ObjImages { folder:String, files:Vec<Vec<u8>>, ids:HashMap<String,usize> }
+impl ObjImages {
+    fn reference(&mut self,img:&ExportImage)->Result<String,String>{
+        let i=if let Some(&i)=self.ids.get(&img.key){i}else{let i=self.files.len();self.files.push(image_png(&img.rgba)?);self.ids.insert(img.key.clone(),i);i};
+        Ok(format!("{}/tex_{i}.png",self.folder))
+    }
+    fn material(&mut self,out:&mut String,mat:&ExportMaterial,count:usize)->Result<(),String>{
+        let [r,g,b]=mat.color;let a=if mat.opacity.is_some(){1.0}else{mat.alpha};
+        writeln!(out,"newmtl mat_{count}\n# Roblox material: {}\nKd {r} {g} {b}\nd {a}\nillum 2\nPr {}\nPm {}",mat.name,mat.roughness,mat.metallic).unwrap();
+        let [r,g,b]=mat.emission.map(linear_srgb);
+        if mat.emission.iter().any(|&v|v>0.0){writeln!(out,"Ke {r} {g} {b}").unwrap();}
+        for (tag,map) in [("map_Kd",&mat.base),("map_d",&mat.opacity),("norm",&mat.normal),("map_Pr",&mat.rough),("map_Pm",&mat.metal),("map_Ke",&mat.emissive)] {
+            if let Some(img)=map {writeln!(out,"{tag} {}",self.reference(img)?).unwrap();}
+        }
+        out.push('\n');Ok(())
+    }
+    fn write(&self,path:&Path)->Result<Option<PathBuf>,String>{
+        if self.files.is_empty(){return Ok(None);}
+        let folder=path.with_file_name(&self.folder);
+        fs::create_dir(&folder).map_err(|e|io_error(&folder,e))?;
+        for (i,data) in self.files.iter().enumerate(){if let Err(e)=write_atomic(&folder.join(format!("tex_{i}.png")),data){let _=fs::remove_dir_all(&folder);return Err(e);}}
+        Ok(Some(folder))
+    }
+}
+
+fn build(doc: &Document, roots: &[Ref], scale: f32, mtl_name: &str, gltf: Option<&mut GltfScene>) -> Result<(String,String,usize,usize),String> {
+    build_with_images(doc,roots,scale,mtl_name,gltf,None)
+}
+fn build_with_images(doc: &Document, roots: &[Ref], scale: f32, mtl_name: &str, mut gltf: Option<&mut GltfScene>, mut obj_images: Option<&mut ObjImages>) -> Result<(String,String,usize,usize),String> {
     if !scale.is_finite() || scale <= 0.0 { return Err("Invalid export scale".into()); }
     let mut obj = format!("# RusTudio OBJ; Y-up; -Z-forward; meters per stud: {scale}\nmtllib {mtl_name}\n");
     let mut mtl = String::from("# RusTudio materials\n");
@@ -71,6 +268,8 @@ fn build(doc: &Document, roots: &[Ref], scale: f32, mtl_name: &str, mut gltf: Op
     let mut seen = HashSet::new();
     let mut meshes: HashMap<String, (mesh::MeshData, Option<std::sync::Arc<skin::Base>>)> = HashMap::new();
     let mut warnings = Vec::new();
+    let mut material_notes = Vec::new();
+    let mut texture_cache = ExportImageCache::default();
     let mut count = 0usize;
     let mut index = 1usize;
     while let Some((r, parent)) = stack.pop() {
@@ -93,7 +292,7 @@ fn build(doc: &Document, roots: &[Ref], scale: f32, mtl_name: &str, mut gltf: Op
         let mut rig = None;
         let mut baked_skin = false;
 
-        let corners = if let Some(a) = &sp.mesh_asset {
+        let mut corners = if let Some(a) = &sp.mesh_asset {
             if a.id.starts_with("rustudio-truss:") {
                 if !size.is_finite() || size.min_element() <= 0.0 || size.max_element()/size.min_element() > 4096.0 { return Err("Invalid or excessive truss dimensions".into()); }
                 let style = a.id.rsplit(':').next().and_then(|v|v.parse::<u32>().ok()).ok_or("Invalid truss style")?;
@@ -178,9 +377,14 @@ fn build(doc: &Document, roots: &[Ref], scale: f32, mtl_name: &str, mut gltf: Op
         let c=color(doc,r).map(|v| if v.is_finite(){v.clamp(0.0,1.0)}else{1.0});
         let transparency=doc::f32_of(doc.prop(r,"Transparency")).unwrap_or(0.0);
         let alpha=if transparency.is_finite() {1.0-transparency.clamp(0.0,1.0)} else {1.0};
+        let material=if gltf.is_some() || obj_images.is_some() {
+            export_material(doc,r,&sp,c,alpha,&mut texture_cache,gltf.is_some(),&mut material_notes)
+        } else {ExportMaterial{color:c,alpha,..Default::default()}};
+        if let Some(tile)=material.variant_tiles{variant_uvs(&mut corners,size.abs(),tile);}
         if let Some(gltf) = gltf.as_deref_mut() {
             // Stage each complete object before mutating the output scene.
-            let object = GltfObject::new(doc, r, &roots, &inst.name, xf, size, scale, &corners, c, alpha, rig)?;
+            let mut object = GltfObject::new(doc, r, &roots, &inst.name, xf, size, scale, &corners, c, alpha, rig)?;
+            object.material = Some(material);
             let next = index.checked_add(object.vertices.len()).ok_or("Too many vertices")?;
             if baked_skin {
                 let message = format!("{}: incomplete or unsupported skin weights; exported static pose", inst.name);
@@ -193,7 +397,8 @@ fn build(doc: &Document, roots: &[Ref], scale: f32, mtl_name: &str, mut gltf: Op
             }
             return Ok((obj, mtl, next));
         }
-        writeln!(mtl,"newmtl mat_{count}\nKd {} {} {}\nd {alpha}\nillum 1\n",c[0],c[1],c[2]).unwrap();
+        if let Some(images)=obj_images.as_deref_mut(){images.material(&mut mtl,&material,count)?;}
+        else {writeln!(mtl,"newmtl mat_{count}\nKd {} {} {}\nd {alpha}\nillum 1\n",c[0],c[1],c[2]).unwrap();}
         writeln!(obj,"o {count}_{name}\ng {group}\nusemtl mat_{count}").unwrap();
         for t in corners.chunks_exact(3) {
             let p = [t[0],t[1],t[2]].map(|v|xf.apply(v.p*size)*scale);
@@ -219,7 +424,9 @@ fn build(doc: &Document, roots: &[Ref], scale: f32, mtl_name: &str, mut gltf: Op
     }
     let format = if gltf.is_some() { "glTF" } else { "OBJ" };
     for w in &warnings { eprintln!("[{format} export] skipped: {w}"); }
-    if let Some(gltf) = gltf { gltf.warnings = warnings.clone(); }
+    material_notes.sort();material_notes.dedup();
+    for note in &material_notes {eprintln!("[{format} export] material: {note}");writeln!(mtl,"# Material: {}",note.replace(['\r','\n']," ")).unwrap();}
+    if let Some(gltf) = gltf { gltf.warnings = warnings.clone();gltf.notes.extend(material_notes); }
     if index==1 { return Err(format!("No exportable triangles selected: {}", warnings.join("; "))); }
     // The report lives in the OBJ itself; no extra sidecar to lose.
     writeln!(obj, "# Exported {count} objects; skipped {}", warnings.len()).unwrap();
@@ -272,13 +479,16 @@ impl MeshExporter for ObjExporter {
             let p=path.with_file_name(&name);
             if !p.exists(){break (name,p);}
         }};
-        let (obj,mtl,count,skipped)=build(doc,roots,self.meters_per_stud,&mtl_name,None)?;
+        let mut images=ObjImages{folder:format!("{stem}_textures_{}",unique_suffix()),..Default::default()};
+        let (obj,mtl,count,skipped)=build_with_images(doc,roots,self.meters_per_stud,&mtl_name,None,Some(&mut images))?;
+        let textures=images.write(&path)?;
+        let cleanup=||{if let Some(folder)=&textures{let _=fs::remove_dir_all(folder);}};
         // Reserve exclusively, never overwrite an existing material library.
-        let mut f=OpenOptions::new().write(true).create_new(true).open(&mtl_path).map_err(|e|io_error(&mtl_path,e))?;
+        let mut f=OpenOptions::new().write(true).create_new(true).open(&mtl_path).map_err(|e|{cleanup();io_error(&mtl_path,e)})?;
         let result=f.write_all(mtl.as_bytes()).and_then(|_|f.sync_all());
         drop(f);
-        if let Err(e)=result {let _=fs::remove_file(&mtl_path);return Err(io_error(&mtl_path,e));}
-        if let Err(e)=write_atomic(&path,obj.as_bytes()){let _=fs::remove_file(&mtl_path);return Err(e);}
+        if let Err(e)=result {let _=fs::remove_file(&mtl_path);cleanup();return Err(io_error(&mtl_path,e));}
+        if let Err(e)=write_atomic(&path,obj.as_bytes()){let _=fs::remove_file(&mtl_path);cleanup();return Err(e);}
         Ok(ExportReport{count,skipped,path})
     }
 }
@@ -324,6 +534,7 @@ fn finite_xf(x: Xform) -> bool { x.pos.is_finite() && x.rot.is_finite() }
 struct GltfObject {
     name: String, parents: Vec<(Ref,String)>, xf: Xform, unit: f32,
     vertices: Vec<Corner>, source: Vec<usize>, color: [f32;3], alpha: f32, rig: Option<Rig>,
+    material: Option<ExportMaterial>,
 }
 impl GltfObject {
     fn new(doc: &Document, r: Ref, roots: &[Ref], name: &str, xf: Xform, size: Vec3, unit: f32,
@@ -364,7 +575,7 @@ impl GltfObject {
             for j in order {vertices.push(v[j]);source.push(i*3+j);}
         }
         if vertices.is_empty(){return Err("No non-degenerate triangles".into());}
-        Ok(Self {name:name.into(),parents,xf,unit,vertices,source,color,alpha,rig})
+        Ok(Self {name:name.into(),parents,xf,unit,vertices,source,color,alpha,rig,material:None})
     }
 }
 // Motor6D links rigid BaseParts, not weighted mesh vertices. Build one tree
@@ -524,8 +735,28 @@ struct GltfWriter {
     groups: HashMap<Ref,(usize,Xform)>,
     motor_rigs: Vec<MotorRig>,
     motor_membership: HashMap<Ref,(usize,usize)>,
+    images: Vec<Value>, textures: Vec<Value>, image_ids: HashMap<String,usize>,
+    material_notes: Vec<String>, emissive_strength: bool,
 }
 impl GltfWriter {
+    fn image_texture(&mut self,img:&ExportImage)->Option<usize>{
+        if let Some(&i)=self.image_ids.get(&img.key){return Some(i);}
+        let bytes=match image_png(&img.rgba){Ok(b)=>b,Err(e)=>{eprintln!("[glTF export] {e}");self.material_notes.push(e);return None;}};
+        while self.bin.len()%4!=0{self.bin.push(0);}
+        let view=self.views.len();self.views.push(json!({"buffer":0,"byteOffset":self.bin.len(),"byteLength":bytes.len()}));self.bin.extend(bytes);
+        let source=self.images.len();self.images.push(json!({"bufferView":view,"mimeType":"image/png"}));
+        let i=self.textures.len();self.textures.push(json!({"source":source}));self.image_ids.insert(img.key.clone(),i);Some(i)
+    }
+    fn material(&mut self,name:&str,m:&ExportMaterial)->usize {
+        let [r,g,b]=m.color.map(srgb_linear);
+        let mut value=json!({"name":name,"pbrMetallicRoughness":{"baseColorFactor":[r,g,b,m.alpha],"metallicFactor":m.metallic,"roughnessFactor":m.roughness},"alphaMode":if m.alpha<1.0||m.texture_alpha{"BLEND"}else{"OPAQUE"},"extras":{"robloxMaterial":m.name}});
+        for (field,img) in [("baseColorTexture",&m.base),("metallicRoughnessTexture",&m.packed)] {if let Some(i)=img.as_ref().and_then(|img|self.image_texture(img)){value["pbrMetallicRoughness"][field]=json!({"index":i});}}
+        if let Some(i)=m.normal.as_ref().and_then(|img|self.image_texture(img)){value["normalTexture"]=json!({"index":i});}
+        if let Some(i)=m.emissive.as_ref().and_then(|img|self.image_texture(img)){value["emissiveTexture"]=json!({"index":i});}
+        let strength=m.emission.into_iter().fold(1.0f32,f32::max);
+        if m.emission.iter().any(|&v|v>0.0){value["emissiveFactor"]=json!(m.emission.map(|v|v/strength));if strength>1.0{value["extensions"]=json!({"KHR_materials_emissive_strength":{"emissiveStrength":strength}});self.emissive_strength=true;}}
+        let i=self.materials.len();self.materials.push(value);i
+    }
     fn accessor(&mut self, bytes: &[u8], component: u32, kind: &str, count: usize, target: Option<u32>, bounds: Option<([f32;3],[f32;3])>) -> usize {
         while self.bin.len()%4!=0 {self.bin.push(0);}
         let mut view=json!({"buffer":0,"byteOffset":self.bin.len(),"byteLength":bytes.len()});
@@ -728,9 +959,8 @@ impl GltfWriter {
             attrs["JOINTS_0"]=json!(ja);attrs["WEIGHTS_0"]=json!(wa);
             let i=self.skins.len();self.skins.push(json!({"joints":joints,"inverseBindMatrices":ib,"skeleton":skeleton}));Some(i)
         }else{None};
-        let linear=|v:f32|if v<=0.04045{v/12.92}else{((v+0.055)/1.055).powf(2.4)};
-        let [r,g,b]=obj.color.map(linear);
-        let mat=self.materials.len();self.materials.push(json!({"name":obj.name,"pbrMetallicRoughness":{"baseColorFactor":[r,g,b,obj.alpha],"metallicFactor":0.0,"roughnessFactor":1.0},"alphaMode":if obj.alpha<1.0{"BLEND"}else{"OPAQUE"}}));
+        let material=obj.material.take().unwrap_or(ExportMaterial{color:obj.color,alpha:obj.alpha,..Default::default()});
+        let mat=self.material(&obj.name,&material);
         let mut primitive=json!({"attributes":attrs,"material":mat,"mode":4});
         if let Some(i)=index_accessor{primitive["indices"]=json!(i);}
         let mesh=self.meshes.len();self.meshes.push(json!({"name":obj.name,"primitives":[primitive]}));
@@ -744,11 +974,14 @@ impl GltfWriter {
         self.attach(if rigid.is_some(){None}else{parent},i);
         note
     }
-    fn finish(self, warnings:Vec<String>, notes:Vec<String>, embedded:bool)->(Value,Vec<u8>){
+    fn finish(self, warnings:Vec<String>, mut notes:Vec<String>, embedded:bool)->(Value,Vec<u8>){
+        notes.extend(self.material_notes);
         let mut buffer=json!({"byteLength":self.bin.len()});
         if embedded{buffer["uri"]=json!(format!("data:application/octet-stream;base64,{}",base64_data(&self.bin)));}
         let mut out=json!({"asset":{"version":"2.0","generator":"RusTudio"},"scene":0,"scenes":[{"nodes":self.roots}],"nodes":self.nodes,"meshes":self.meshes,"materials":self.materials,"accessors":self.accessors,"bufferViews":self.views,"buffers":[buffer],"extras":{"skippedObjects":warnings,"notes":notes}});
         if !self.skins.is_empty(){out["skins"]=json!(self.skins);}
+        if !self.images.is_empty(){out["images"]=json!(self.images);out["textures"]=json!(self.textures);}
+        if self.emissive_strength{out["extensionsUsed"]=json!(["KHR_materials_emissive_strength"]);}
         (out,self.bin)
     }
 }
@@ -954,7 +1187,7 @@ mod export_integration_tests {
         let mut writer = GltfWriter::default();
         let _ = writer.object(&doc, GltfObject { name: "SkinMesh".into(), parents: vec![(model,"SkinModel".into())],
             xf: part_frame, unit, vertices: positions.into_iter().map(|p| Corner {p,n:Vec3::Z,uv:Vec2::ZERO}).collect(),
-            source: vec![0,1,2], color:[1.0;3], alpha:1.0,
+            source: vec![0,1,2], color:[1.0;3], alpha:1.0, material:None,
             rig: Some(Rig {base,palette:vec![identity],scale:Vec3::ONE}) },None);
         let (json,bin) = writer.finish(vec![],vec![],false);
         let nodes = json["nodes"].as_array().unwrap();
@@ -1190,4 +1423,42 @@ mod export_integration_tests {
         }
     }
 
+}
+
+#[cfg(test)]
+mod material_export_tests {
+    use super::*;
+    fn tex(key:&str, width:u32,height:u32,pixels:Vec<u8>)->ExportImage{
+        ExportImage{key:key.into(),rgba:Arc::new(Rgba{width,height,pixels})}
+    }
+    #[test]
+    fn material_packs_pbr_channels_and_deduplicates_images(){
+        let rough=tex("rough",2,1,vec![17,0,0,255,33,0,0,255]);
+        let metal=tex("metal",1,1,vec![99,0,0,255]);
+        let mut cache=ExportImageCache::default();
+        let packed=packed_pbr(&mut cache,Some(&rough),Some(&metal)).unwrap();
+        assert_eq!(packed.rgba.pixels,vec![255,17,99,255,255,33,99,255]);
+        let m=ExportMaterial{base:Some(rough.clone()),normal:Some(rough),packed:Some(packed),metallic:1.0,texture_alpha:true,..Default::default()};
+        let mut w=GltfWriter::default();
+        w.material("a",&m);w.material("b",&m);
+        let (j,bin)=w.finish(vec![],vec![],false);
+        assert_eq!(j["images"].as_array().unwrap().len(),2);
+        assert_eq!(j["materials"][0]["alphaMode"],"BLEND");
+        assert_eq!(j["materials"][0]["normalTexture"]["index"],j["materials"][1]["pbrMetallicRoughness"]["baseColorTexture"]["index"]);
+        for img in j["images"].as_array().unwrap(){let view=&j["bufferViews"][img["bufferView"].as_u64().unwrap() as usize];let off=view["byteOffset"].as_u64().unwrap() as usize;let len=view["byteLength"].as_u64().unwrap() as usize;assert_eq!(off%4,0);assert!(rustudio_core::texture::decode(&bin[off..off+len]).is_ok());}
+    }
+    #[test]
+    fn material_obj_relative_images_and_png_roundtrip(){
+        let img=tex("a",1,1,vec![23,42,80,255]);
+        let mat=ExportMaterial{base:Some(img.clone()),normal:Some(img.clone()),..Default::default()};
+        let mut out=ObjImages{folder:"fixture_textures".into(),..Default::default()};
+        let mut mtl=String::new();out.material(&mut mtl,&mat,1).unwrap();out.material(&mut mtl,&mat,2).unwrap();
+        assert_eq!(out.files.len(),1);assert!(mtl.contains("map_Kd fixture_textures/tex_0.png"));assert!(mtl.contains("norm fixture_textures/tex_0.png"));
+        assert_eq!(rustudio_core::texture::decode(&out.files[0]).unwrap(),*img.rgba);
+    }
+    #[test]
+    fn material_variant_uv_scales_in_studs(){
+        let mut tri=[Corner{p:Vec3::new(-0.5,-0.5,0.5),n:Vec3::Z,uv:Vec2::ZERO},Corner{p:Vec3::new(0.5,-0.5,0.5),n:Vec3::Z,uv:Vec2::ZERO},Corner{p:Vec3::new(0.5,0.5,0.5),n:Vec3::Z,uv:Vec2::ZERO}];
+        variant_uvs(&mut tri,Vec3::new(8.0,4.0,2.0),2.0);assert_eq!(tri[0].uv,Vec2::new(0.0,2.0));assert_eq!(tri[2].uv,Vec2::new(4.0,0.0));
+    }
 }

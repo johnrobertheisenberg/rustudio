@@ -1,6 +1,6 @@
 --!strict
 --[[
-    RusTudio Built-in Suite: Pivot Editor (Luau / Vide)
+    Rustudio Built-in Suite: Pivot Editor (Luau / Vide)
 
     Inspect, snap, and reset PivotOffset / WorldPivot on selected BaseParts and
     Models. Exposes both the Model → Pivot panel and the one-click Model → Reset
@@ -39,7 +39,7 @@ local widget = plugin:CreateDockWidgetPluginGui(
 	DockWidgetPluginGuiInfo.new(Enum.InitialDockState.Float, false, false, 270, 310, 220, 220)
 )
 widget.Title = "Pivot Editor"
-widget.Name = "RusTudioPivotEditor"
+widget.Name = "RustudioPivotEditor"
 
 local C_BG = StudioTheme.color(Enum.StudioStyleGuideColor.MainBackground)
 local C_HEADER = StudioTheme.color(Enum.StudioStyleGuideColor.Titlebar)

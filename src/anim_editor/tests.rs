@@ -1,5 +1,5 @@
 //! Comprehensive end-to-end QA, headless UI, R15 rig lifecycle, and Curve Editor
-//! integration tests for RusTudio's native 1:1 Animation Editor port.
+//! integration tests for Rustudio's native 1:1 Animation Editor port.
 
 use std::path::PathBuf;
 

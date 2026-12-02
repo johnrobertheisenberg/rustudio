@@ -99,19 +99,27 @@ fn main() {
             .and_then(|w| js_sys::Reflect::get(&w.navigator(), &"userAgent".into()).ok())
             .and_then(|v| v.as_string())
             .unwrap_or_default();
-        // Firefox/LibreWolf Linux WebGPU currently hits a broken Wayland/dmabuf
-        // shared-texture swapchain on RADV/Mesa (blank transparent canvas), while
-        // WebGL2 renders reliably. Default to WebGL2 when WebGL2 is available unless
-        // `?webgpu=1` is passed.
+        // Default to WebGL2 (when available, unless `?webgpu=1` is passed) on:
+        // - Firefox/LibreWolf Linux: Gecko's experimental Wayland/dmabuf WebGPU
+        //   swapchain currently renders a blank transparent canvas on RADV/Mesa.
+        // - Android Chrome: uncached Dawn->Vulkan shader compilation of the 30+
+        //   viewport pipelines stalls Adreno/Mali GPUs for 30-40s and triggers
+        //   Chrome's GPU watchdog (`GPU device lost`), whereas WebGL2 loads in ~5s.
+        // - ChromeOS (CrOS): low-power Chromebook Intel/ARM GPUs stutter on Dawn
+        //   WebGPU after playtests, while ANGLE WebGL2 stays smooth.
         let firefox_linux = ua.contains("Firefox") && ua.contains("Linux");
+        let android = ua.contains("Android");
+        let chromeos = ua.contains("CrOS");
         let webgl2_available = web_sys::window()
             .and_then(|w| w.document())
             .and_then(|d| d.create_element("canvas").ok())
             .and_then(|el| el.dyn_into::<web_sys::HtmlCanvasElement>().ok())
             .and_then(|c| c.get_context("webgl2").ok().flatten())
             .is_some();
-        if force_webgl || (firefox_linux && !force_webgpu && webgl2_available) {
-            log::info!("Selecting WebGL2 backend (firefox_linux={firefox_linux}, force_webgl={force_webgl})");
+        if force_webgl || ((firefox_linux || android || chromeos) && !force_webgpu && webgl2_available) {
+            log::info!(
+                "Selecting WebGL2 backend (firefox_linux={firefox_linux}, android={android}, chromeos={chromeos}, force_webgl={force_webgl})"
+            );
             create_new.instance_descriptor.backends = egui_wgpu::wgpu::Backends::GL;
         }
         create_new.device_descriptor = std::sync::Arc::new(move |adapter| {
@@ -232,10 +240,15 @@ fn main() {
                         log::info!("mobile_ctx: skipped 41MB studio-extra preload to stay under iOS Safari memory limit");
                     }
                     // Load Roblox's real CoreGui UI sprites + DataModelPatch.rbxm sequentially
-                    // in the background so Play Mode runs the real latest Roblox Chrome Unibar,
-                    // ExperienceChat, SettingsHub Pause Menu, PlayerList Leaderboard, and Backpack
-                    // without overlapping their peak WASM allocations at boot.
-                    if !search.contains("nocore=1") {
+                    // in the background on desktop so Play Mode runs the real latest Roblox Chrome
+                    // Unibar, ExperienceChat, SettingsHub Pause Menu, PlayerList Leaderboard, and
+                    // Backpack without overlapping their peak WASM allocations at boot.
+                    // On mobile browsers, skip by default (decoding the 17 MB DataModelPatch.rbxm
+                    // on Play stalls single-threaded mobile WASM for 30+ seconds and trips Android
+                    // WebGPU device-lost / iOS Jetsam OOM kills; Rustudio's built-in CoreGui runs
+                    // instantaneously instead). Pass `?core=1` on mobile to opt back in.
+                    let force_core = search.contains("core=1");
+                    if (!is_mobile || force_core) && !search.contains("nocore=1") {
                         rustudio_core::studio_vfs::begin_bg_load();
                         wasm_bindgen_futures::spawn_local(async move {
                             let loaded_local_ui = if !use_cdn_packs {
@@ -305,6 +318,8 @@ fn main() {
                                 Err(e) => log::warn!("DataModelPatch.rbxm fetch failed: {e}"),
                             }
                         });
+                    } else if is_mobile {
+                        log::info!("mobile_ctx: skipped CoreGui DataModelPatch.rbxm on mobile (using lightweight built-in CoreGui; pass ?core=1 to opt in)");
                     }
                 }
                 Err(err) => {

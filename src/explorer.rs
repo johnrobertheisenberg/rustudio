@@ -23,6 +23,16 @@ const AUTO_EXPAND_S: f32 = 0.6;
 /// Dragging within this many points of the list's top or bottom scrolls it.
 const AUTO_SCROLL_EDGE: f32 = 24.0;
 
+#[derive(Clone)]
+struct DragSelect {
+    start_idx: usize,
+    last_idx: usize,
+    selecting: bool,
+    base_selection: Vec<Ref>,
+    origin: Pos2,
+    active: bool,
+}
+
 #[derive(Default)]
 pub struct ExplorerState {
     pub expanded: HashSet<Ref>,
@@ -30,6 +40,10 @@ pub struct ExplorerState {
     /// Frames after starting a rename during which focus-loss/outside-press
     /// checks are suppressed so touch buttons don't immediately commit/cancel.
     rename_grace: u8,
+    /// Touch multi-select mode (mobile Explorer header toggle): tapping toggles
+    /// rows and dragging in the left third drag-selects without scrolling.
+    pub multi_select: bool,
+    drag_select: Option<DragSelect>,
     pub filter: String,
     pub scroll_to: Option<Ref>,
     anchor: Option<Ref>,
@@ -372,9 +386,37 @@ impl Editor {
         // spacing so row i sits exactly at i * ROW_H.
         ui.spacing_mut().item_spacing.y = 0.0;
         let dragging = egui::DragAndDrop::has_payload_of_type::<DragRefs>(ui.ctx());
+        let list_rect = ui.available_rect_before_wrap();
+        let left_third_x = list_rect.min.x + list_rect.width() / 3.0;
+        let multi_on = mobile && self.explorer.multi_select && self.explorer.renaming.is_none();
+        let (ptr_down, ptr_origin, ptr_pos) = ui.input(|i| {
+            (
+                i.pointer.primary_down(),
+                i.pointer.press_origin(),
+                i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()),
+            )
+        });
+        if !multi_on || dragging {
+            self.explorer.drag_select = None;
+        }
+        let pointer_in_left_third = multi_on
+            && !dragging
+            && ptr_down
+            && ptr_origin.is_some_and(|o| {
+                list_rect.contains(o)
+                    && o.x <= left_third_x
+                    && ui.ctx().layer_id_at(o) == Some(ui.layer_id())
+            });
         let mut scroll = egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .id_salt("explorer_scroll");
+        if pointer_in_left_third || self.explorer.drag_select.is_some() {
+            scroll = scroll.scroll_source(egui::scroll_area::ScrollSource {
+                scroll_bar: true,
+                drag: egui::scroll_area::DragScroll::Never,
+                mouse_wheel: true,
+            });
+        }
         if let Some(target) = self.explorer.scroll_to.take() {
             if let Some(idx) = rows.iter().position(|(r, _)| *r == target) {
                 let view_h = if self.explorer.view_h > 0.0 { self.explorer.view_h } else { ui.available_height() };
@@ -457,6 +499,100 @@ impl Editor {
         self.explorer.offset = out.state.offset.y;
         self.explorer.view_h = out.inner_rect.height();
         let (vis_top, vis_bottom) = (out.inner_rect.min.y, out.inner_rect.max.y);
+
+        // Mobile multi-select: left-third drag-select zone (no scrolling).
+        let mut suppress_click = false;
+        if multi_on && !dragging {
+            let rail = Rect::from_min_max(
+                out.inner_rect.min,
+                Pos2::new(out.inner_rect.min.x + out.inner_rect.width() / 3.0, out.inner_rect.max.y),
+            );
+            let row_idx_at_y = |y: f32| -> Option<usize> {
+                let target_ref = drawn
+                    .iter()
+                    .find(|(_, r)| y >= r.min.y && y < r.max.y)
+                    .or_else(|| {
+                        if let Some(first) = drawn.first() {
+                            if y < first.1.min.y {
+                                return Some(first);
+                            }
+                        }
+                        if let Some(last) = drawn.last() {
+                            if y >= last.1.max.y {
+                                return Some(last);
+                            }
+                        }
+                        None
+                    })
+                    .map(|(r, _)| *r)?;
+                rows.iter().position(|(r, _)| *r == target_ref)
+            };
+
+            if ptr_down {
+                if self.explorer.drag_select.is_none() {
+                    if let Some(origin) = ptr_origin {
+                        if rail.contains(origin) && ui.ctx().layer_id_at(origin) == Some(ui.layer_id()) {
+                            if let Some(start_idx) = row_idx_at_y(origin.y) {
+                                let start_ref = rows[start_idx].0;
+                                let selecting = !self.game.doc.selection.contains(&start_ref);
+                                self.explorer.drag_select = Some(DragSelect {
+                                    start_idx,
+                                    last_idx: start_idx,
+                                    selecting,
+                                    base_selection: self.game.doc.selection.clone(),
+                                    origin,
+                                    active: false,
+                                });
+                            }
+                        }
+                    }
+                }
+                if let (Some(ds), Some(pos)) = (self.explorer.drag_select.as_mut(), ptr_pos) {
+                    let cur_idx = row_idx_at_y(pos.y).unwrap_or(ds.last_idx);
+                    if !ds.active && (cur_idx != ds.start_idx || (pos - ds.origin).length() > 6.0) {
+                        ds.active = true;
+                    }
+                    if ds.active {
+                        suppress_click = true;
+                        let (lo, hi) = (ds.start_idx.min(cur_idx), ds.start_idx.max(cur_idx));
+                        let mut sel = ds.base_selection.clone();
+                        if ds.selecting {
+                            for &(r, _) in &rows[lo..=hi] {
+                                if !sel.contains(&r) {
+                                    sel.push(r);
+                                }
+                            }
+                        } else {
+                            let remove: HashSet<Ref> = rows[lo..=hi].iter().map(|(r, _)| *r).collect();
+                            sel.retain(|r| !remove.contains(r));
+                        }
+                        self.game.doc.selection = sel;
+                        self.explorer.anchor = Some(rows[cur_idx].0);
+                        if cur_idx != ds.last_idx {
+                            ds.last_idx = cur_idx;
+                            crate::android_bridge::haptic(crate::android_bridge::HapticKind::Tick);
+                        }
+                    }
+                }
+            } else if let Some(ds) = self.explorer.drag_select.take() {
+                if ds.active {
+                    suppress_click = true;
+                }
+            }
+
+            let active = self.explorer.drag_select.as_ref().is_some_and(|ds| ds.active);
+            let p = ui.painter_at(out.inner_rect);
+            p.rect_filled(
+                rail,
+                0.0,
+                Color32::from_rgba_unmultiplied(70, 145, 255, if active { 26 } else { 12 }),
+            );
+            p.line_segment(
+                [Pos2::new(rail.max.x, rail.min.y), Pos2::new(rail.max.x, rail.max.y)],
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(70, 145, 255, if active { 90 } else { 42 })),
+            );
+        }
+
         self.explorer.row_rects = drawn.clone();
         self.explorer.visible = drawn
             .into_iter()
@@ -464,6 +600,9 @@ impl Editor {
             .map(|(r, _)| r)
             .collect();
         for a in actions {
+            if suppress_click && matches!(a, RowAction::Click(..) | RowAction::Toggle(..) | RowAction::ClearSelection) {
+                continue;
+            }
             self.apply_row_action(a, &rows);
         }
     }
@@ -582,6 +721,31 @@ impl Editor {
             painter.rect_filled(rect, 0.0, theme::SELECT_BG);
         } else if resp.hovered() || drop.is_some() {
             painter.rect_filled(rect, 0.0, theme::HOVER_BG);
+        }
+        // Team Create remote collaborator selection highlight in Explorer.
+        if let Some((peer_name, peer_col)) = self.live_peer_selecting(r) {
+            let c32 = Color32::from_rgb(
+                (peer_col[0].clamp(0.0, 1.0) * 255.0) as u8,
+                (peer_col[1].clamp(0.0, 1.0) * 255.0) as u8,
+                (peer_col[2].clamp(0.0, 1.0) * 255.0) as u8,
+            );
+            let tint = Color32::from_rgba_unmultiplied(c32.r(), c32.g(), c32.b(), 28);
+            if !selected {
+                painter.rect_filled(rect, 0.0, tint);
+            }
+            let bar = Rect::from_min_max(rect.min, Pos2::new(rect.min.x + 3.0, rect.max.y));
+            painter.rect_filled(bar, 0.0, c32);
+            painter.rect_stroke(rect.shrink(0.5), 1.0, Stroke::new(1.0, c32), egui::StrokeKind::Inside);
+            if resp.hovered() {
+                let _ = resp.clone().on_hover_text(format!("Selected by {peer_name}"));
+            }
+        }
+        // Script uncommitted draft indicator dot in Explorer.
+        if matches!(class.as_str(), "Script" | "LocalScript" | "ModuleScript")
+            && self.live_script_has_draft(r) == Some(true)
+        {
+            let dot = Pos2::new(rect.max.x - 10.0, rect.center().y);
+            painter.circle_filled(dot, 3.0, theme::ACCENT);
         }
         let x0 = rect.min.x + 4.0 + depth as f32 * INDENT;
         match drop {
@@ -773,7 +937,8 @@ impl Editor {
                 actions.push(RowAction::Toggle(r));
             } else {
                 let m = ui.input(|i| i.modifiers);
-                actions.push(RowAction::Click(r, m.command, m.shift));
+                let toggle = m.command || (rustudio_core::rustudio_settings::mobile_ui() && self.explorer.multi_select);
+                actions.push(RowAction::Click(r, toggle, m.shift));
             }
         }
         if resp.double_clicked() {

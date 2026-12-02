@@ -18,6 +18,8 @@ use super::{LiveView, UNCONFIRMED_WINDOW};
 /// A live session that ended while its document stays open.
 pub struct EndedLive {
     pub document_id: u64,
+    pub universe: u64,
+    pub place: u64,
     pub reason: String,
     /// Edits that never reached the server, or were sent just before the end.
     pub lost: Vec<String>,
@@ -52,7 +54,7 @@ pub enum Indicator {
 fn lacking(doc: &rustudio_core::doc::Document, live: &LiveView) -> Vec<String> {
     let mut out: Vec<String> = live.unsynced.iter().map(|u| u.message.clone()).collect();
     let mut ids: Vec<u64> = live.drafts.ids().collect();
-    ids.extend(live.script_commits.values().map(|(script, _, _)| *script));
+    ids.extend(live.script_commits.values().map(|(script, _, _, _)| *script));
     ids.sort_unstable();
     ids.dedup();
     let mut found: Vec<(String, String)> = Vec::new();
@@ -62,7 +64,7 @@ fn lacking(doc: &rustudio_core::doc::Document, live: &LiveView) -> Vec<String> {
         if !matches!(inst.class.as_str(), "Script" | "LocalScript" | "ModuleScript") {
             continue;
         }
-        let note = if live.script_commits.values().any(|(script, _, _)| *script == id) {
+        let note = if live.script_commits.values().any(|(script, _, _, is_live_auto)| *script == id && !*is_live_auto) {
             "script commit not confirmed by the server yet"
         } else if let Some(d) = live.drafts.get(id) {
             if d.rejected {
@@ -154,17 +156,26 @@ impl crate::app::Editor {
     pub(crate) fn live_status_ui(&mut self, ui: &mut egui::Ui) {
         let Some(state) = self.live_indicator() else { return };
         let pending = |n: usize| if n == 0 { String::new() } else { format!(" · {n} not on the server") };
+        let rtt = self.live_rtt_ms();
+        let mode_label = if self.live_collab_editing_enabled() {
+            "Drafts"
+        } else {
+            "Live Scripting"
+        };
         let (text, color, tip) = match &state {
             Indicator::Joining => ("● Team Create: joining…".to_string(), theme::WARN, "Downloading the live place".to_string()),
-            Indicator::Connected { pending: n } => (
-                format!("● Team Create: connected{}", pending(*n)),
-                if *n == 0 { egui::Color32::from_rgb(90, 200, 120) } else { theme::WARN },
-                if *n == 0 {
-                    "Every edit is on the server; closing needs no save".to_string()
-                } else {
-                    "Some edits are not on the server (script drafts to commit, or edits that could not be sent); see team_create_status / the Output".to_string()
-                },
-            ),
+            Indicator::Connected { pending: n } => {
+                let rtt_suffix = rtt.map(|ms| format!(" · {ms} ms")).unwrap_or_default();
+                (
+                    format!("● Team Create: connected{rtt_suffix}{}", pending(*n)),
+                    if *n == 0 { egui::Color32::from_rgb(90, 200, 120) } else { theme::WARN },
+                    if *n == 0 {
+                        format!("Mode: {mode_label}. Every edit is on the server; closing needs no save")
+                    } else {
+                        format!("Mode: {mode_label}. Some edits are not on the server (script drafts to commit, or edits that could not be sent); see Drafts or Output")
+                    },
+                )
+            }
             Indicator::Paused { pending: n } => (
                 format!("● Team Create: connected (paused for Play){}", pending(*n)),
                 theme::WARN,
@@ -173,10 +184,36 @@ impl crate::app::Editor {
             Indicator::Ended { reason } => (
                 "● Team Create: disconnected".to_string(),
                 theme::ERROR,
-                format!("{reason}. Edits since then are only in this window: keep a local copy (Save As), then reopen the live place"),
+                format!("{reason}. Edits since then are only in this window: keep a local copy (Save As), then reconnect"),
             ),
         };
         ui.label(egui::RichText::new(text).color(color)).on_hover_text(tip);
+        if matches!(state, Indicator::Ended { .. }) {
+            let reconnect_target = self
+                .cloud
+                .ended_live
+                .as_ref()
+                .filter(|e| e.universe > 0 && e.place > 0)
+                .map(|e| (e.universe, e.place));
+            if let Some((u, p)) = reconnect_target {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new("Reconnect")
+                                .size(11.0)
+                                .color(egui::Color32::WHITE),
+                        )
+                        .fill(theme::ACCENT)
+                        .corner_radius(3.0),
+                    )
+                    .on_hover_text("Rejoin the live Team Create session")
+                    .clicked()
+                {
+                    self.cloud.ended_live = None;
+                    self.open_team_create(u, p);
+                }
+            }
+        }
         ui.separator();
     }
 
@@ -186,7 +223,13 @@ impl crate::app::Editor {
         let Some(document_id) = live.document_id else { return };
         let mut lost: Vec<String> = live.unsynced.iter().map(|u| u.message.clone()).collect();
         lost.extend(live.sent.iter().filter(|(at, _)| at.elapsed() <= UNCONFIRMED_WINDOW).map(|(_, l)| format!("{l} (sent just before the disconnect)")));
-        self.cloud.ended_live = Some(EndedLive { document_id, reason: reason.to_string(), lost });
+        self.cloud.ended_live = Some(EndedLive {
+            document_id,
+            universe: live.universe,
+            place: live.place,
+            reason: reason.to_string(),
+            lost,
+        });
     }
 }
 
@@ -210,7 +253,7 @@ mod tests {
 
     #[test]
     fn an_ended_session_asks_and_says_so() {
-        let ended = EndedLive { document_id: 1, reason: "stream reset".into(), lost: vec![] };
+        let ended = EndedLive { document_id: 1, universe: 0, place: 0, reason: "stream reset".into(), lost: vec![] };
         let Leave::Ask { lacking, note } = leave_decision(true, None, Some(&ended)) else { panic!("must ask") };
         assert!(lacking.is_empty());
         assert!(note.contains("disconnected (stream reset)"), "{note}");

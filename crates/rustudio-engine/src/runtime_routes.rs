@@ -266,7 +266,8 @@ fn compute(class: rbx_dom_weak::Ustr, key: &str) -> Route {
         set_attachment: doc::is_a(c, "Attachment")
             && matches!(
                 key,
-                "WorldCFrame" | "WorldPosition" | "WorldOrientation" | "Position" | "Orientation"
+                "CFrame" | "WorldCFrame" | "WorldPosition" | "WorldOrientation" | "Position"
+                    | "Orientation" | "Rotation" | "WorldRotation"
                     | "Axis" | "SecondaryAxis" | "WorldAxis" | "WorldSecondaryAxis"
             ),
         set_part: doc::is_a(c, "BasePart")

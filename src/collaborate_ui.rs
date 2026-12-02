@@ -756,7 +756,7 @@ impl Editor {
         let mut want_save = false;
         let mut want_tc_toggle: Option<bool> = None;
         let mut fly_cframe: Option<rbx_types::CFrame> = None;
-        let mut open_script_guid: Option<String> = None;
+        let mut open_script_guid: Option<(String, Option<usize>)> = None;
         let mut open_url: Option<String> = None;
         let mut copy_link: Option<String> = None;
 
@@ -1115,8 +1115,8 @@ impl Editor {
         if let Some(frame) = fly_cframe {
             self.fly_to_cframe(frame);
         }
-        if let Some(guid) = open_script_guid {
-            self.open_script_by_guid(&guid);
+        if let Some((guid, line)) = open_script_guid {
+            self.open_script_by_guid(&guid, line);
         }
         if let Some(url) = open_url {
             ctx.open_url(egui::OpenUrl::new_tab(url));
@@ -1449,7 +1449,7 @@ impl Editor {
         peers: &[LivePeerInfo],
         peer_by_uid: &HashMap<u64, &LivePeerInfo>,
         fly_cframe: &mut Option<rbx_types::CFrame>,
-        open_script_guid: &mut Option<String>,
+        open_script_guid: &mut Option<(String, Option<usize>)>,
     ) {
         let mut shown_peer_uids: HashSet<u64> = HashSet::new();
 
@@ -1686,7 +1686,7 @@ impl Editor {
         owner_name: &str,
         peer: Option<&LivePeerInfo>,
         fly_cframe: &mut Option<rbx_types::CFrame>,
-        open_script_guid: &mut Option<String>,
+        open_script_guid: &mut Option<(String, Option<usize>)>,
     ) {
         let (row_rect, _) =
             ui.allocate_exact_size(Vec2::new(ui.available_width(), 52.0), Sense::empty());
@@ -1741,7 +1741,7 @@ impl Editor {
         ui: &mut egui::Ui,
         peers: &[LivePeerInfo],
         fly_cframe: &mut Option<rbx_types::CFrame>,
-        open_script_guid: &mut Option<String>,
+        open_script_guid: &mut Option<(String, Option<usize>)>,
     ) {
         for p in peers {
             self.draw_live_peer_row(ui, p, fly_cframe, open_script_guid);
@@ -1753,7 +1753,7 @@ impl Editor {
         ui: &mut egui::Ui,
         peer: &LivePeerInfo,
         fly_cframe: &mut Option<rbx_types::CFrame>,
-        open_script_guid: &mut Option<String>,
+        open_script_guid: &mut Option<(String, Option<usize>)>,
     ) {
         let (row_rect, _) =
             ui.allocate_exact_size(Vec2::new(ui.available_width(), 52.0), Sense::empty());
@@ -1799,7 +1799,7 @@ impl Editor {
         ui: &mut egui::Ui,
         peer: &LivePeerInfo,
         fly_cframe: &mut Option<rbx_types::CFrame>,
-        open_script_guid: &mut Option<String>,
+        open_script_guid: &mut Option<(String, Option<usize>)>,
     ) {
         if !peer.is_self && peer.cframe.is_some() {
             ui.add_space(8.0);
@@ -1828,7 +1828,8 @@ impl Editor {
                 )
                 .clicked()
             {
-                *open_script_guid = Some(peer.script_guid.clone());
+                let line = (peer.script_line > 0).then_some(peer.script_line as usize);
+                *open_script_guid = Some((peer.script_guid.clone(), line));
             }
         }
     }

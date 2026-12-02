@@ -34,7 +34,7 @@ use crate::world_gui::{FxFrame, FxLook, FxParticle, FxVertex};
 #[path = "effects_constraints.rs"]
 mod constraints;
 
-const CLASSES: [&str; 7] = ["ParticleEmitter", "Sparkles", "Beam", "Trail", "RopeConstraint", "RodConstraint", "SpringConstraint"];
+const CLASSES: [&str; 8] = ["ParticleEmitter", "Sparkles", "Beam", "Trail", "RopeConstraint", "RodConstraint", "SpringConstraint", "TorsionSpringConstraint"];
 
 // ------------------------------------------------------------ script calls
 
@@ -2242,7 +2242,7 @@ impl Effects {
                     Some("ParticleEmitter") => Cfg::Emitter(Box::new(emitter_cfg(d, r))),
                     Some("Sparkles") => Cfg::Sparkles(Box::new(sparkles_cfgs(d, r))),
                     Some("Beam") => Cfg::Beam(Box::new(beam_cfg(d, r))),
-                    Some("RopeConstraint" | "RodConstraint" | "SpringConstraint") => Cfg::Constraint(r),
+                    Some("RopeConstraint" | "RodConstraint" | "SpringConstraint" | "TorsionSpringConstraint") => Cfg::Constraint(r),
                     _ => Cfg::Trail(Box::new(trail_cfg(d, r))),
                 }
             });

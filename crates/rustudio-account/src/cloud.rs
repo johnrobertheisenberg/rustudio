@@ -2557,7 +2557,7 @@ mod live {
             "expected Decal upload to resolve underlying image_asset_id"
         );
 
-        let model_v1 = br#"<roblox version="4"><Item class="Part"><Properties><string name="Name">RusTudioTestPartV1</string></Properties></Item></roblox>"#;
+        let model_v1 = br#"<roblox version="4"><Item class="Part"><Properties><string name="Name">RustudioTestPartV1</string></Properties></Item></roblox>"#;
         let model = a
             .upload_asset_ex(&AssetUploadRequest {
                 asset_type: "Model",
@@ -2575,7 +2575,7 @@ mod live {
         println!("Model v1 uploaded: {model:?}");
         assert!(model.asset_id > 0);
 
-        let model_v2 = br#"<roblox version="4"><Item class="Part"><Properties><string name="Name">RusTudioTestPartV2</string></Properties></Item></roblox>"#;
+        let model_v2 = br#"<roblox version="4"><Item class="Part"><Properties><string name="Name">RustudioTestPartV2</string></Properties></Item></roblox>"#;
         let updated = a
             .upload_asset_ex(&AssetUploadRequest {
                 asset_type: "Model",

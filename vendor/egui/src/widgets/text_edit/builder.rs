@@ -553,7 +553,10 @@ impl TextEdit<'_> {
         let mut prev_cursor_range = None;
 
         let owns_ime_events = ui.memory(|mem| mem.owns_ime_events(id));
-        if !owns_ime_events {
+        if !owns_ime_events && !state.cursor_purpose.is_selection() {
+            // rustudio patch: only collapse cursor range when cancelling an
+            // active IME preedit composition, never discard a normal selection
+            // when scrolling or briefly losing focus before Shift+Click.
             state.cursor_purpose = TextEditCursorPurpose::Selection;
             if !state.cursor.is_empty() {
                 state.cursor.set_char_range(

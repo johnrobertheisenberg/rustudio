@@ -273,6 +273,40 @@ pub fn cached(place_id: u64) -> Option<(u64, Vec<u8>)> {
     })
 }
 
+/// True when a cached place file exists on disk for `place_id` without
+/// reading its bytes.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn has_cached(place_id: u64) -> bool {
+    let dirs = [
+        cache_dir().join(place_id.to_string()),
+        rustudio_account::cloud::PlaceCache::default().dir(place_id),
+    ];
+    dirs.iter().any(|d| newest(d).is_some())
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn has_cached(_place_id: u64) -> bool {
+    false
+}
+
+/// True when this Roblox template has a built-in (or bundled web) copy that
+/// opens without being signed in to Roblox.
+pub fn has_builtin(place_id: u64) -> bool {
+    if matches!(
+        place_id,
+        DEFAULT_PLACE_ID | CLASSIC_BASEPLATE_PLACE_ID | FLAT_TERRAIN_PLACE_ID
+    ) {
+        return true;
+    }
+    #[cfg(target_arch = "wasm32")]
+    if place_id == 203810088
+        && rustudio_core::assets::read_studio_file("templates/castle.rbxl").is_some()
+    {
+        return true;
+    }
+    false
+}
+
 fn store(place_id: u64, version: u64, bytes: &[u8]) {
     let dir = cache_dir().join(place_id.to_string());
     if std::fs::create_dir_all(&dir).is_err() {

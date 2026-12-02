@@ -920,9 +920,25 @@ impl<Tab> Tree<Tab> {
                 }
             }
         }
-        if let Some(root) = self.nodes.first() {
-            self.collapsed = root.is_collapsed();
-            self.collapsed_leaf_count = root.collapsed_leaf_count();
+        if self.nodes.first().is_some_and(Node::is_empty) {
+            self.nodes.clear();
+            self.focused_node = None;
+            self.collapsed = false;
+            self.collapsed_leaf_count = 0;
+        } else {
+            while self.nodes.last().is_some_and(Node::is_empty) {
+                self.nodes.pop();
+            }
+            if self
+                .focused_node
+                .is_some_and(|n| self.nodes.get(n.0).is_none_or(|node| !node.is_leaf()))
+            {
+                self.focused_node = None;
+            }
+            if let Some(root) = self.nodes.first() {
+                self.collapsed = root.is_collapsed();
+                self.collapsed_leaf_count = root.collapsed_leaf_count();
+            }
         }
     }
 
@@ -1046,18 +1062,38 @@ mod test {
             let mut initial = Tree::new(vec!["viewport"]);
             let [viewport, _] = initial.split_tabs(root, side, 0.4, vec!["temporary"]);
             initial.split_below(viewport, 0.6, vec!["output"]);
+            let (output_before, _) = initial.find_tab(&"output").unwrap();
+            initial.set_focused_node(output_before);
 
             let mapped = initial.filter_map_tabs(|tab| (*tab != "temporary").then_some(*tab));
             let mut retained = initial;
             retained.retain_tabs(|tab| *tab != "temporary");
 
             for mut tree in [mapped, retained] {
+                assert!(!tree.nodes.last().is_some_and(Node::is_empty));
                 let (output, _) = tree.find_tab(&"output").unwrap();
+                assert_eq!(tree.focused_leaf(), Some(output));
                 tree.split_right(output, 0.5, vec!["properties"]);
                 assert_eq!(tree.find_tab(&"viewport").unwrap().0, root.left());
                 assert_eq!(tree.find_tab(&"properties").unwrap().0, root.right().right());
             }
         }
+    }
+
+    #[test]
+    fn filtering_all_tabs_clears_root_and_trailing_empty() {
+        let root = NodeIndex::root();
+        let mut tree = Tree::new(vec!["a"]);
+        let [a, _] = tree.split_right(root, 0.5, vec!["b"]);
+        tree.split_below(a, 0.5, vec!["c"]);
+
+        let empty_mapped = tree.filter_map_tabs::<_, &str>(|_| None);
+        assert!(empty_mapped.is_empty());
+        assert_eq!(empty_mapped.focused_leaf(), None);
+
+        tree.retain_tabs(|_| false);
+        assert!(tree.is_empty());
+        assert_eq!(tree.focused_leaf(), None);
     }
 
     /// Tests whether `retain_tabs` works correctly with trailing `Empty` nodes
@@ -1070,5 +1106,6 @@ mod test {
 
         tree.retain_tabs(|_| true);
         assert!(tree.find_tab(&Tab(0)).is_some());
+        assert_eq!(tree.nodes.len(), 1);
     }
 }

@@ -188,10 +188,51 @@ impl Editor {
                     crate::toolbox::ui::open_url(&url);
                 }
                 Action::ImportLocalModel(path) => {
-                    self.insert_model_file(path);
+                    let result = self.asset_manager_import_local_model(&path);
+                    if let Some(modal) = self.asset_manager.import_modal.as_mut() {
+                        if let Some(item) = modal
+                            .items
+                            .iter_mut()
+                            .find(|i| i.path == path && matches!(i.status, super::ImportStatus::Pending))
+                        {
+                            item.status = match &result {
+                                Ok(_) => super::ImportStatus::LocalImported,
+                                Err(err) => super::ImportStatus::Failed(err.clone()),
+                            };
+                        }
+                    }
+                    match result {
+                        Ok(refs) => {
+                            self.info(format!("Inserted {} object(s) from {}", refs.len(), path.display()));
+                            self.select(refs);
+                        }
+                        Err(err) => {
+                            self.error(format!("Failed to import {}: {err}", path.display()));
+                        }
+                    }
                 }
             }
         }
+    }
+
+    /// Reads and inserts a local `.rbxm`/`.rbxmx` model file into the active
+    /// document, returning the inserted top-level refs or an explicit error.
+    fn asset_manager_import_local_model(&mut self, path: &std::path::Path) -> Result<Vec<rbx_dom_weak::types::Ref>, String> {
+        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        let root = self.game.doc.dom.root_ref();
+        let parent = match self.game.doc.selection.first() {
+            Some(&r) => match self.game.doc.dom.get_by_ref(r).map(|i| i.parent()) {
+                Some(p) if p == root => r,
+                Some(p) if p.is_some() => p,
+                _ => self.game.doc.default_parent(),
+            },
+            None => self.game.doc.default_parent(),
+        };
+        let refs = self.game.doc.try_paste(&bytes, parent, "Insert from file")?;
+        if refs.is_empty() {
+            return Err("model file contained no instances".into());
+        }
+        Ok(refs)
     }
 
     /// Opens the multi-file native dialog for Asset Manager Bulk Import.

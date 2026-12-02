@@ -1,4 +1,4 @@
-//! 1:1 Inverse Kinematics solver and hierarchy utilities for RusTudio's native
+//! 1:1 Inverse Kinematics solver and hierarchy utilities for Rustudio's native
 //! `AnimationClipEditor` (matching `Util/RigIK` and `Util/IKControlManager`).
 
 use std::collections::{HashMap, HashSet};

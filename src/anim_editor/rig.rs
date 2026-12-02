@@ -1,5 +1,5 @@
 //! Studio-matched Rig Detection, Validation, Caching, Posing, Edit-Mode FK,
-//! and `AnimSaves` / `ServerStorage.RBX_ANIMSAVES` management for RusTudio's
+//! and `AnimSaves` / `ServerStorage.RBX_ANIMSAVES` management for Rustudio's
 //! native `AnimationClipEditor` (derived from `Util/RigInfo`,
 //! `Util/RigUtils`, and `Util/RigValidation`).
 

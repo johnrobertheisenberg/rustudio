@@ -71,6 +71,8 @@ pub struct PropertiesState {
     pub color_dialog: Option<crate::color_editors::ColorDialog>,
     /// Floating Roblox Studio-style NumberSequence curve editor, when open.
     pub number_seq_editor: Option<crate::number_sequence_editor::NumberSequenceEditor>,
+    /// Floating Roblox Studio-style ColorSequence gradient editor, when open.
+    pub color_seq_editor: Option<crate::color_sequence_editor::ColorSequenceEditor>,
     /// The dialog's 16 custom colours (kept for the session, as Qt does).
     pub custom_colors: [Option<[u8; 3]>; 16],
     /// A slider being dragged: the property and the values before.
@@ -270,6 +272,176 @@ fn cf_of(v: Option<Variant>) -> Option<Xform> {
         Variant::OptionalCFrame(Some(cf)) => Some(Xform::from_cframe(&cf)),
         _ => None,
     }
+}
+
+fn part_is_anchored(doc: &doc::Document, r: Ref) -> bool {
+    matches!(doc.prop(r, "Anchored"), Some(Variant::Bool(true)))
+        || doc.class_of(r).as_deref() == Some("Terrain")
+}
+
+/// Computes `(AssemblyRootPart, any_anchored, members)` for `r`'s rigidly joined
+/// assembly using Studio's tie-breaking order:
+/// 1. Anchored beats unanchored
+/// 2. Non-`Massless` beats `Massless` (even with higher `RootPriority` / volume)
+/// 3. Higher `RootPriority`
+/// 4. Larger bounding volume (tie-break by longest axis)
+fn edit_assembly_info(doc: &doc::Document, r: Ref) -> (Ref, bool, Vec<Ref>) {
+    let members = crate::part_drag::rigid_assembly(doc, &[r]);
+    if part_is_anchored(doc, r) {
+        return (r, true, members);
+    }
+    if let Some(&anc) = members.iter().find(|&&p| part_is_anchored(doc, p)) {
+        return (anc, true, members);
+    }
+    let key = |p: Ref| {
+        let s = doc::vec3_of(doc.prop(p, "Size")).unwrap_or(Vec3::ONE);
+        let non_massless = !matches!(doc.prop(p, "Massless"), Some(Variant::Bool(true)));
+        let priority = doc::f32_of(doc.prop(p, "RootPriority")).unwrap_or(0.0) as i32;
+        (non_massless, priority, s.x * s.y * s.z, s.max_element())
+    };
+    let mut best = members[0];
+    let mut bk = key(best);
+    for &p in &members[1..] {
+        let k = key(p);
+        let better = (k.0, k.1) > (bk.0, bk.1)
+            || (k.0, k.1) == (bk.0, bk.1)
+                && (k.2 > bk.2 + 1e-6 || (k.2 - bk.2).abs() <= 1e-6 && k.3 > bk.3);
+        if better {
+            best = p;
+            bk = k;
+        }
+    }
+    (best, false, members)
+}
+
+/// Edit/Play-mode `Active` for joints and constraints (never called for
+/// `NoCollisionConstraint`, which has no `.Active` property).
+fn edit_joint_active(doc: &doc::Document, r: Ref, class: &str, playing: bool) -> bool {
+    if !rustudio_core::body::joint_enabled(doc, r) {
+        return false;
+    }
+    let in_ws = |x: Ref| doc.workspace().map_or(true, |ws| doc.is_ancestor(ws, x));
+    if !in_ws(r) {
+        return false;
+    }
+    let is_rigid = rustudio_core::body::is_rigid_joint(class)
+        && (class != "AnimationConstraint"
+            || !matches!(doc.prop(r, "IsKinematic"), Some(Variant::Bool(false))));
+    if is_rigid {
+        let Some((p0, p1)) = rustudio_core::body::joint_parts(doc, r) else {
+            return false;
+        };
+        return p0 != p1
+            && in_ws(p0)
+            && in_ws(p1)
+            && !(part_is_anchored(doc, p0) && part_is_anchored(doc, p1));
+    }
+    // Non-rigid joints (`Rotate*`) and mechanical/mover constraints stay
+    // `Active = false` in Edit mode until simulated.
+    if !playing {
+        return false;
+    }
+    let att_part = |k: &str| match doc.prop(r, k) {
+        Some(Variant::Ref(a)) if a.is_some() => rustudio_core::body::attachment_part(doc, a),
+        _ => None,
+    };
+    let one_att = matches!(
+        class,
+        "VectorForce" | "Torque" | "LinearVelocity" | "AngularVelocity"
+    ) || (matches!(class, "AlignPosition" | "AlignOrientation")
+        && doc::enum_u32(doc.prop(r, "Mode")) == Some(0));
+    if doc::is_a(class, "JointInstance") {
+        let Some((p0, p1)) = rustudio_core::body::joint_parts(doc, r) else {
+            return false;
+        };
+        p0 != p1 && in_ws(p0) && in_ws(p1) && !(part_is_anchored(doc, p0) && part_is_anchored(doc, p1))
+    } else if one_att {
+        att_part("Attachment0").is_some_and(|p0| in_ws(p0) && !part_is_anchored(doc, p0))
+    } else {
+        match (att_part("Attachment0"), att_part("Attachment1")) {
+            (Some(p0), Some(p1)) => {
+                in_ws(p0) && in_ws(p1) && !(part_is_anchored(doc, p0) && part_is_anchored(doc, p1))
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Computes `CurrentAngle` (deg), `CurrentPosition`, `CurrentDistance`, and
+/// `CurrentLength` directly from `Attachment0` / `Attachment1` world frames.
+fn constraint_current_readout(doc: &doc::Document, r: Ref, class: &str, prop: &str) -> f32 {
+    let refp = |k: &str| match doc.prop(r, k) {
+        Some(Variant::Ref(x)) if x.is_some() => Some(x),
+        _ => None,
+    };
+    let (Some(a0), Some(a1)) = (
+        refp("Attachment0").and_then(|a| rustudio_core::attachment::world(doc, a, true)),
+        refp("Attachment1").and_then(|a| rustudio_core::attachment::world(doc, a, true)),
+    ) else {
+        return 0.0;
+    };
+    let signed_angle = |n: Vec3, r0: Vec3, v: Vec3| -> f32 {
+        let vp = v - n * n.dot(v);
+        r0.cross(vp).dot(n).atan2(r0.dot(vp)).to_degrees()
+    };
+    match (class, prop) {
+        ("HingeConstraint", "CurrentAngle") => {
+            signed_angle(a0.rot.x_axis, a0.rot.y_axis, a1.rot.y_axis)
+        }
+        ("CylindricalConstraint", "CurrentAngle") => {
+            let inc = doc::f32_of(doc.prop(r, "InclinationAngle")).unwrap_or(0.0).to_radians();
+            let (s, c) = inc.sin_cos();
+            let n = a0.rot.x_axis * c + a0.rot.y_axis * s;
+            let r0 = a0.rot.y_axis * c - a0.rot.x_axis * s;
+            signed_angle(n, r0, a1.rot.y_axis)
+        }
+        ("TorsionSpringConstraint", "CurrentAngle") => {
+            a0.rot.y_axis.dot(a1.rot.y_axis).clamp(-1.0, 1.0).acos().to_degrees()
+        }
+        ("PrismaticConstraint" | "CylindricalConstraint" | "SlidingBallConstraint", "CurrentPosition") => {
+            (a1.pos - a0.pos).dot(a0.rot.x_axis)
+        }
+        ("RodConstraint" | "RopeConstraint", "CurrentDistance")
+        | ("SpringConstraint", "CurrentLength") => (a1.pos - a0.pos).length(),
+        _ => 0.0,
+    }
+}
+
+/// Property updates for writing `WeldConstraint.Part0` or `Part1`: keeps
+/// `Part0Internal`/`Part1Internal`, `CFrame0 = p0.inverse() * p1`, and `State`
+/// bit 2 (`0x4`, valid `CFrame0` flag) in sync.
+fn weld_constraint_part_changes(
+    doc: &doc::Document,
+    r: Ref,
+    prop: &str,
+    new_ref: Ref,
+) -> Vec<(Ref, rbx_dom_weak::Ustr, Variant)> {
+    let internal = if prop == "Part0" { "Part0Internal" } else { "Part1Internal" };
+    let other_prop = if prop == "Part0" { "Part1" } else { "Part0" };
+    let other_ref = match doc.prop(r, other_prop) {
+        Some(Variant::Ref(x)) => x,
+        _ => Ref::none(),
+    };
+    let (p0, p1) = if prop == "Part0" { (new_ref, other_ref) } else { (other_ref, new_ref) };
+    let prev_state = match doc.prop(r, "State") {
+        Some(Variant::Int32(s)) => s,
+        _ => 3,
+    };
+    let mut out = vec![
+        (r, ustr(prop), Variant::Ref(new_ref)),
+        (r, ustr(internal), Variant::Ref(new_ref)),
+    ];
+    if p0.is_some() && p1.is_some() {
+        if let (Some(xf0), Some(xf1)) = (doc::xform_of(doc, p0), doc::xform_of(doc, p1)) {
+            let inv = xf0.inverse();
+            let rel = Xform { pos: inv.apply(xf1.pos), rot: inv.rot * xf1.rot };
+            out.push((r, ustr("CFrame0"), Variant::CFrame(rel.to_cframe())));
+            out.push((r, ustr("State"), Variant::Int32(prev_state | 4)));
+            return out;
+        }
+    }
+    out.push((r, ustr("State"), Variant::Int32(prev_state & !4)));
+    out
 }
 
 /// A value's text as Studio shows it (None: drawn by its own widget).
@@ -516,6 +688,8 @@ impl Editor {
             || self.props.brick_popup.is_some()
             || self.props.color_dialog.is_some()
             || self.props.number_seq_editor.is_some()
+            || self.props.color_seq_editor.is_some()
+            || self.props.ref_pick.is_some()
     }
 
     pub fn properties_ui(&mut self, ui: &mut egui::Ui) {
@@ -746,27 +920,68 @@ impl Editor {
                 Some(Variant::Color3uint8(c)) => Some(Variant::BrickColor(nearest_brick([c.r, c.g, c.b]))),
                 _ => None,
             }),
-            // A part's mass facts, read-only and worked out as Studio shows
-            // them (captured RefPart 4×1.2×2 Plastic: Mass 6.72, AssemblyMass
-            // inf when anchored, root itself, centre at its position).
+            // A part's assembly mass facts, computed across its rigidly joined
+            // assembly (`Weld`, `Snap`, `Glue`, `Motor*`, `WeldConstraint`,
+            // `RigidConstraint`, kinematic `AnimationConstraint`).
             "Mass" | "AssemblyMass" | "AssemblyRootPart" | "AssemblyCenterOfMass" if doc::is_a(class, "BasePart") => {
-                let size = match self.game.doc.prop(r, "Size") {
-                    Some(Variant::Vector3(s)) => s,
-                    _ => Vector3::new(4.0, 1.2, 2.0),
+                let doc = &self.game.doc;
+                let (root, any_anchored, members) = edit_assembly_info(doc, r);
+                let eff_mass = |p: Ref| -> f32 {
+                    let massless = matches!(doc.prop(p, "Massless"), Some(Variant::Bool(true)));
+                    if massless && p != root && !part_is_anchored(doc, p) {
+                        0.0
+                    } else {
+                        rustudio_physics::physics::part_mass(doc, p).mass
+                    }
                 };
-                let density = match self.game.doc.prop(r, "CustomPhysicalProperties") {
-                    Some(Variant::PhysicalProperties(PhysicalProperties::Custom(c))) => c.density(),
-                    _ => rustudio_core::mech::PART_DENSITY,
-                };
-                let mass = size.x * size.y * size.z * density;
-                let anchored = matches!(self.game.doc.prop(r, "Anchored"), Some(Variant::Bool(true)));
                 Some(match name {
-                    "Mass" => Variant::Float32(mass),
-                    "AssemblyMass" if anchored => Variant::String("inf".into()),
-                    "AssemblyMass" => Variant::Float32(mass),
-                    "AssemblyRootPart" => Variant::Ref(r),
-                    _ => Variant::Vector3(rustudio_core::math::rv3(rustudio_render::scene::xform_of(&self.game.doc, r).map(|x| x.pos).unwrap_or_default())),
+                    "Mass" => Variant::Float32(eff_mass(r)),
+                    "AssemblyRootPart" => Variant::Ref(root),
+                    "AssemblyMass" if any_anchored => Variant::String("inf".into()),
+                    "AssemblyMass" => {
+                        let total: f32 = members.iter().map(|&p| eff_mass(p)).sum();
+                        Variant::Float32(total)
+                    }
+                    _ => {
+                        let mut total_m = 0.0f32;
+                        let mut weighted = Vec3::ZERO;
+                        for &p in &members {
+                            let pm = rustudio_physics::physics::part_mass(doc, p);
+                            let em = eff_mass(p);
+                            if em > 0.0 {
+                                let xf = rustudio_render::scene::xform_of(doc, p)
+                                    .unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
+                                weighted += xf.apply(pm.com) * em;
+                                total_m += em;
+                            }
+                        }
+                        let com = if total_m > 0.0 {
+                            weighted / total_m
+                        } else {
+                            rustudio_render::scene::xform_of(doc, root)
+                                .map(|x| x.pos)
+                                .unwrap_or_default()
+                        };
+                        Variant::Vector3(rustudio_core::math::rv3(com))
+                    }
                 })
+            }
+            // Constraint & rigid joint `Active` readout (NoCollisionConstraint has no `.Active`).
+            "Active"
+                if class != "NoCollisionConstraint"
+                    && (rustudio_core::body::is_rigid_joint(class)
+                        || doc::is_a(class, "JointInstance")
+                        || doc::is_a(class, "Constraint")) =>
+            {
+                let doc = &self.game.doc;
+                let playing = self.game.play.is_some();
+                Some(Variant::Bool(edit_joint_active(doc, r, class, playing)))
+            }
+            // Constraint `CurrentAngle`, `CurrentPosition`, `CurrentDistance`, `CurrentLength`.
+            "CurrentAngle" | "CurrentPosition" | "CurrentDistance" | "CurrentLength"
+                if doc::is_a(class, "Constraint") =>
+            {
+                Some(Variant::Float32(constraint_current_readout(&self.game.doc, r, class, name)))
             }
             // Studio shows PhysicalProperties as a checkbox: Current is always
             // ticked (greyed), Custom is ticked when set.
@@ -1081,21 +1296,41 @@ impl Editor {
                     p.ui.painter().add(egui::Shape::mesh(mesh));
                 }
                 p.ui.painter().rect_stroke(sw, 1.0, Stroke::new(1.0, BAND), egui::StrokeKind::Inside);
-                let tv = Rect::from_min_max(Pos2::new(sw.max.x + 6.0, v.min.y), v.max);
                 let text = if mixed { String::new() } else { value_text(&self.game.doc, &value) };
                 if ro {
+                    let tv = Rect::from_min_max(Pos2::new(sw.max.x + 6.0, v.min.y), v.max);
                     Self::value_label(p, tv, &text, color);
                 } else {
-                    let rgb = color_seq_constant(seq).unwrap_or_else(|| {
-                        seq.keypoints.first().map(|k| [
-                            (k.color.r * 255.0).round() as u8,
-                            (k.color.g * 255.0).round() as u8,
-                            (k.color.b * 255.0).round() as u8,
-                        ]).unwrap_or([255, 255, 255])
-                    });
+                    let has_btn = v.width() > 56.0;
+                    let (text_max_x, btn_clicked) = if has_btn {
+                        let btn_r = Rect::from_min_max(
+                            Pos2::new(v.max.x - 20.0, v.min.y + 1.0),
+                            Pos2::new(v.max.x - 1.0, v.max.y - 1.0),
+                        );
+                        let btn_resp = p.ui.interact(btn_r, egui::Id::new(("color_seq_editor_btn", name)), Sense::click());
+                        let bg = if btn_resp.hovered() {
+                            Color32::from_rgb(66, 70, 82)
+                        } else {
+                            Color32::from_rgb(48, 51, 60)
+                        };
+                        p.ui.painter().rect_filled(btn_r, 2.0, bg);
+                        p.ui.painter().text(
+                            btn_r.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "...",
+                            FontId::proportional(FONT),
+                            TEXT,
+                        );
+                        let clicked = btn_resp.on_hover_text("Open ColorSequence Editor").clicked();
+                        (btn_r.min.x - 2.0, clicked)
+                    } else {
+                        (v.max.x, false)
+                    };
+                    let tv = Rect::from_min_max(Pos2::new(sw.max.x + 6.0, v.min.y), Pos2::new(text_max_x.max(sw.max.x + 6.0), v.max.y));
                     let on_swatch = resp.interact_pointer_pos().is_some_and(|q| q.x < tv.min.x);
-                    if clicked_value && on_swatch {
-                        self.open_color_dialog(name, rgb);
+                    let on_btn = has_btn && resp.interact_pointer_pos().is_some_and(|q| q.x >= tv.max.x);
+                    if btn_clicked || (clicked_value && on_swatch) {
+                        self.open_color_sequence_editor(sel, name);
                     }
                     let plain = if mixed {
                         String::new()
@@ -1108,7 +1343,7 @@ impl Editor {
                     if !editing {
                         Self::value_label(p, tv, &text, color);
                     }
-                    if let Some(t) = self.text_cell(p, name, if editing { tv } else { Rect::NOTHING }, &plain, false, clicked_value && !on_swatch) {
+                    if let Some(t) = self.text_cell(p, name, if editing { tv } else { Rect::NOTHING }, &plain, false, clicked_value && !on_swatch && !btn_clicked && !on_btn) {
                         if let Some(nv) = parse_like(&value, &t) {
                             edits.push(Edit::Prop(name.to_string(), nv));
                         }
@@ -2114,6 +2349,134 @@ impl Editor {
         }
     }
 
+    /// Opens the floating `ColorSequence` gradient editor for `prop` across all
+    /// selected instances that define that property.
+    pub fn open_color_sequence_editor(&mut self, sel: &[Ref], prop: &str) {
+        let targets: Vec<Ref> = sel
+            .iter()
+            .copied()
+            .filter(|&r| self.game.doc.class_of(r).is_some_and(|c| has_prop(&c, prop)))
+            .collect();
+        let Some(&first) = targets.first() else {
+            return;
+        };
+        let class_name = self.game.doc.class_of(first).map(|c| c.to_string()).unwrap_or_default();
+        let instance_name = self
+            .game
+            .doc
+            .dom
+            .get_by_ref(first)
+            .map(|i| i.name.clone())
+            .unwrap_or_default();
+        let fallback = ColorSequence {
+            keypoints: vec![
+                ColorSequenceKeypoint::new(0.0, Color3::new(1.0, 1.0, 1.0)),
+                ColorSequenceKeypoint::new(1.0, Color3::new(1.0, 1.0, 1.0)),
+            ],
+        };
+        let default_seq = match doc::class_default(&class_name, prop) {
+            Some(Variant::ColorSequence(s)) => s,
+            _ => fallback,
+        };
+        let current = match self.prop_value(first, &class_name, prop) {
+            Some(Variant::ColorSequence(s)) => s,
+            _ => default_seq,
+        };
+        self.props.color_seq_editor = Some(crate::color_sequence_editor::ColorSequenceEditor::new(
+            targets,
+            class_name,
+            instance_name,
+            prop.to_string(),
+            &current,
+            self.game.doc.journal_end(),
+            self.game.frame_no,
+        ));
+    }
+
+    /// Draws the floating `ColorSequence` gradient editor window when open,
+    /// syncing external Undo/Redo changes and committing live/discrete edits.
+    pub fn color_sequence_editor_ui(&mut self, ctx: &egui::Context) {
+        use crate::color_sequence_editor::EditorAction;
+        let Some(mut ed) = self.props.color_seq_editor.take() else {
+            return;
+        };
+        ed.targets.retain(|r| self.game.doc.dom.get_by_ref(*r).is_some());
+        let Some(&primary) = ed.targets.first() else {
+            return;
+        };
+        if let Some(inst) = self.game.doc.dom.get_by_ref(primary) {
+            if inst.class.as_str() != ed.class_name {
+                ed.class_name = inst.class.to_string();
+                ed.set_instance_name(inst.name.clone());
+            } else if inst.name != ed.instance_name {
+                ed.set_instance_name(inst.name.clone());
+            }
+        }
+        let cur_journal = self.game.doc.journal_end();
+        if cur_journal != ed.last_journal && !ed.is_dragging() {
+            if let Some(Variant::ColorSequence(seq)) = self.prop_value(primary, &ed.class_name, &ed.prop) {
+                ed.sync_from_external(&seq);
+            }
+            ed.last_journal = cur_journal;
+        }
+
+        let prop_ustr = ustr(&ed.prop);
+        let targets_snapshot = ed.targets.clone();
+        let doc_ref = &self.game.doc;
+        let out = ed.ui(ctx, self.game.frame_no, || {
+            targets_snapshot
+                .iter()
+                .filter_map(|&r| {
+                    let inst = doc_ref.dom.get_by_ref(r)?;
+                    Some((r, inst.properties.get(&prop_ustr).cloned()))
+                })
+                .collect()
+        });
+
+        match out.action {
+            EditorAction::None => {}
+            EditorAction::Live(seq) => {
+                let val = Variant::ColorSequence(seq);
+                for &r in &ed.targets {
+                    self.game.doc.set_prop_live(r, prop_ustr, val.clone());
+                }
+                ed.last_journal = self.game.doc.journal_end();
+            }
+            EditorAction::CommitDrag { originals, sequence } => {
+                let val = Variant::ColorSequence(sequence);
+                let mut changes = Vec::with_capacity(originals.len());
+                for (r, old) in originals {
+                    if self.game.doc.dom.get_by_ref(r).is_some() {
+                        self.game.doc.set_prop_live(r, prop_ustr, val.clone());
+                        changes.push((r, prop_ustr, old, val.clone()));
+                    }
+                }
+                if !changes.is_empty() {
+                    self.game.doc.record_props(&format!("Set {}", ed.prop), changes);
+                }
+                ed.last_journal = self.game.doc.journal_end();
+            }
+            EditorAction::CommitDiscrete(seq) => {
+                let val = Variant::ColorSequence(seq);
+                let changes: Vec<_> = ed
+                    .targets
+                    .iter()
+                    .copied()
+                    .filter(|&r| self.game.doc.dom.get_by_ref(r).is_some())
+                    .map(|r| (r, prop_ustr, val.clone()))
+                    .collect();
+                if !changes.is_empty() {
+                    self.game.doc.set_props(&format!("Set {}", ed.prop), changes, None);
+                }
+                ed.last_journal = self.game.doc.journal_end();
+            }
+        }
+
+        if out.open {
+            self.props.color_seq_editor = Some(ed);
+        }
+    }
+
     /// The BrickColor popup and the Select Color dialog, when open.
     fn color_editors_ui(&mut self, ctx: &egui::Context, edits: &mut Vec<Edit>) {
         use crate::color_editors::{brick_popup_ui, color_dialog_ui, BrickPick, DialogOut};
@@ -2141,9 +2504,9 @@ impl Editor {
             }
         }
         if let Some(mut d) = self.props.color_dialog.take() {
-            self.ui_rects.insert("color.dialog", Rect::from_min_size(crate::color_editors::dialog_origin(ctx), crate::color_editors::DIALOG_SIZE));
             let mut custom = self.props.custom_colors;
             let out = color_dialog_ui(ctx, &mut d, &mut custom, self.game.frame_no);
+            self.ui_rects.insert("color.dialog", Rect::from_min_size(d.origin(ctx), crate::color_editors::DIALOG_SIZE));
             self.props.custom_colors = custom;
             match out {
                 DialogOut::None => self.props.color_dialog = Some(d),
@@ -2313,13 +2676,18 @@ impl Editor {
             }
             return n > 0;
         }
-        let changes: Vec<_> = pick
-            .targets
-            .iter()
-            .copied()
-            .filter(|r| self.game.doc.class_of(*r).is_some_and(|c| has_prop(&c, &pick.prop)))
-            .map(|r| (r, ustr(&pick.prop), Variant::Ref(picked)))
-            .collect();
+        let mut changes = Vec::new();
+        for &r in &pick.targets {
+            let Some(c) = self.game.doc.class_of(r) else { continue };
+            if !has_prop(&c, &pick.prop) {
+                continue;
+            }
+            if c.as_str() == "WeldConstraint" && matches!(pick.prop.as_str(), "Part0" | "Part1") {
+                changes.extend(weld_constraint_part_changes(&self.game.doc, r, &pick.prop, picked));
+            } else {
+                changes.push((r, ustr(&pick.prop), Variant::Ref(picked)));
+            }
+        }
         if !changes.is_empty() {
             self.game.doc.set_props(&format!("Set {}", pick.prop), changes, None);
             true
@@ -2388,6 +2756,22 @@ impl Editor {
                         })
                         .collect();
                     self.game.doc.set_props("Set Enabled", changes, None);
+                }
+                // Writing WeldConstraint.Part0 / Part1 (drag-and-drop or × clear)
+                // keeps Part0Internal / Part1Internal, CFrame0, and State bit 2 in sync.
+                Edit::Prop(name, Variant::Ref(target))
+                    if matches!(name.as_str(), "Part0" | "Part1")
+                        && self.game.doc.class_of(first).as_deref() == Some("WeldConstraint") =>
+                {
+                    let mut changes = Vec::new();
+                    for &r in sel {
+                        if self.game.doc.class_of(r).as_deref() == Some("WeldConstraint") {
+                            changes.extend(weld_constraint_part_changes(&self.game.doc, r, &name, target));
+                        }
+                    }
+                    if !changes.is_empty() {
+                        self.game.doc.set_props(&format!("Set {name}"), changes, None);
+                    }
                 }
                 // Changing CollisionFidelity on a MeshPart also recomputes its
                 // stored CSGPHS v8 PhysicalConfigData + Unscaled* mass/inertia

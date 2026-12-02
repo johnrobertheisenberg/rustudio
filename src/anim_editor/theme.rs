@@ -163,7 +163,7 @@ pub struct AceTheme {
 }
 
 impl AceTheme {
-    /// Dark theme palette aligned with RusTudio's main Studio chrome
+    /// Dark theme palette aligned with Rustudio's main Studio chrome
     /// (`rustudio_engine::theme`: `#191a1f` panel, `#202227` headers, `#353741` dividers).
     pub fn dark() -> Self {
         use rustudio_engine::theme as ui;

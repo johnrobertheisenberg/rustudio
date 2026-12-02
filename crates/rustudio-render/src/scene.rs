@@ -1,5 +1,6 @@
 //! Turns the document into renderable parts and lighting.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use glam::{Mat3, Vec3, Vec4};
@@ -177,25 +178,30 @@ fn surface_tint(doc: &Document, sa: Ref) -> [f32; 3] {
 }
 
 /// The Color of the SurfaceAppearance a part is drawn with (the last one
-/// with a ColorMap, as [`surface_details`] picks it); None without one.
+/// with a ColorMap or enabled TexturePack, as [`surface_details`] picks it);
+/// None without one.
 fn part_surface_tint(doc: &Document, part: Ref) -> Option<[f32; 3]> {
     let mut tint = None;
     for c in doc.dom.get_by_ref(part)?.children() {
         if doc.class_of(*c).is_some_and(|k| k == "SurfaceAppearance") && !sa_unloaded(doc, *c) {
-            tint = (content_string(doc.prop(*c, "ColorMap")).is_some()
-                || content_string(doc.prop(*c, "ColorMapContent")).is_some())
-            .then(|| surface_tint(doc, *c));
+            let has_color = content_string(doc.prop(*c, "ColorMap")).is_some()
+                || content_string(doc.prop(*c, "ColorMapContent")).is_some();
+            let has_pack = crate::matpack::enabled()
+                && (content_string(doc.prop(*c, "TexturePack")).is_some()
+                    || content_string(doc.prop(*c, "TexturePackContent")).is_some());
+            tint = (has_color || has_pack).then(|| surface_tint(doc, *c));
         }
     }
     tint
 }
 
 /// Decals, Textures and SurfaceAppearance of a part: the SurfaceAppearance's
-/// ColorMap (how it covers the part, its Color) and the decals.
+/// ColorMap (optional when it only carries a TexturePack), how it covers the
+/// part, its Color, and the decals.
 fn surface_details(
     doc: &Document,
     inst: &Instance,
-) -> (Option<(String, crate::render::TexMode, [f32; 3])>, Vec<DecalDesc>) {
+) -> (Option<(Option<String>, crate::render::TexMode, [f32; 3])>, Vec<DecalDesc>) {
     let mut texture = None;
     let mut decals = Vec::new();
     for c in inst.children() {
@@ -212,11 +218,16 @@ fn surface_details(
                     Some(2) => crate::render::TexMode::TintMask,
                     _ => crate::render::TexMode::Over,
                 };
-                // Without a ColorMap the SurfaceAppearance changes nothing:
-                // its Color tints neither TextureID nor the part (Studio).
-                texture = content_string(doc.prop(*c, "ColorMap"))
-                    .or_else(|| content_string(doc.prop(*c, "ColorMapContent")))
-                    .map(|t| (t, kind, surface_tint(doc, *c)));
+                // Without a ColorMap or TexturePack the SurfaceAppearance
+                // changes nothing: its Color tints neither TextureID nor the
+                // part (Studio).
+                let color_map = content_string(doc.prop(*c, "ColorMap"))
+                    .or_else(|| content_string(doc.prop(*c, "ColorMapContent")));
+                let has_pack = crate::matpack::enabled()
+                    && (content_string(doc.prop(*c, "TexturePack")).is_some()
+                        || content_string(doc.prop(*c, "TexturePackContent")).is_some());
+                texture = (color_map.is_some() || has_pack)
+                    .then(|| (color_map, kind, surface_tint(doc, *c)));
             }
             "Decal" | "Texture" => {
                 let Some(id) = content_string(doc.prop(*c, "Texture"))
@@ -459,6 +470,225 @@ struct RiggedModels {
     skinned: Option<HashSet<Ref>>,
     verdicts: HashMap<Ref, bool>,
 }
+const BVH_LEAF_MAX: usize = 8;
+const BVH_SAH_BINS: usize = 8;
+
+#[derive(Clone, Copy, Debug)]
+struct BvhNode {
+    min: Vec3,
+    /// Leaf (`count > 0`): start index in `order`;
+    /// internal (`count == 0`): right child index in `nodes` (left child is `node_idx + 1`).
+    first_or_right: u32,
+    max: Vec3,
+    /// Number of part indices in this leaf, or 0 for an internal node.
+    count: u32,
+}
+
+#[derive(Default)]
+struct PartBvhCache {
+    dirty: bool,
+    nodes: Vec<BvhNode>,
+    order: Vec<u32>,
+    part_bounds: Vec<(Vec3, Vec3)>,
+}
+
+fn obb_aabb(xf: &Xform, size: Vec3) -> (Vec3, Vec3) {
+    let h = size.abs() * 0.5;
+    let ext = xf.rot.x_axis.abs() * h.x + xf.rot.y_axis.abs() * h.y + xf.rot.z_axis.abs() * h.z;
+    (xf.pos - ext, xf.pos + ext)
+}
+
+fn part_aabb(p: &ScenePart) -> (Vec3, Vec3) {
+    let (lo, hi) = obb_aabb(&p.xf, p.size);
+    if p.draw_offset == Vec3::ZERO && p.draw.size == p.size && p.draw_rot == Mat3::IDENTITY {
+        (lo, hi)
+    } else {
+        let (dlo, dhi) = obb_aabb(&p.draw.xf, p.draw.size);
+        (lo.min(dlo), hi.max(dhi))
+    }
+}
+
+#[inline]
+fn aabb_half_area(min: Vec3, max: Vec3) -> f32 {
+    let e = (max - min).max(Vec3::ZERO);
+    e.x * e.y + e.y * e.z + e.z * e.x
+}
+
+#[inline]
+fn ray_aabb_t(origin: Vec3, inv_dir: Vec3, min: Vec3, max: Vec3, max_t: f32) -> Option<f32> {
+    let mut tmin = 0.0f32;
+    let mut tmax = max_t;
+    for axis in 0..3 {
+        let inv = inv_dir[axis];
+        if inv.is_finite() {
+            let t0 = (min[axis] - origin[axis]) * inv;
+            let t1 = (max[axis] - origin[axis]) * inv;
+            let near = t0.min(t1);
+            let far = t0.max(t1);
+            tmin = tmin.max(near);
+            tmax = tmax.min(far);
+        } else if origin[axis] < min[axis] || origin[axis] > max[axis] {
+            return None;
+        }
+    }
+    (tmin <= tmax && tmax >= 0.0).then_some(tmin)
+}
+
+impl PartBvhCache {
+    fn rebuild(&mut self, parts: &[ScenePart]) {
+        self.dirty = false;
+        self.nodes.clear();
+        self.order.clear();
+        self.part_bounds.clear();
+        if parts.is_empty() {
+            return;
+        }
+        self.part_bounds.reserve(parts.len());
+        self.order.reserve(parts.len());
+        let pad = Vec3::splat(1e-4);
+        for (i, p) in parts.iter().enumerate() {
+            let (lo, hi) = part_aabb(p);
+            if lo.is_finite() && hi.is_finite() {
+                self.part_bounds.push((lo - pad, hi + pad));
+                self.order.push(i as u32);
+            } else {
+                self.part_bounds.push((Vec3::ZERO, Vec3::ZERO));
+            }
+        }
+        let n = self.order.len();
+        if n == 0 {
+            return;
+        }
+        self.nodes.reserve(n * 2);
+        Self::build_node(&mut self.nodes, &mut self.order, &self.part_bounds, 0, n);
+    }
+
+    fn build_node(
+        nodes: &mut Vec<BvhNode>,
+        order: &mut [u32],
+        part_bounds: &[(Vec3, Vec3)],
+        start: usize,
+        end: usize,
+    ) -> usize {
+        let node_idx = nodes.len();
+        let count = end - start;
+        let mut bmin = Vec3::splat(f32::INFINITY);
+        let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+        let mut cmin = Vec3::splat(f32::INFINITY);
+        let mut cmax = Vec3::splat(f32::NEG_INFINITY);
+        for &idx in &order[start..end] {
+            let (lo, hi) = part_bounds[idx as usize];
+            bmin = bmin.min(lo);
+            bmax = bmax.max(hi);
+            let c = (lo + hi) * 0.5;
+            cmin = cmin.min(c);
+            cmax = cmax.max(c);
+        }
+        nodes.push(BvhNode {
+            min: bmin,
+            first_or_right: start as u32,
+            max: bmax,
+            count: count as u32,
+        });
+        if count <= BVH_LEAF_MAX {
+            return node_idx;
+        }
+
+        // Binned SAH across all three axes.
+        let mut best_cost = f32::INFINITY;
+        let mut best_axis = None;
+        let mut best_split = 0usize;
+        for axis in 0..3 {
+            let span = cmax[axis] - cmin[axis];
+            if span <= 1e-6 {
+                continue;
+            }
+            let scale = BVH_SAH_BINS as f32 / span;
+            let mut bin_min = [Vec3::splat(f32::INFINITY); BVH_SAH_BINS];
+            let mut bin_max = [Vec3::splat(f32::NEG_INFINITY); BVH_SAH_BINS];
+            let mut bin_cnt = [0u32; BVH_SAH_BINS];
+            for &idx in &order[start..end] {
+                let (lo, hi) = part_bounds[idx as usize];
+                let c = 0.5 * (lo[axis] + hi[axis]);
+                let b = (((c - cmin[axis]) * scale) as usize).min(BVH_SAH_BINS - 1);
+                bin_min[b] = bin_min[b].min(lo);
+                bin_max[b] = bin_max[b].max(hi);
+                bin_cnt[b] += 1;
+            }
+            let mut left_area = [0.0f32; BVH_SAH_BINS - 1];
+            let mut left_cnt = [0u32; BVH_SAH_BINS - 1];
+            let (mut lmin, mut lmax, mut lsum) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY), 0u32);
+            for i in 0..BVH_SAH_BINS - 1 {
+                if bin_cnt[i] > 0 {
+                    lmin = lmin.min(bin_min[i]);
+                    lmax = lmax.max(bin_max[i]);
+                    lsum += bin_cnt[i];
+                }
+                left_area[i] = if lsum > 0 { aabb_half_area(lmin, lmax) } else { 0.0 };
+                left_cnt[i] = lsum;
+            }
+            let (mut rmin, mut rmax, mut rsum) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY), 0u32);
+            for i in (0..BVH_SAH_BINS - 1).rev() {
+                let j = i + 1;
+                if bin_cnt[j] > 0 {
+                    rmin = rmin.min(bin_min[j]);
+                    rmax = rmax.max(bin_max[j]);
+                    rsum += bin_cnt[j];
+                }
+                if left_cnt[i] > 0 && rsum > 0 {
+                    let cost = left_area[i] * left_cnt[i] as f32 + aabb_half_area(rmin, rmax) * rsum as f32;
+                    if cost < best_cost {
+                        best_cost = cost;
+                        best_axis = Some(axis);
+                        best_split = i + 1;
+                    }
+                }
+            }
+        }
+
+        let mid = if let Some(axis) = best_axis {
+            let span = cmax[axis] - cmin[axis];
+            let scale = BVH_SAH_BINS as f32 / span;
+            let mut i = start;
+            let mut j = end;
+            while i < j {
+                let (lo, hi) = part_bounds[order[i] as usize];
+                let c = 0.5 * (lo[axis] + hi[axis]);
+                let b = (((c - cmin[axis]) * scale) as usize).min(BVH_SAH_BINS - 1);
+                if b < best_split {
+                    i += 1;
+                } else {
+                    j -= 1;
+                    order.swap(i, j);
+                }
+            }
+            if i == start || i == end {
+                let mid = start + count / 2;
+                order[start..end].select_nth_unstable_by(mid - start, |&a, &b| {
+                    let ca = part_bounds[a as usize].0[axis] + part_bounds[a as usize].1[axis];
+                    let cb = part_bounds[b as usize].0[axis] + part_bounds[b as usize].1[axis];
+                    ca.total_cmp(&cb)
+                });
+                mid
+            } else {
+                i
+            }
+        } else {
+            // All centroids coincide.
+            if count <= 32 {
+                return node_idx;
+            }
+            start + count / 2
+        };
+
+        nodes[node_idx].count = 0;
+        let _left = Self::build_node(nodes, order, part_bounds, start, mid);
+        let right = Self::build_node(nodes, order, part_bounds, mid, end);
+        nodes[node_idx].first_or_right = right as u32;
+        node_idx
+    }
+}
+
 /// The parts to draw, kept up to date from the document's change journal so
 /// only changed parts are re-read each frame.
 #[derive(Default)]
@@ -472,6 +702,9 @@ pub struct Scene {
     pub index: rustc_hash::FxHashMap<Ref, usize>,
     /// Bounding sphere per part (centre, radius), parallel to `parts`.
     pub bounds: Vec<Vec4>,
+    /// Lazily built flat AABB BVH over `parts`, invalidated on rebuild /
+    /// insert / remove / transform updates.
+    bvh: RefCell<PartBvhCache>,
     is_part: rustc_hash::FxHashMap<Ustr, bool>,
     /// Instance → parts whose look depends on it.
     owners: rustc_hash::FxHashMap<Ref, Vec<Ref>>,
@@ -644,6 +877,113 @@ impl Scene {
         std::mem::take(&mut self.changes)
     }
 
+    fn invalidate_bvh(&mut self) {
+        self.bvh.get_mut().dirty = true;
+    }
+
+    fn ensure_bvh(&self) {
+        let needs_rebuild = {
+            let bvh = self.bvh.borrow();
+            bvh.dirty
+                || bvh.part_bounds.len() != self.parts.len()
+                || (bvh.nodes.is_empty() && !self.parts.is_empty())
+        };
+        if needs_rebuild {
+            self.bvh.borrow_mut().rebuild(&self.parts);
+        }
+    }
+
+    /// Visits parts whose world-space AABB intersects the ray `origin + dir * t`
+    /// for `t in [0, max_t]`, traversing BVH children front-to-back and pruning
+    /// nodes beyond the tightest `max_t` returned by `visit`.
+    pub fn raycast_candidates(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        max_t: f32,
+        mut visit: impl FnMut(usize, &ScenePart, f32) -> f32,
+    ) {
+        if self.parts.is_empty()
+            || !origin.is_finite()
+            || !dir.is_finite()
+            || dir == Vec3::ZERO
+            || !(max_t >= 0.0)
+        {
+            return;
+        }
+        self.ensure_bvh();
+        let bvh = self.bvh.borrow();
+        if bvh.nodes.is_empty() {
+            return;
+        }
+        let inv_dir = Vec3::new(1.0 / dir.x, 1.0 / dir.y, 1.0 / dir.z);
+        let mut cur_max_t = max_t;
+        let Some(root_t) = ray_aabb_t(origin, inv_dir, bvh.nodes[0].min, bvh.nodes[0].max, cur_max_t) else {
+            return;
+        };
+        let mut stack = [(0u32, 0.0f32); 128];
+        let mut sp = 0usize;
+        let mut overflow: Vec<(u32, f32)> = Vec::new();
+        stack[sp] = (0, root_t);
+        sp += 1;
+
+        while sp > 0 || !overflow.is_empty() {
+            let (node_idx, node_t) = if let Some(item) = overflow.pop() {
+                item
+            } else {
+                sp -= 1;
+                stack[sp]
+            };
+            if node_t > cur_max_t {
+                continue;
+            }
+            let node = bvh.nodes[node_idx as usize];
+            if node.count > 0 {
+                let start = node.first_or_right as usize;
+                let end = start + node.count as usize;
+                for &part_idx in &bvh.order[start..end] {
+                    let i = part_idx as usize;
+                    let (lo, hi) = bvh.part_bounds[i];
+                    if ray_aabb_t(origin, inv_dir, lo, hi, cur_max_t).is_some() {
+                        let next = visit(i, &self.parts[i], cur_max_t);
+                        if next < cur_max_t {
+                            cur_max_t = next;
+                        }
+                    }
+                }
+            } else {
+                let left_idx = node_idx + 1;
+                let right_idx = node.first_or_right;
+                let left = bvh.nodes[left_idx as usize];
+                let right = bvh.nodes[right_idx as usize];
+                let lt = ray_aabb_t(origin, inv_dir, left.min, left.max, cur_max_t);
+                let rt = ray_aabb_t(origin, inv_dir, right.min, right.max, cur_max_t);
+                let mut push = |item: (u32, f32)| {
+                    if sp < stack.len() {
+                        stack[sp] = item;
+                        sp += 1;
+                    } else {
+                        overflow.push(item);
+                    }
+                };
+                match (lt, rt) {
+                    (Some(lt), Some(rt)) => {
+                        if lt <= rt {
+                            push((right_idx, rt));
+                            push((left_idx, lt));
+                        } else {
+                            push((left_idx, lt));
+                            push((right_idx, rt));
+                        }
+                    }
+                    (Some(lt), None) => push((left_idx, lt)),
+                    (None, Some(rt)) => push((right_idx, rt)),
+                    (None, None) => {}
+                }
+            }
+        }
+    }
+
     fn rebuild(&mut self, doc: &Document) {
         crate::skin::rig_changed();
         self.doc_id = doc.id;
@@ -651,6 +991,7 @@ impl Scene {
         self.parts.clear();
         self.index.clear();
         self.bounds.clear();
+        self.invalidate_bvh();
         self.owners.clear();
         self.motion_owners.clear();
         self.changes = SceneChanges {
@@ -696,6 +1037,7 @@ impl Scene {
                 self.bounds.push(b);
             }
         }
+        self.invalidate_bvh();
     }
 
     fn remove(&mut self, r: Ref) -> bool {
@@ -709,6 +1051,7 @@ impl Scene {
         if let Some(moved) = self.parts.get(i) {
             self.index.insert(moved.r, i);
         }
+        self.invalidate_bvh();
         true
     }
 
@@ -1011,6 +1354,7 @@ fn affects_parent_draw(class: &str) -> bool {
                 self.changes.restyled.push(r);
             }
         }
+        let mut moved_any = false;
         for r in moved.drain() {
             if full.contains(&r) {
                 continue;
@@ -1026,6 +1370,10 @@ fn affects_parent_draw(class: &str) -> bool {
             };
             self.bounds[i] = bound_of(p);
             self.changes.moved.push(r);
+            moved_any = true;
+        }
+        if moved_any {
+            self.invalidate_bvh();
         }
         for r in reposed {
             if !full.contains(&r) && self.index.contains_key(&r) {
@@ -1255,17 +1603,23 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
                 m.children()
                     .iter()
                     .any(|c| doc.class_of(*c).is_some_and(|k| k == "Humanoid"))
-            }));
+            }))
+        || (class == "MeshPart"
+            && inst
+                .children()
+                .iter()
+                .any(|c| doc.class_of(*c).is_some_and(|k| k == "FaceControls")));
     let mesh_kind = if character_part {
         crate::render::TexMode::Over
     } else {
         crate::render::TexMode::Opaque
     };
+    let has_sa_texture = sa_texture.is_some();
     let mut tex_kind = sa_texture.as_ref().map(|t| t.1).unwrap_or(mesh_kind);
     let surface_tint = sa_texture.as_ref().map(|t| t.2);
-    let mut texture_id = sa_texture.map(|t| t.0);
+    let mut texture_id = sa_texture.and_then(|t| t.0);
     let mut texture_tint = None;
-    if class == "MeshPart" && texture_id.is_none() {
+    if class == "MeshPart" && !has_sa_texture {
         texture_id = content_string(doc.prop(r, "TextureID"))
             .or_else(|| content_string(doc.prop(r, "TextureContent")));
         tex_kind = mesh_kind;
@@ -2112,5 +2466,238 @@ mod tests {
         scene.sync(&mut doc);
         let c = scene.take_changes();
         assert_eq!(c.changed, vec![head]);
+    }
+
+    #[test]
+    fn surface_appearance_texture_pack_and_face_controls_dynamic_head() {
+        use rbx_dom_weak::types::{Color3, ContentId, Enum};
+        let mut doc = Document::new_place();
+        let ws = doc.default_parent();
+        // SurfaceAppearance with TexturePack only (empty ColorMap): must keep
+        // surface_tint + AlphaMode (Cutout) and leave texture_id as None so
+        // game_view loads directly from the pack.
+        let sa = InstanceBuilder::new("SurfaceAppearance")
+            .with_property("TexturePack", ContentId::from("rbxassetid://987654321"))
+            .with_property("AlphaMode", Enum::from_u32(1))
+            .with_property("Color", Variant::Color3(Color3::new(0.5, 0.25, 0.75)));
+        let packed_head = doc.insert(
+            ws,
+            InstanceBuilder::new("MeshPart")
+                .with_name("Head")
+                .with_property("MeshId", ContentId::from("rbxassetid://111"))
+                .with_property("TextureID", ContentId::from("rbxassetid://222"))
+                .with_child(sa),
+        );
+        // Standalone MeshPart with FaceControls (no Humanoid): treated as
+        // character_part so TextureID composites as TexMode::Over.
+        let dyn_head = doc.insert(
+            ws,
+            InstanceBuilder::new("MeshPart")
+                .with_name("DynamicHead")
+                .with_property("MeshId", ContentId::from("rbxassetid://333"))
+                .with_property("TextureID", ContentId::from("rbxassetid://444"))
+                .with_child(InstanceBuilder::new("FaceControls")),
+        );
+
+        let mut scene = Scene::default();
+        scene.sync(&mut doc);
+
+        let p = scene.get(packed_head).expect("packed_head in scene");
+        assert_eq!(p.texture_id, None);
+        assert_eq!(p.tex_kind, crate::render::TexMode::Cutout);
+        assert_eq!(p.draw.surface_tint, Some([0.5, 0.25, 0.75]));
+
+        let d = scene.get(dyn_head).expect("dyn_head in scene");
+        assert_eq!(d.texture_id.as_deref(), Some("rbxassetid://444"));
+        assert_eq!(d.tex_kind, crate::render::TexMode::Over);
+    }
+
+    #[test]
+    fn raycast_candidates_matches_linear_scan_across_random_boxes() {
+        use rbx_dom_weak::types::{CFrame, Matrix3, Vector3};
+        use rustudio_core::math::Ray;
+
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next_u32 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 32) as u32
+        };
+        let mut next_f32 = || next_u32() as f32 / (u32::MAX as f32);
+        let mut range = |lo: f32, hi: f32| lo + (hi - lo) * next_f32();
+
+        let mut doc = Document::new_place();
+        let ws = doc.default_parent();
+        // Add 250 random oriented boxes around the origin.
+        for _ in 0..250 {
+            let pos = Vec3::new(range(-80.0, 80.0), range(-40.0, 40.0), range(-80.0, 80.0));
+            let size = Vec3::new(range(0.5, 12.0), range(0.5, 12.0), range(0.5, 12.0));
+            let rot = Mat3::from_euler(
+                glam::EulerRot::YXZ,
+                range(0.0, std::f32::consts::TAU),
+                range(-1.5, 1.5),
+                range(0.0, std::f32::consts::TAU),
+            );
+            let cf = CFrame::new(
+                Vector3::new(pos.x, pos.y, pos.z),
+                Matrix3::new(
+                    Vector3::new(rot.x_axis.x, rot.y_axis.x, rot.z_axis.x),
+                    Vector3::new(rot.x_axis.y, rot.y_axis.y, rot.z_axis.y),
+                    Vector3::new(rot.x_axis.z, rot.y_axis.z, rot.z_axis.z),
+                ),
+            );
+            doc.insert(
+                ws,
+                InstanceBuilder::new("Part")
+                    .with_property("Size", Vector3::new(size.x, size.y, size.z))
+                    .with_property("CFrame", Variant::CFrame(cf)),
+            );
+        }
+
+        let mut scene = Scene::default();
+        scene.sync(&mut doc);
+        assert!(scene.parts.len() >= 250);
+
+        let mut total_visited = 0usize;
+        let mut rays: Vec<(Vec3, Vec3, f32)> = Vec::new();
+        for _ in 0..180 {
+            let origin = Vec3::new(range(-100.0, 100.0), range(-50.0, 50.0), range(-100.0, 100.0));
+            let target = Vec3::new(range(-60.0, 60.0), range(-30.0, 30.0), range(-60.0, 60.0));
+            let dir = (target - origin).normalize_or(Vec3::Z);
+            let max_t = if range(0.0, 1.0) < 0.25 { range(5.0, 120.0) } else { f32::INFINITY };
+            rays.push((origin, dir, max_t));
+        }
+        // Axis-aligned rays with zero components, and rays originating inside parts.
+        rays.push((Vec3::new(-120.0, 0.0, 0.0), Vec3::X, 300.0));
+        rays.push((Vec3::new(0.0, 120.0, 0.0), Vec3::NEG_Y, 300.0));
+        rays.push((Vec3::new(0.0, 0.0, -120.0), Vec3::Z, 300.0));
+        for sp in scene.parts.iter().take(10) {
+            rays.push((sp.xf.pos, Vec3::X, 50.0));
+            rays.push((sp.xf.pos, Vec3::new(0.3, -0.7, 0.6).normalize(), 100.0));
+        }
+
+        for (origin, dir, max_t) in &rays {
+            let ray = Ray { origin: *origin, dir: *dir };
+            let mut linear_best: Option<(f32, Ref)> = None;
+            for sp in &scene.parts {
+                if let Some(t) = ray.hit_obb(&sp.xf, sp.size) {
+                    if t >= 0.0 && t <= *max_t && linear_best.is_none_or(|(bt, _)| t < bt) {
+                        linear_best = Some((t, sp.r));
+                    }
+                }
+            }
+
+            let mut bvh_best: Option<(f32, Ref)> = None;
+            scene.raycast_candidates(*origin, *dir, *max_t, |idx, sp, cur_max| {
+                total_visited += 1;
+                assert_eq!(scene.parts[idx].r, sp.r);
+                if let Some(t) = ray.hit_obb(&sp.xf, sp.size) {
+                    if t >= 0.0 && t <= cur_max && bvh_best.is_none_or(|(bt, _)| t < bt) {
+                        bvh_best = Some((t, sp.r));
+                        return t;
+                    }
+                }
+                cur_max
+            });
+
+            match (linear_best, bvh_best) {
+                (None, None) => {}
+                (Some((lt, lr)), Some((bt, br))) => {
+                    assert!((lt - bt).abs() < 1e-4, "t mismatch: linear={lt} ({lr:?}) bvh={bt} ({br:?})");
+                    if (lt - bt).abs() == 0.0 {
+                        assert_eq!(lr, br);
+                    }
+                }
+                (l, b) => panic!("hit mismatch for ray origin={origin:?} dir={dir:?} max_t={max_t}: linear={l:?} bvh={b:?}"),
+            }
+        }
+        assert!(
+            total_visited < rays.len() * scene.parts.len() / 3,
+            "BVH failed to prune effectively: visited {total_visited} of {}",
+            rays.len() * scene.parts.len()
+        );
+    }
+
+    #[test]
+    fn raycast_candidates_invalidates_after_insert_move_remove_and_rebuild() {
+        use rbx_dom_weak::types::{CFrame, Matrix3, Vector3};
+        use rustudio_core::math::Ray;
+
+        let cf_at = |x: f32, y: f32, z: f32| {
+            Variant::CFrame(CFrame::new(Vector3::new(x, y, z), Matrix3::identity()))
+        };
+        let pick_bvh = |scene: &Scene, origin: Vec3, dir: Vec3| -> Option<(Ref, f32)> {
+            let ray = Ray { origin, dir };
+            let mut best: Option<(Ref, f32)> = None;
+            scene.raycast_candidates(origin, dir, 500.0, |_idx, sp, cur_max| {
+                if let Some(t) = ray.hit_obb(&sp.xf, sp.size) {
+                    if t >= 0.0 && t <= cur_max && best.is_none_or(|(_, bt)| t < bt) {
+                        best = Some((sp.r, t));
+                        return t;
+                    }
+                }
+                cur_max
+            });
+            best
+        };
+
+        let mut doc = Document::new_place();
+        let ws = doc.default_parent();
+        let far = doc.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_property("Size", Vector3::new(4.0, 4.0, 4.0))
+                .with_property("CFrame", cf_at(0.0, 20.0, -30.0)),
+        );
+        let mut scene = Scene::default();
+        scene.sync(&mut doc);
+
+        let origin = Vec3::new(0.0, 20.0, 0.0);
+        let dir = Vec3::NEG_Z;
+        let hit = pick_bvh(&scene, origin, dir).expect("hits far part");
+        assert_eq!(hit.0, far);
+
+        // Insert a closer part directly in front of `far`.
+        let near = doc.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_property("Size", Vector3::new(4.0, 4.0, 4.0))
+                .with_property("CFrame", cf_at(0.0, 20.0, -10.0)),
+        );
+        scene.sync(&mut doc);
+        let hit = pick_bvh(&scene, origin, dir).expect("hits newly inserted near part");
+        assert_eq!(hit.0, near);
+
+        // Move `near` out of the ray path: must hit `far` again.
+        doc.set_prop_live(near, rbx_dom_weak::ustr("CFrame"), cf_at(50.0, 20.0, -10.0));
+        scene.sync(&mut doc);
+        let hit = pick_bvh(&scene, origin, dir).expect("hits far part after moving near away");
+        assert_eq!(hit.0, far);
+
+        // Move `near` back into the ray path: must hit `near`.
+        doc.set_prop_live(near, rbx_dom_weak::ustr("CFrame"), cf_at(0.0, 20.0, -12.0));
+        scene.sync(&mut doc);
+        let hit = pick_bvh(&scene, origin, dir).expect("hits near part after moving it back");
+        assert_eq!(hit.0, near);
+
+        // Remove `near`: must hit `far` again.
+        assert_eq!(doc.remove(&[near]), 1);
+        scene.sync(&mut doc);
+        let hit = pick_bvh(&scene, origin, dir).expect("hits far part after removing near");
+        assert_eq!(hit.0, far);
+
+        // Full rebuild from a fresh document without `far`.
+        let mut doc2 = Document::new_place();
+        let ws2 = doc2.default_parent();
+        let other = doc2.insert(
+            ws2,
+            InstanceBuilder::new("Part")
+                .with_property("Size", Vector3::new(4.0, 4.0, 4.0))
+                .with_property("CFrame", cf_at(0.0, 20.0, -25.0)),
+        );
+        scene.sync(&mut doc2);
+        let hit = pick_bvh(&scene, origin, dir).expect("hits part from rebuilt document");
+        assert_eq!(hit.0, other);
     }
 }

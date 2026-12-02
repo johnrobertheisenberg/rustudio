@@ -1,6 +1,6 @@
 --!strict
 --[[
-    RusTudio Built-in Suite: Collision Groups Editor (Luau / Vide)
+    Rustudio Built-in Suite: Collision Groups Editor (Luau / Vide)
     1:1 recreation of Roblox Studio's CollisionGroupsEditor.rbxm:
     - ControlsHeaderRow: Table View / List View toggle, + Add Group, Rename, Delete
     - List View (default): left N/32 Groups list with assign (+) icons + right detail pane
@@ -39,7 +39,7 @@ local widget = plugin:CreateDockWidgetPluginGui(
 	DockWidgetPluginGuiInfo.new(Enum.InitialDockState.Right, false, false, 360, 440, 260, 240)
 )
 widget.Title = "Collision Groups Editor"
-widget.Name = "RusTudioCollisionGroups"
+widget.Name = "RustudioCollisionGroups"
 
 local C_BG = StudioTheme.color(Enum.StudioStyleGuideColor.MainBackground)
 local C_HEADER = StudioTheme.color(Enum.StudioStyleGuideColor.Titlebar)

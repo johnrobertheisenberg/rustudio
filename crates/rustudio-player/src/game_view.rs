@@ -1019,14 +1019,14 @@ impl Game {
             let sa_maps = rustudio_render::scene::surface_maps(&self.doc, r);
             // (the pack's composite being made: not made again from the loose maps)
             let mut pack_composing = false;
-            if let Some((color, pack)) = sp.texture_id.as_deref()
-                .filter(|_| d.surface_tint.is_some() && sp.emissive.is_none())
-                .and_then(|color| rustudio_render::scene::surface_appearance_pack(&self.doc, r)
-                    .map(|pack| (color, pack)))
+            if let Some(pack) = (d.surface_tint.is_some() && sp.emissive.is_none())
+                .then(|| rustudio_render::scene::surface_appearance_pack(&self.doc, r))
+                .flatten()
             {
+                let color = sp.texture_id.as_deref();
                 let [normal, roughness, metalness] = sa_maps.as_ref()
                     .map(|maps| maps.each_ref().map(Option::as_deref)).unwrap_or_default();
-                let sources = [Some(color), normal, roughness, metalness];
+                let sources = [color, normal, roughness, metalness];
                 let key = format!("surface-pack|{pack}|{sources:?}");
                 if let Some(index) = textures.composite_index(&key) {
                     d.texture = Some(index);
@@ -1034,32 +1034,50 @@ impl Game {
                 } else {
                     use rustudio_render::matpack::{surface_appearance_maps, Lookup};
                     match surface_appearance_maps(pack) {
-                        Lookup::Ready(maps) if !maps.matches_surface_maps(sources) => {
+                        Lookup::Ready(maps) if color.is_some() && !maps.matches_surface_maps(sources) => {
                             maps.release_pixels();
                         }
                         Lookup::Ready(maps) => {
-                            textures.want_pixels(color);
-                            let base = textures.fetch_pixels(color, dir, assets);
-                            if let (Some(base), Some(pixels)) = (base.clone(), maps.pixels()) {
+                            let (base, color_pending) = match color {
+                                Some(color) => {
+                                    textures.want_pixels(color);
+                                    let base = textures.fetch_pixels(color, dir, assets);
+                                    let pending = base.is_none() && !textures.failed(color);
+                                    (base, pending)
+                                }
+                                None => (None, false),
+                            };
+                            if color_pending {
+                                waiting = true;
+                            } else if let Some(pixels) = maps.pixels() {
                                 let size = pixels.size;
+                                let inputs: Vec<&str> = color.into_iter().filter(|_| base.is_some()).collect();
+                                let base_for_build = base.clone();
                                 // (made on an asset worker, uploaded within the
                                 // frame's texture budget: TextureCache::composite)
                                 let composed = textures.composite(
                                     &key,
-                                    &[color],
+                                    &inputs,
                                     move || {
                                         // The loose color keeps the original coverage and
                                         // tint mask when the pack uses opaque RGB (the
-                                        // pack's albedo comes with its mip chain).
-                                        let mut c = if base.pixels.chunks_exact(4).all(|p| p[3] == 255) {
-                                            Composite {
-                                                image: rustudio_core::texture::Rgba { width: size, height: size, pixels: pixels.albedo.clone() },
+                                        // pack's albedo comes with its mip chain). When
+                                        // there is no loose ColorMap (or its download
+                                        // failed), use the pack's own albedo directly.
+                                        let mut c = match base_for_build {
+                                            Some(base) if !base.pixels.chunks_exact(4).all(|p| p[3] == 255) => {
+                                                Composite::new(std::sync::Arc::unwrap_or_clone(base))
+                                            }
+                                            _ => Composite {
+                                                image: rustudio_core::texture::Rgba {
+                                                    width: size,
+                                                    height: size,
+                                                    pixels: pixels.albedo.clone(),
+                                                },
                                                 mips: None,
                                                 mask: None,
                                                 packed: None,
-                                            }
-                                        } else {
-                                            Composite::new(std::sync::Arc::unwrap_or_clone(base))
+                                            },
                                         };
                                         c.packed = Some((size, size, pixels.surface.clone()));
                                         Some(c)
@@ -1079,15 +1097,13 @@ impl Game {
                                 // (held until it is made: a redo meanwhile finds it composing)
                                 if !composed.pending() {
                                     maps.release_pixels();
-                                    textures.release_pixels(std::iter::once(color));
+                                    if let Some(color) = color {
+                                        textures.release_pixels(std::iter::once(color));
+                                    }
                                 }
-                            } else if base.is_some() {
+                            } else {
                                 rustudio_render::matpack::request_pixels(&maps);
                                 waiting = true;
-                            } else if !textures.failed(color) {
-                                waiting = true;
-                            } else {
-                                maps.release_pixels();
                             }
                         }
                         Lookup::Pending => waiting = true,
@@ -1548,7 +1564,8 @@ impl Game {
                 // on the skinned (FACS-posed) mesh.
                 let face_head = dec.face == 5
                     && dec.tiling.is_none()
-                    && skin_base.is_some()
+                    && sp.mesh_asset.is_some()
+                    && mesh_uvs
                     && self.doc.dom.get_by_ref(sp.r).is_some_and(|i| {
                         i.children().iter().any(|c| self.doc.class_of(*c).is_some_and(|k| k == "FaceControls"))
                     });

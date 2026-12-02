@@ -192,14 +192,47 @@ pub static TOOLS: &[ToolDef] = &[
         r#"{"quiet": {"type": "number", "minimum": 0, "maximum": 60}, "timeout": {"type": "number", "minimum": 1, "maximum": 600}}"#, []),
 ];
 
+/// Tools that require native disk/plugin access are hidden on `wasm32`.
+pub fn available_on_target(name: &str) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        !matches!(
+            name,
+            "file_sync_status"
+                | "file_sync_diff"
+                | "file_sync_attach"
+                | "file_sync_apply"
+                | "file_sync_detach"
+                | "insert_model"
+                | "apply_project"
+                | "load_plugin"
+                | "reload_plugin"
+                | "unload_plugin"
+                | "list_plugins"
+                | "profile_diff"
+                | "send_input"
+                | "open_place"
+                | "save_place"
+                | "upload_asset"
+                | "upload_assets"
+        )
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = name;
+        true
+    }
+}
+
 pub fn find(name: &str) -> Option<&'static ToolDef> {
-    TOOLS.iter().find(|t| t.name == name)
+    TOOLS.iter().find(|t| t.name == name && available_on_target(t.name))
 }
 
 /// The `tools/list` entries.
 pub fn list() -> Vec<J> {
     TOOLS
         .iter()
+        .filter(|t| available_on_target(t.name))
         .map(|t| {
             let props: J = serde_json::from_str(&t.props.replace("PATH", PATH)).expect("tool schema JSON");
             let mut schema = json!({ "type": "object", "properties": props });

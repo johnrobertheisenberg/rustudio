@@ -3088,7 +3088,502 @@ local function start_dialog_ui()
     end
 end
 
-local prompt_ui_started = false
+local prompt_ui_state = { started = false, fallback = false }
+function prompt_ui_state.start_fallback()
+    if prompt_ui_state.fallback then return end
+    prompt_ui_state.fallback = true
+    local pps = svc("ProximityPromptService")
+    if not pps then return end
+    local uis = svc("UserInputService")
+    local tween_svc = svc("TweenService")
+    local run_svc = svc("RunService")
+
+    local BG_COLOR = Color3.new(0.07, 0.07, 0.07)
+    local CONTENT_COLOR = Color3.new(1, 1, 1)
+    local SECONDARY_COLOR = Color3.new(0.7, 0.7, 0.7)
+    local PROMPT_FONT = Enum.Font.GothamMedium
+    local TWEEN_QUICK = TweenInfo.new(0.06, Enum.EasingStyle.Linear, Enum.EasingDirection.Out)
+    local TWEEN_OUT_HALF = TweenInfo.new(0.5, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+    local TWEEN_FAST = TweenInfo.new(0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+    local PROGRESS_FUZZ = 0.01
+
+    local key_text_map = {
+        [Enum.KeyCode.LeftControl] = "Ctrl",
+        [Enum.KeyCode.RightControl] = "Ctrl",
+        [Enum.KeyCode.LeftAlt] = "Alt",
+        [Enum.KeyCode.RightAlt] = "Alt",
+        [Enum.KeyCode.LeftShift] = "Shift",
+        [Enum.KeyCode.RightShift] = "Shift",
+        [Enum.KeyCode.Return] = "Enter",
+        [Enum.KeyCode.Space] = "Space",
+        [Enum.KeyCode.Tab] = "Tab",
+        [Enum.KeyCode.Backspace] = "Bksp",
+        [Enum.KeyCode.PageUp] = "PgUp",
+        [Enum.KeyCode.PageDown] = "PgDn",
+        [Enum.KeyCode.Home] = "Home",
+        [Enum.KeyCode.End] = "End",
+        [Enum.KeyCode.Insert] = "Ins",
+        [Enum.KeyCode.Delete] = "Del",
+        [Enum.KeyCode.F1] = "F1", [Enum.KeyCode.F2] = "F2", [Enum.KeyCode.F3] = "F3",
+        [Enum.KeyCode.F4] = "F4", [Enum.KeyCode.F5] = "F5", [Enum.KeyCode.F6] = "F6",
+        [Enum.KeyCode.F7] = "F7", [Enum.KeyCode.F8] = "F8", [Enum.KeyCode.F9] = "F9",
+        [Enum.KeyCode.F10] = "F10", [Enum.KeyCode.F11] = "F11", [Enum.KeyCode.F12] = "F12",
+    }
+    local key_font_size = {
+        [Enum.KeyCode.LeftControl] = 12, [Enum.KeyCode.RightControl] = 12,
+        [Enum.KeyCode.LeftAlt] = 12, [Enum.KeyCode.RightAlt] = 12,
+        [Enum.KeyCode.LeftShift] = 10, [Enum.KeyCode.RightShift] = 10,
+        [Enum.KeyCode.Return] = 10, [Enum.KeyCode.Space] = 9,
+        [Enum.KeyCode.Tab] = 11, [Enum.KeyCode.Backspace] = 10,
+        [Enum.KeyCode.F10] = 12, [Enum.KeyCode.F11] = 12, [Enum.KeyCode.F12] = 12,
+        [Enum.KeyCode.PageUp] = 8, [Enum.KeyCode.PageDown] = 8,
+        [Enum.KeyCode.Home] = 8, [Enum.KeyCode.End] = 10,
+        [Enum.KeyCode.Insert] = 10, [Enum.KeyCode.Delete] = 10,
+    }
+
+    local entries = {} -- [prompt] = { cleanup }
+
+    local function get_screen_gui()
+        local player = local_player()
+        if not player then return nil end
+        local pg = player:FindFirstChildOfClass("PlayerGui")
+        if not pg then return nil end
+        local sg = pg:FindFirstChild("ProximityPrompts")
+        if sg and sg:IsA("ScreenGui") then
+            return sg
+        end
+        sg = Instance.new("ScreenGui")
+        sg.Name = "ProximityPrompts"
+        sg.ResetOnSpawn = false
+        sg.IgnoreGuiInset = true
+        sg.Parent = pg
+        return sg
+    end
+
+    local function key_label_for(kc)
+        if not kc then return "", 14 end
+        local mapped = key_text_map[kc]
+        local txt = mapped
+        if not txt and uis then
+            local ok, s = pcall(function() return uis:GetStringForKeyCode(kc) end)
+            if ok and type(s) == "string" and s ~= "" then
+                txt = s
+            end
+        end
+        if not txt or txt == "" then
+            txt = kc.Name or ""
+        end
+        local sz = key_font_size[kc] or (#txt > 2 and 10 or 14)
+        return txt, sz
+    end
+
+    local function create_progress_half(parent, left_side, fade_out, fade_in)
+        local half = Instance.new("Frame")
+        half.Size = UDim2.fromScale(0.5, 1)
+        half.Position = UDim2.fromScale(left_side and 0 or 0.5, 0)
+        half.BackgroundTransparency = 1
+        half.ClipsDescendants = true
+        half.Visible = false
+        half.Parent = parent
+
+        local ring = Instance.new("Frame")
+        ring.BackgroundTransparency = 1
+        ring.Size = UDim2.fromOffset(52, 52)
+        ring.Position = UDim2.fromOffset(left_side and 3 or -26, 3)
+        ring.Parent = half
+
+        local corner = Instance.new("UICorner")
+        corner.CornerRadius = UDim.new(0.5, 0)
+        corner.Parent = ring
+
+        local stroke = Instance.new("UIStroke")
+        stroke.Color = CONTENT_COLOR
+        stroke.Thickness = 3
+        stroke.Transparency = 0
+        stroke.Parent = ring
+
+        local grad = Instance.new("UIGradient")
+        grad.Transparency = NumberSequence.new({
+            NumberSequenceKeypoint.new(0, 0),
+            NumberSequenceKeypoint.new(0.5, 0),
+            NumberSequenceKeypoint.new(0.5 + PROGRESS_FUZZ, 1),
+            NumberSequenceKeypoint.new(1, 1),
+        })
+        grad.Rotation = left_side and 180 or 0
+        grad.Parent = stroke
+
+        if tween_svc then
+            table.insert(fade_out, tween_svc:Create(stroke, TWEEN_QUICK, { Transparency = 1 }))
+            table.insert(fade_in, tween_svc:Create(stroke, TWEEN_QUICK, { Transparency = 0 }))
+        end
+        return grad, half
+    end
+
+    local function create_circular_progress(fade_out, fade_in)
+        local bar = Instance.new("Frame")
+        bar.Name = "CircularProgressBar"
+        bar.Size = UDim2.fromOffset(58, 58)
+        bar.AnchorPoint = Vector2.new(0.5, 0.5)
+        bar.Position = UDim2.fromScale(0.5, 0.5)
+        bar.BackgroundTransparency = 1
+
+        local left_grad, left_half = create_progress_half(bar, true, fade_out, fade_in)
+        local right_grad, right_half = create_progress_half(bar, false, fade_out, fade_in)
+
+        local progress = Instance.new("NumberValue")
+        progress.Name = "Progress"
+        progress.Parent = bar
+        progress.Changed:Connect(function(value)
+            local angle = math.clamp(value * 360, 0, 360)
+            left_half.Visible = progress.Value > 0.5
+            left_grad.Rotation = math.clamp(angle, 180, 360)
+            right_half.Visible = progress.Value > PROGRESS_FUZZ
+            right_grad.Rotation = math.clamp(angle, 0, 180)
+        end)
+
+        return bar
+    end
+
+    local function remove_prompt(prompt)
+        local e = entries[prompt]
+        if not e then return end
+        entries[prompt] = nil
+        e.cleanup()
+    end
+
+    local function show_prompt(prompt, input_type)
+        if not isa(prompt, "ProximityPrompt") then return end
+        if prompt.Style ~= Enum.ProximityPromptStyle.Default then return end
+        if not prompt.Parent then return end
+        local sg = get_screen_gui()
+        if not sg then return end
+        if entries[prompt] then
+            remove_prompt(prompt)
+        end
+
+        local hold_begin_tweens = {}
+        local hold_end_tweens = {}
+        local fade_out_tweens = {}
+        local fade_in_tweens = {}
+
+        local prompt_ui = Instance.new("BillboardGui")
+        prompt_ui.Name = "Prompt"
+        prompt_ui.AlwaysOnTop = true
+
+        local frame = Instance.new("Frame")
+        frame.BackgroundColor3 = BG_COLOR
+        frame.BackgroundTransparency = 1
+        frame.BorderSizePixel = 0
+        frame.AnchorPoint = Vector2.new(0.5, 0)
+        frame.Position = UDim2.fromScale(0.5, 0)
+        frame.Size = UDim2.fromScale(0, 1)
+        frame.AutomaticSize = Enum.AutomaticSize.X
+        frame.Parent = prompt_ui
+
+        local padding = Instance.new("UIPadding")
+        padding.Parent = frame
+
+        local corner = Instance.new("UICorner")
+        corner.Parent = frame
+
+        local input_frame = Instance.new("Frame")
+        input_frame.Name = "InputFrame"
+        input_frame.Size = UDim2.fromScale(1, 1)
+        input_frame.BackgroundTransparency = 1
+        input_frame.SizeConstraint = Enum.SizeConstraint.RelativeYY
+        input_frame.Parent = frame
+
+        local resizeable = Instance.new("Frame")
+        resizeable.Size = UDim2.fromScale(1, 1)
+        resizeable.Position = UDim2.fromScale(0.5, 0.5)
+        resizeable.AnchorPoint = Vector2.new(0.5, 0.5)
+        resizeable.BackgroundTransparency = 1
+        resizeable.Parent = input_frame
+
+        local scaler = Instance.new("UIScale")
+        scaler.Parent = resizeable
+
+        local scale_factor = input_type == Enum.ProximityPromptInputType.Touch and 1.6 or 1.33
+        if tween_svc then
+            table.insert(hold_begin_tweens, tween_svc:Create(scaler, TWEEN_FAST, { Scale = scale_factor }))
+            table.insert(hold_end_tweens, tween_svc:Create(scaler, TWEEN_FAST, { Scale = 1 }))
+        end
+
+        local list_layout = Instance.new("UIListLayout")
+        list_layout.FillDirection = Enum.FillDirection.Horizontal
+        list_layout.Padding = UDim.new(-0.25, 0)
+        list_layout.Parent = frame
+        if tween_svc then
+            table.insert(hold_begin_tweens, tween_svc:Create(list_layout, TWEEN_FAST, { Padding = UDim.new(-0.25, 0) }))
+            table.insert(hold_end_tweens, tween_svc:Create(list_layout, TWEEN_FAST, { Padding = UDim.new(0, 0) }))
+            table.insert(fade_out_tweens, tween_svc:Create(list_layout, TWEEN_FAST, { Padding = UDim.new(-0.25, 0) }))
+            table.insert(fade_in_tweens, tween_svc:Create(list_layout, TWEEN_FAST, { Padding = UDim.new(0, 0) }))
+        else
+            list_layout.Padding = UDim.new(0, 0)
+        end
+
+        local text_frame = Instance.new("Frame")
+        text_frame.Name = "TextFrame"
+        text_frame.Size = UDim2.fromScale(0, 1)
+        text_frame.AutomaticSize = Enum.AutomaticSize.X
+        text_frame.BackgroundTransparency = 1
+        text_frame.Parent = frame
+
+        local action_text = Instance.new("TextLabel")
+        action_text.Name = "ActionText"
+        action_text.Font = PROMPT_FONT
+        action_text.TextSize = 19
+        action_text.BackgroundTransparency = 1
+        action_text.TextTransparency = 1
+        action_text.TextColor3 = CONTENT_COLOR
+        action_text.TextXAlignment = Enum.TextXAlignment.Left
+        action_text.Size = UDim2.fromScale(0, 1)
+        action_text.AutomaticSize = Enum.AutomaticSize.X
+        action_text.Parent = text_frame
+
+        local object_text = Instance.new("TextLabel")
+        object_text.Name = "ObjectText"
+        object_text.Font = PROMPT_FONT
+        object_text.TextSize = 14
+        object_text.BackgroundTransparency = 1
+        object_text.TextTransparency = 1
+        object_text.TextColor3 = SECONDARY_COLOR
+        object_text.TextXAlignment = Enum.TextXAlignment.Left
+        object_text.Size = UDim2.fromScale(0, 1)
+        object_text.AutomaticSize = Enum.AutomaticSize.X
+        object_text.Parent = text_frame
+
+        if tween_svc then
+            table.insert(hold_begin_tweens, tween_svc:Create(action_text, TWEEN_FAST, { TextTransparency = 1 }))
+            table.insert(hold_end_tweens, tween_svc:Create(action_text, TWEEN_FAST, { TextTransparency = 0 }))
+            table.insert(fade_out_tweens, tween_svc:Create(action_text, TWEEN_FAST, { TextTransparency = 1 }))
+            table.insert(fade_in_tweens, tween_svc:Create(action_text, TWEEN_FAST, { TextTransparency = 0 }))
+
+            table.insert(hold_begin_tweens, tween_svc:Create(object_text, TWEEN_FAST, { TextTransparency = 1 }))
+            table.insert(hold_end_tweens, tween_svc:Create(object_text, TWEEN_FAST, { TextTransparency = 0 }))
+            table.insert(fade_out_tweens, tween_svc:Create(object_text, TWEEN_FAST, { TextTransparency = 1 }))
+            table.insert(fade_in_tweens, tween_svc:Create(object_text, TWEEN_FAST, { TextTransparency = 0 }))
+
+            table.insert(hold_begin_tweens, tween_svc:Create(frame, TWEEN_FAST, { BackgroundTransparency = 1 }))
+            table.insert(hold_end_tweens, tween_svc:Create(frame, TWEEN_FAST, { BackgroundTransparency = 0.2 }))
+            table.insert(fade_out_tweens, tween_svc:Create(frame, TWEEN_FAST, { BackgroundTransparency = 1 }))
+            table.insert(fade_in_tweens, tween_svc:Create(frame, TWEEN_FAST, { BackgroundTransparency = 0.2 }))
+        else
+            action_text.TextTransparency = 0
+            object_text.TextTransparency = 0
+            frame.BackgroundTransparency = 0.2
+        end
+
+        local round_frame = Instance.new("Frame")
+        round_frame.Name = "RoundFrame"
+        round_frame.Size = UDim2.fromOffset(48, 48)
+        round_frame.AnchorPoint = Vector2.new(0.5, 0.5)
+        round_frame.Position = UDim2.fromScale(0.5, 0.5)
+        round_frame.BackgroundColor3 = CONTENT_COLOR
+        round_frame.BackgroundTransparency = 1
+        round_frame.BorderSizePixel = 0
+        round_frame.Parent = resizeable
+
+        local round_corner = Instance.new("UICorner")
+        round_corner.CornerRadius = UDim.new(0.5, 0)
+        round_corner.Parent = round_frame
+
+        if tween_svc then
+            table.insert(fade_out_tweens, tween_svc:Create(round_frame, TWEEN_QUICK, { BackgroundTransparency = 1 }))
+            table.insert(fade_in_tweens, tween_svc:Create(round_frame, TWEEN_QUICK, { BackgroundTransparency = 0.5 }))
+        else
+            round_frame.BackgroundTransparency = 0.5
+        end
+
+        local keycap = Instance.new("Frame")
+        keycap.Name = "ButtonImage"
+        keycap.BackgroundTransparency = 1
+        keycap.Size = UDim2.fromOffset(26, 28)
+        keycap.AnchorPoint = Vector2.new(0.5, 0.5)
+        keycap.Position = UDim2.fromScale(0.5, 0.5)
+        keycap.Parent = resizeable
+
+        local keycap_corner = Instance.new("UICorner")
+        keycap_corner.CornerRadius = UDim.new(0, 5)
+        keycap_corner.Parent = keycap
+
+        local keycap_stroke = Instance.new("UIStroke")
+        keycap_stroke.Color = CONTENT_COLOR
+        keycap_stroke.Thickness = 2
+        keycap_stroke.Transparency = 1
+        keycap_stroke.Parent = keycap
+        if tween_svc then
+            table.insert(fade_out_tweens, tween_svc:Create(keycap_stroke, TWEEN_QUICK, { Transparency = 1 }))
+            table.insert(fade_in_tweens, tween_svc:Create(keycap_stroke, TWEEN_QUICK, { Transparency = 0 }))
+        else
+            keycap_stroke.Transparency = 0
+        end
+
+        local button_text = Instance.new("TextLabel")
+        button_text.Name = "ButtonText"
+        button_text.AutoLocalize = false
+        button_text.Position = UDim2.fromOffset(0, -1)
+        button_text.Size = UDim2.fromScale(1, 1)
+        button_text.Font = PROMPT_FONT
+        button_text.BackgroundTransparency = 1
+        button_text.TextTransparency = 1
+        button_text.TextColor3 = CONTENT_COLOR
+        button_text.TextXAlignment = Enum.TextXAlignment.Center
+        button_text.Parent = resizeable
+        if tween_svc then
+            table.insert(fade_out_tweens, tween_svc:Create(button_text, TWEEN_QUICK, { TextTransparency = 1 }))
+            table.insert(fade_in_tweens, tween_svc:Create(button_text, TWEEN_QUICK, { TextTransparency = 0 }))
+        else
+            button_text.TextTransparency = 0
+        end
+
+        local conns = {}
+
+        if input_type == Enum.ProximityPromptInputType.Touch or prompt.ClickablePrompt then
+            local button = Instance.new("TextButton")
+            button.BackgroundTransparency = 1
+            button.TextTransparency = 1
+            button.Text = ""
+            button.Size = UDim2.fromScale(1, 1)
+            button.Selectable = false
+            button.Parent = prompt_ui
+
+            local button_down = false
+            table.insert(conns, button.InputBegan:Connect(function(input)
+                if (input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1)
+                    and input.UserInputState ~= Enum.UserInputState.Change
+                then
+                    prompt:InputHoldBegin()
+                    button_down = true
+                end
+            end))
+            table.insert(conns, button.InputEnded:Connect(function(input)
+                if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+                    if button_down then
+                        button_down = false
+                        prompt:InputHoldEnd()
+                    end
+                end
+            end))
+            prompt_ui.Active = true
+        end
+
+        if prompt.HoldDuration > 0 then
+            local circle_bar = create_circular_progress(fade_out_tweens, fade_in_tweens)
+            circle_bar.Parent = resizeable
+            if tween_svc then
+                local hold_info = TweenInfo.new(prompt.HoldDuration, Enum.EasingStyle.Linear, Enum.EasingDirection.Out)
+                table.insert(hold_begin_tweens, tween_svc:Create(circle_bar.Progress, hold_info, { Value = 1 }))
+                table.insert(hold_end_tweens, tween_svc:Create(circle_bar.Progress, TWEEN_OUT_HALF, { Value = 0 }))
+            end
+            table.insert(conns, prompt.PromptButtonHoldBegan:Connect(function()
+                for _, tw in ipairs(hold_begin_tweens) do tw:Play() end
+            end))
+            table.insert(conns, prompt.PromptButtonHoldEnded:Connect(function()
+                for _, tw in ipairs(hold_end_tweens) do tw:Play() end
+            end))
+        end
+
+        table.insert(conns, prompt.Triggered:Connect(function()
+            for _, tw in ipairs(fade_out_tweens) do tw:Play() end
+        end))
+        table.insert(conns, prompt.TriggerEnded:Connect(function()
+            for _, tw in ipairs(fade_in_tweens) do tw:Play() end
+        end))
+
+        local alive = true
+        local function update_ui()
+            if not alive then return end
+            if prompt.Parent == nil or prompt.Style ~= Enum.ProximityPromptStyle.Default then
+                remove_prompt(prompt)
+                return
+            end
+            local prompt_height = 72
+            local prompt_width = 72
+            local text_padding_right = 24
+            local action_y_offset = 0
+            local obj_str = prompt.ObjectText or ""
+            local act_str = prompt.ActionText or ""
+            if obj_str ~= "" then
+                action_y_offset = 9
+            end
+            action_text.Text = act_str
+            object_text.Text = obj_str
+            local ktxt, ksz = key_label_for(prompt.KeyboardKeyCode)
+            button_text.Text = ktxt
+            button_text.TextSize = ksz
+
+            text_padding_right = text_padding_right - action_y_offset
+            if act_str ~= "" or obj_str ~= "" then
+                padding.PaddingRight = UDim.new(0, text_padding_right)
+            else
+                padding.PaddingRight = UDim.new(0, 0)
+            end
+
+            action_text.Position = UDim2.new(0, 0, 0, action_y_offset)
+            object_text.Position = UDim2.new(0, 0, 0, -10)
+
+            prompt_ui.Adornee = prompt.Parent
+            prompt_ui.Enabled = prompt.Enabled
+            prompt_ui.Size = UDim2.fromOffset(prompt_width, prompt_height)
+            local off = prompt.UIOffset
+            prompt_ui.SizeOffset = Vector2.new(off.X / prompt_width, off.Y / prompt_height)
+
+            task.defer(function()
+                if run_svc then
+                    run_svc.RenderStepped:Wait()
+                    run_svc.RenderStepped:Wait()
+                end
+                if not alive or prompt_ui.Parent == nil then return end
+                local abs_w = frame.AbsoluteSize.X
+                if abs_w > 0 then
+                    prompt_width = abs_w
+                end
+                prompt_ui.Size = UDim2.fromOffset(prompt_width, prompt_height)
+                local o = prompt.UIOffset
+                prompt_ui.SizeOffset = Vector2.new(o.X / prompt_width, o.Y / prompt_height)
+            end)
+        end
+
+        table.insert(conns, prompt.Changed:Connect(update_ui))
+        table.insert(conns, prompt.AncestryChanged:Connect(function()
+            if prompt.Parent == nil then
+                remove_prompt(prompt)
+            else
+                prompt_ui.Adornee = prompt.Parent
+            end
+        end))
+
+        entries[prompt] = {
+            cleanup = function()
+                if not alive then return end
+                alive = false
+                for _, c in conns do
+                    pcall(function() c:Disconnect() end)
+                end
+                for _, tw in ipairs(fade_out_tweens) do
+                    pcall(function() tw:Play() end)
+                end
+                pcall(function() prompt_ui:Destroy() end)
+            end,
+        }
+
+        update_ui()
+        if entries[prompt] then
+            prompt_ui.Parent = sg
+            for _, tw in ipairs(fade_in_tweens) do
+                tw:Play()
+            end
+        end
+    end
+
+    pps.PromptShown:Connect(function(prompt, input_type)
+        show_prompt(prompt, input_type)
+    end)
+    pps.PromptHidden:Connect(function(prompt)
+        remove_prompt(prompt)
+    end)
+end
 local function preferred_prompt(candidate, current)
     return not current or candidate.alignment > current.alignment
         or (candidate.alignment == current.alignment and candidate.order < current.order)
@@ -3113,13 +3608,22 @@ local function prompt_clear(prompt, character, origin, direction)
 end
 local function step_prompts()
     if not dialog_ui_started then start_dialog_ui() end
-    if not prompt_ui_started and local_player() then
-        prompt_ui_started = true
+    if not prompt_ui_state.started and local_player() then
+        prompt_ui_state.started = true
         local ok, f = pcall(G.prompt_ui)
         if ok and f then
-            task.spawn(f)
-        elseif not ok then
-            log("warn", "ProximityPrompt UI: " .. tostring(f))
+            task.spawn(function()
+                local run_ok, run_err = xpcall(f, function(e) return tostring(e) end)
+                if not run_ok then
+                    log("warn", "ProximityPrompt UI: " .. tostring(run_err))
+                    prompt_ui_state.start_fallback()
+                end
+            end)
+        else
+            if not ok then
+                log("warn", "ProximityPrompt UI: " .. tostring(f))
+            end
+            prompt_ui_state.start_fallback()
         end
     end
     local now = G.time()

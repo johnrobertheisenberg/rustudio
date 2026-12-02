@@ -209,7 +209,14 @@ pub fn load_mobile_layout() -> rustudio_core::mobile_layout::MobileLayoutConfig 
     {
         if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
             if let Ok(Some(raw)) = storage.get_item("rustudio_mobile_layout_v1") {
-                if let Ok(prev) = rustudio_core::mobile_layout::MobileLayoutConfig::decode_import(&raw) {
+                let saved_version = serde_json::from_str::<serde_json::Value>(&raw)
+                    .ok()
+                    .and_then(|v| v.get("version")?.as_u64())
+                    .unwrap_or(1) as u32;
+                if let Ok(mut prev) = rustudio_core::mobile_layout::MobileLayoutConfig::decode_import(&raw) {
+                    if prev.layout.migrate_saved(saved_version) {
+                        save_mobile_layout(&prev.layout);
+                    }
                     return prev.layout;
                 }
             }

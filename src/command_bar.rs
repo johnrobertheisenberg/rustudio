@@ -53,7 +53,7 @@ const RUN_ENABLED_HOVER: Color32 = Color32::from_rgb(60, 66, 78);
 const POPUP_BG: Color32 = Color32::from_rgb(30, 32, 38);
 const POPUP_BORDER: Color32 = Color32::from_rgb(58, 61, 72);
 
-/// Static manifest for RusTudio's modular Command Bar plugin.
+/// Static manifest for Rustudio's modular Command Bar plugin.
 pub const META: NativePluginMeta = NativePluginMeta {
     id: PLUGIN_ID,
     display_name: "Command Bar",

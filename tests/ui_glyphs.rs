@@ -34,6 +34,7 @@ fn collect(tokens: TokenStream, path: &Path, glyphs: &mut BTreeMap<char, BTreeSe
                         (file, ch),
                         // Unicode transport/segmentation test data.
                         ("scripts.rs" | "writer.rs", '🦊')
+                            | ("jupiter.rs", '🦊' | '世' | '界')
                             | ("globals_parity.rs", '\u{200d}')
                         // The Studio font fixtures exercise runtime-provided fonts.
                             | ("gui.rs", 'ו' | 'ל' | 'ם' | 'ע' | 'ש' | '\u{200d}' | '\u{fe0f}' | '🛒')

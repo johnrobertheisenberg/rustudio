@@ -7,6 +7,14 @@ use std::path::PathBuf;
 use rbx_dom_weak::types::{Ref, Variant};
 use crate::app::{Editor, Tab};
 
+pub(crate) struct WebLiveActivity {
+    pub joined: bool,
+    pub last_sent: Option<rustudio_core::time::Instant>,
+    pub pending_commits: usize,
+    pub unsynced: usize,
+    pub sync_failed: bool,
+}
+
 pub mod native_loop {
     use std::sync::atomic::AtomicBool;
     pub static NATIVE_FRAMES: AtomicBool = AtomicBool::new(false);
@@ -150,6 +158,17 @@ pub mod cloud_ui {
         }
     }
 
+    #[derive(Debug, Clone)]
+    pub(crate) struct LivePeerInfo {
+        pub user_id: u64,
+        pub name: String,
+        pub is_self: bool,
+        pub cframe: Option<rbx_types::CFrame>,
+        pub idle: bool,
+        pub script_guid: String,
+        pub script_line: i64,
+    }
+
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum PickerTab {
         Recent,
@@ -238,6 +257,7 @@ pub mod cloud_ui {
         pub(crate) open_tx: Sender<CloudOpenMsg>,
         pub(crate) open_rx: Receiver<CloudOpenMsg>,
         pub(crate) open_jobs: usize,
+        pub(crate) drafts_panel: crate::drafts_panel::DraftsPanelState,
     }
 
     impl Default for CloudUi {
@@ -276,6 +296,7 @@ pub mod cloud_ui {
                 open_tx,
                 open_rx,
                 open_jobs: 0,
+                drafts_panel: crate::drafts_panel::DraftsPanelState::default(),
             }
         }
         pub fn busy(&self) -> bool {
@@ -318,13 +339,6 @@ pub mod file_sync {
         pub fn connected(&self) -> bool {
             false
         }
-    }
-}
-
-pub mod mcp {
-    #[derive(Default)]
-    pub struct Mcp {
-        pub panel_open: bool,
     }
 }
 
@@ -2502,9 +2516,446 @@ impl Editor {
         Some(live.drafts.get(id).is_some_and(|d| !d.submitted))
     }
 
-    pub fn mcp_top_button(&mut self, _ui: &mut egui::Ui) {}
-    pub fn mcp_windows(&mut self, _ctx: &egui::Context) {}
-    pub fn mcp_tick(&mut self, _ctx: &egui::Context) {}
+    pub fn live_script_base_source(&self, reference: Ref) -> Option<String> {
+        let live = self
+            .cloud
+            .live
+            .as_ref()
+            .filter(|l| l.document_id == Some(self.game.doc.id))?;
+        let id = live.model.server_id(reference)?;
+        live.drafts.source(id).map(str::to_string)
+    }
+
+    pub fn disconnect_live_session(&mut self) {
+        self.cloud.live = None;
+    }
+
+    pub fn live_script_opened(&mut self, _reference: Ref) {}
+
+    pub fn live_script_closed(&mut self, _reference: Ref) {}
+
+    pub fn live_script_remote_cursors(
+        &self,
+        _reference: Ref,
+    ) -> Vec<(String, [f32; 3], Vec<rustudio_net::jupiter::CursorSpan>)> {
+        Vec::new()
+    }
+
+    pub fn live_script_cursor_moved(
+        &mut self,
+        _reference: Ref,
+        _anchor_line: usize,
+        _anchor_col: usize,
+        _pos_line: usize,
+        _pos_col: usize,
+    ) {
+    }
+
+    pub fn live_peer_selecting(&self, reference: Ref) -> Option<(String, [f32; 3])> {
+        let live = self
+            .cloud
+            .live
+            .as_ref()
+            .filter(|l| l.document_id == Some(self.game.doc.id))?;
+        let sid = live.model.server_id(reference)?;
+        for (&pid, sel) in &live.selections {
+            if Some(pid) == live.own_player || !sel.contains(&sid) {
+                continue;
+            }
+            let uid = live.players.get(&pid).copied().unwrap_or(0);
+            if Some(uid) == live.owner_user {
+                continue;
+            }
+            let player_inst = live
+                .model
+                .reference(pid)
+                .and_then(|r| self.game.doc.dom.get_by_ref(r));
+            if player_inst.is_some_and(|p| {
+                matches!(
+                    p.properties.get(&rbx_dom_weak::ustr("CloudEditPlayerActive")),
+                    Some(rbx_types::Variant::Bool(false))
+                )
+            }) {
+                continue;
+            }
+            let name = player_inst
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| format!("Collaborator {uid}"));
+            let color = live
+                .collaborators
+                .iter()
+                .filter_map(|&r| self.game.doc.dom.get_by_ref(r))
+                .find(|c| {
+                    matches!(
+                        c.properties.get(&rbx_dom_weak::ustr("UserId")),
+                        Some(rbx_types::Variant::Int64(u)) if *u as u64 == uid
+                    )
+                })
+                .and_then(|c| match c.properties.get(&rbx_dom_weak::ustr("CollaboratorColor3")) {
+                    Some(rbx_types::Variant::Color3(col)) => Some([col.r, col.g, col.b]),
+                    _ => None,
+                })
+                .unwrap_or([80.0 / 255.0, 190.0 / 255.0, 1.0]);
+            return Some((name, color));
+        }
+        None
+    }
+
+    pub(crate) fn live_peer_infos(&self) -> Vec<crate::cloud_ui::LivePeerInfo> {
+        let Some(live) = self.cloud.live.as_ref() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for &r in &live.collaborators {
+            let Some(inst) = self.game.doc.dom.get_by_ref(r) else {
+                continue;
+            };
+            let user_id = match inst.properties.get(&rbx_dom_weak::ustr("UserId")) {
+                Some(rbx_types::Variant::Int64(u)) => *u as u64,
+                _ => continue,
+            };
+            if !seen.insert(user_id) {
+                continue;
+            }
+            let name = match inst.properties.get(&rbx_dom_weak::ustr("Username")) {
+                Some(rbx_types::Variant::String(s)) if !s.is_empty() => s.clone(),
+                _ => inst.name.clone(),
+            };
+            let idle = matches!(
+                inst.properties.get(&rbx_dom_weak::ustr("IsIdle")),
+                Some(rbx_types::Variant::Bool(true))
+            );
+            let cframe = match inst.properties.get(&rbx_dom_weak::ustr("CFrame")) {
+                Some(rbx_types::Variant::CFrame(cf)) => Some(*cf),
+                _ => None,
+            };
+            out.push(crate::cloud_ui::LivePeerInfo {
+                user_id,
+                name,
+                is_self: Some(user_id) == live.owner_user,
+                cframe,
+                idle,
+                script_guid: String::new(),
+                script_line: 0,
+            });
+        }
+        out
+    }
+
+    pub fn drafts_panel_ui(&mut self, ui: &mut egui::Ui) {
+        let (live_active, entries) = if let Some(live) = self
+            .cloud
+            .live
+            .as_ref()
+            .filter(|l| l.document_id == Some(self.game.doc.id))
+        {
+            let mut list = Vec::new();
+            let mut ids: Vec<u64> = live.drafts.ids().collect();
+            ids.sort_unstable();
+            for sid in ids {
+                let Some(draft) = live.drafts.get(sid) else {
+                    continue;
+                };
+                let server_source = live.drafts.source(sid).unwrap_or("").to_string();
+                let script_ref = live
+                    .model
+                    .reference(sid)
+                    .filter(|r| self.game.doc.dom.get_by_ref(*r).is_some());
+                let (name, full_path, class_name, script_guid, deleted_on_server) =
+                    if let Some(r) = script_ref {
+                        let inst = self.game.doc.dom.get_by_ref(r).unwrap();
+                        let guid = match inst.properties.get(&rbx_dom_weak::ustr("ScriptGuid")) {
+                            Some(rbx_types::Variant::String(g)) => g.clone(),
+                            _ => String::new(),
+                        };
+                        (
+                            inst.name.clone(),
+                            crate::live_sync::path(&self.game.doc, r),
+                            inst.class.to_string(),
+                            guid,
+                            false,
+                        )
+                    } else {
+                        (
+                            format!("Script #{sid}"),
+                            format!("Deleted script #{sid}"),
+                            "Script".to_string(),
+                            String::new(),
+                            true,
+                        )
+                    };
+                let status = if deleted_on_server {
+                    crate::drafts_panel::DraftEntryStatus::DeletedOnServer
+                } else if live.drafts.conflict(sid) {
+                    crate::drafts_panel::DraftEntryStatus::Conflict
+                } else if draft.submitted {
+                    crate::drafts_panel::DraftEntryStatus::Submitted
+                } else {
+                    crate::drafts_panel::DraftEntryStatus::Modified
+                };
+                list.push(crate::drafts_panel::DraftEntry {
+                    script_ref,
+                    server_id: sid,
+                    script_guid,
+                    name,
+                    full_path,
+                    class_name,
+                    status,
+                    base_source: draft.base.clone(),
+                    draft_source: draft.text.clone(),
+                    server_source,
+                    peer_editors: Vec::new(),
+                });
+            }
+            (true, list)
+        } else {
+            (false, Vec::new())
+        };
+        let actions = crate::drafts_panel::drafts_panel_ui(
+            ui,
+            &mut self.cloud.drafts_panel,
+            &entries,
+            live_active,
+            false,
+        );
+        for action in actions {
+            match action {
+                crate::drafts_panel::DraftsAction::OpenScript(r) => {
+                    self.open_script.push(r);
+                }
+                crate::drafts_panel::DraftsAction::Commit(ids) => {
+                    for sid in ids {
+                        let r = self
+                            .cloud
+                            .live
+                            .as_ref()
+                            .and_then(|l| l.model.reference(sid));
+                        if let Some(r) = r {
+                            self.live_commit_script_by_ref(r, false);
+                        }
+                    }
+                }
+                crate::drafts_panel::DraftsAction::CommitReplacing(sid) => {
+                    let r = self
+                        .cloud
+                        .live
+                        .as_ref()
+                        .and_then(|l| l.model.reference(sid));
+                    if let Some(r) = r {
+                        self.live_commit_script_by_ref(r, true);
+                    }
+                }
+                crate::drafts_panel::DraftsAction::Discard(ids) => {
+                    for sid in ids {
+                        let restored = self
+                            .cloud
+                            .live
+                            .as_mut()
+                            .and_then(|l| l.drafts.discard(sid).map(|s| (l.model.reference(sid), s)));
+                        if let Some((Some(r), text)) = restored {
+                            self.game.doc.set_prop_live(
+                                r,
+                                rbx_dom_weak::ustr("Source"),
+                                Variant::String(text),
+                            );
+                            self.game.doc.marks_for(rustudio_core::doc::Reader::TeamCreate);
+                        }
+                    }
+                }
+                crate::drafts_panel::DraftsAction::Restore(_) => {}
+            }
+        }
+    }
+
+    fn live_commit_script_by_ref(&mut self, reference: Ref, replace_conflict: bool) {
+        let Some(live) = self
+            .cloud
+            .live
+            .as_mut()
+            .filter(|l| l.document_id == Some(self.game.doc.id))
+        else {
+            return;
+        };
+        let Some(id) = live.model.server_id(reference) else {
+            return;
+        };
+        let conflict = live.drafts.conflict(id);
+        if conflict && !replace_conflict {
+            return;
+        }
+        let result = live.drafts.commit_text(id, conflict).and_then(|text| {
+            let inst = self
+                .game
+                .doc
+                .dom
+                .get_by_ref(reference)
+                .ok_or("The script was removed")?;
+            let guid = inst.properties.get(&"ScriptGuid".into()).and_then(|v| {
+                if let Variant::String(g) = v {
+                    Some(g.clone())
+                } else {
+                    None
+                }
+            });
+            if let (Some(service), Some(guid)) = (live.script_service, guid) {
+                if !live.script_configuration_sent {
+                    live.session
+                        .send_event(
+                            service,
+                            "LiveScriptingService".into(),
+                            "LiveEditingClientConfiguration".into(),
+                            vec![rustudio_net::scripts::client_configuration()],
+                        )
+                        .map_err(|e| e.to_string())?;
+                    live.script_configuration_sent = true;
+                }
+                let request = live.next_script_request;
+                live.next_script_request = live
+                    .next_script_request
+                    .checked_add(1)
+                    .ok_or("Script request counter exhausted")?;
+                let base = live
+                    .drafts
+                    .source(id)
+                    .ok_or("The server source is unavailable")?;
+                let args = rustudio_net::scripts::replace(request as i64, &guid, base, &text);
+                live.session
+                    .send_event(
+                        service,
+                        "LiveScriptingService".into(),
+                        "SendAtomicOperation".into(),
+                        args,
+                    )
+                    .map_err(|e| e.to_string())?;
+                live.script_commits
+                    .insert(request, (id, rustudio_core::time::Instant::now(), text));
+                Ok(true)
+            } else {
+                live.session
+                    .send_property(
+                        id,
+                        inst.class.to_string(),
+                        "Source".into(),
+                        rustudio_net::replicator::PropValue::String(text),
+                    )
+                    .map_err(|e| e.to_string())?;
+                live.drafts.submitted(id);
+                Ok(false)
+            }
+        });
+        match result {
+            Ok(true) => self.info("Waiting for the server to confirm the script commit"),
+            Ok(false) => self.info("Script draft sent; its recovery copy is retained"),
+            Err(error) => self.error(error),
+        }
+    }
+
+    pub(crate) fn mcp_live_activity(&self) -> Option<WebLiveActivity> {
+        let live = self.cloud.live.as_ref()?;
+        Some(WebLiveActivity {
+            joined: live.document_id == Some(self.game.doc.id),
+            last_sent: Some(live.last_activity),
+            pending_commits: live.script_commits.len(),
+            unsynced: live.unsynced.len(),
+            sync_failed: live.sync_failed,
+        })
+    }
+
+    pub(crate) fn mcp_live_drafts(&self) -> Vec<Ref> {
+        let Some(live) = self.cloud.live.as_ref().filter(|l| l.document_id == Some(self.game.doc.id)) else {
+            return Vec::new();
+        };
+        self.game
+            .doc
+            .dom
+            .descendants()
+            .filter(|i| matches!(i.class.as_str(), "Script" | "LocalScript" | "ModuleScript"))
+            .map(|i| i.referent())
+            .filter(|r| live.model.server_id(*r).is_some_and(|id| live.drafts.get(id).is_some()))
+            .collect()
+    }
+
+    pub(crate) fn mcp_live_status(&self) -> serde_json::Value {
+        use serde_json::json;
+        let Some(live) = self.cloud.live.as_ref() else {
+            return json!({ "state": "none", "note": "This tab has no Team Create session (join_team_create opens one)." });
+        };
+        let joined = live.document_id == Some(self.game.doc.id);
+        let state = match live.document_id {
+            None => "joining",
+            Some(_) if joined => "connected",
+            Some(_) => "connected (another document is shown)",
+        };
+        let path = |r: Ref| crate::mcp::tree::path(&self.game.doc, r);
+        let drafts: Vec<serde_json::Value> = self
+            .mcp_live_drafts()
+            .into_iter()
+            .filter_map(|r| {
+                let id = live.model.server_id(r)?;
+                let d = live.drafts.get(id)?;
+                Some(json!({ "path": path(r), "submitted": d.submitted, "conflict": live.drafts.conflict(id), "rejected": d.rejected }))
+            })
+            .collect();
+        let commits: Vec<serde_json::Value> = live
+            .script_commits
+            .values()
+            .map(|(id, at, _)| {
+                json!({
+                    "script": live.labels.get(id).cloned().or_else(|| live.model.reference(*id).map(path)).unwrap_or_else(|| format!("server #{id}")),
+                    "seconds": at.elapsed().as_secs_f32()
+                })
+            })
+            .collect();
+        json!({
+            "state": state,
+            "universe_id": live.universe,
+            "place_id": live.place,
+            "place_name": live.origin.as_ref().map(|o| o.name.clone()),
+            "instances": live.model.instance_count(),
+            "sync_failed": live.sync_failed,
+            "unsynced": live.unsynced,
+            "drafts": drafts,
+            "pending_commits": commits,
+        })
+    }
+
+    pub(crate) fn mcp_commit_draft(&mut self, reference: Ref) -> Result<String, String> {
+        let Some(live) = self.cloud.live.as_ref().filter(|l| l.document_id == Some(self.game.doc.id)) else {
+            return Err("This tab isn't in a live Team Create session".into());
+        };
+        let Some(id) = live.model.server_id(reference) else {
+            return Err("That script isn't on the Team Create server yet".into());
+        };
+        let Some(d) = live.drafts.get(id) else {
+            return Err("That script has no draft".into());
+        };
+        if d.submitted {
+            return Ok("already sent".into());
+        }
+        if live.script_commits.values().any(|(script, _, _)| *script == id) {
+            return Ok("a commit is already waiting for the server".into());
+        }
+        self.live_commit_script_by_ref(reference, true);
+        Ok("commit sent; waiting for the server".into())
+    }
+
+    pub(crate) fn discard_live_draft(&mut self, reference: Ref) {
+        let Some(live) = self.cloud.live.as_mut().filter(|l| l.document_id == Some(self.game.doc.id)) else {
+            return;
+        };
+        let Some(id) = live.model.server_id(reference) else { return };
+        if let Some(base) = live.drafts.discard(id) {
+            self.game.doc.set_props(
+                "Discard live draft (MCP)",
+                vec![(reference, rbx_dom_weak::ustr("Source"), Variant::String(base.clone()))],
+                None,
+            );
+            if let Some(buf) = self.scripts.bufs.get_mut(&reference) {
+                buf.text = base;
+            }
+        }
+    }
 
     pub fn file_sync_top_button(&mut self, _ui: &mut egui::Ui) {}
     pub fn file_sync_panel_ui(&mut self, ui: &mut egui::Ui) {

@@ -1,6 +1,6 @@
 --!strict
 --[[
-    Reactive CollectionService + Selection store for RusTudio's Vide Tag Editor.
+    Reactive CollectionService + Selection store for Rustudio's Vide Tag Editor.
     All DOM tag mutations are wrapped in ChangeHistoryService recordings so
     Ctrl+Z / Ctrl+Y undo and redo cleanly.
 ]]

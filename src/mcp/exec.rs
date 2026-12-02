@@ -2,15 +2,17 @@
 //! result at once or an operation the editor polls every frame.
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 
 use rbx_dom_weak::types::{Ref, Variant};
 use rbx_dom_weak::{ustr, InstanceBuilder};
+use rustudio_core::time::{Duration, Instant};
 use rustudio_engine::runtime::Side;
 use serde_json::{json, Value as J};
 
 use super::server::ToolResult;
-use super::{project_apply, sessions, tree, BatchUploadEntry, BatchUploadOutcome, Op, ProfileGuard, Step, UploadMeta};
+#[cfg(not(target_arch = "wasm32"))]
+use super::{project_apply, sessions, BatchUploadEntry, BatchUploadOutcome, UploadMeta};
+use super::{tree, Op, ProfileGuard, Step};
 use crate::app::Editor;
 
 type R<T> = Result<T, String>;
@@ -68,10 +70,22 @@ impl Editor {
             "get_source" => self.mcp_get_source(a).map(Into::into),
             "grep_scripts" => self.mcp_grep(a).map(Into::into),
             "read_output" => Ok(self.mcp_read_output(a).into()),
-            "screenshot" => Ok(Step::Wait(Op::Shot { save: s(a, "path").map(PathBuf::from), requested: false, settled: false, asked: Instant::now() }, Duration::from_secs(40))),
+            "screenshot" => Ok(Step::Wait(
+                Op::Shot {
+                    save: s(a, "path").map(PathBuf::from),
+                    requested: false,
+                    settled: false,
+                    asked: Instant::now(),
+                    #[cfg(target_arch = "wasm32")]
+                    readback: None,
+                },
+                Duration::from_secs(40),
+            )),
+            #[cfg(not(target_arch = "wasm32"))]
             "list_plugins" => Ok(ToolResult::json(&self.plugins.result_json()).into()),
             "team_create_status" => Ok(ToolResult::json(&self.mcp_live_status()).into()),
             "capture_profile" => self.mcp_capture_profile(a),
+            #[cfg(not(target_arch = "wasm32"))]
             "profile_diff" => self.mcp_profile_diff(a).map(Into::into),
             "run_luau" => self.mcp_run_luau(a),
             "set_properties" => self.mcp_writable().and_then(|_| self.mcp_set_properties(a)).map(Into::into),
@@ -80,28 +94,41 @@ impl Editor {
             "clone_instance" => self.mcp_writable().and_then(|_| self.mcp_clone(a)).map(Into::into),
             "delete_instances" => self.mcp_writable().and_then(|_| self.mcp_delete(a)).map(Into::into),
             "move_instance" => self.mcp_writable().and_then(|_| self.mcp_move(a)).map(Into::into),
+            #[cfg(not(target_arch = "wasm32"))]
             "insert_model" => self.mcp_writable().and_then(|_| self.mcp_insert_model(a)).map(Into::into),
+            #[cfg(not(target_arch = "wasm32"))]
             "apply_project" => self.mcp_apply_project(a).map(Into::into),
             "undo" | "redo" => self.mcp_writable().and_then(|_| self.mcp_undo(tool == "undo")).map(Into::into),
+            #[cfg(not(target_arch = "wasm32"))]
             "load_plugin" | "reload_plugin" | "unload_plugin" => self.mcp_plugin(tool, a).map(Into::into),
             "ui_action" => self.mcp_ui_action(a).map(Into::into),
             "play" => self.mcp_play(a),
             "stop" => self.mcp_stop(),
+            #[cfg(not(target_arch = "wasm32"))]
             "send_input" => self.mcp_send_input(a),
             "set_camera" => self.mcp_set_camera(a).map(Into::into),
+            #[cfg(not(target_arch = "wasm32"))]
             "open_place" => self.mcp_open_place(a),
             "open_roblox_place" => self.mcp_open_roblox(a),
             "join_team_create" => self.mcp_join(a),
+            #[cfg(not(target_arch = "wasm32"))]
             "save_place" => self.mcp_save_place(a).map(Into::into),
+            #[cfg(not(target_arch = "wasm32"))]
             "upload_asset" => self.mcp_upload_asset(a),
+            #[cfg(not(target_arch = "wasm32"))]
             "upload_assets" => self.mcp_upload_assets(a),
             "team_create_commit_drafts" => self.mcp_drafts(a, true).map(Into::into),
             "team_create_discard_drafts" => self.mcp_drafts(a, false).map(Into::into),
             "team_create_wait" => self.mcp_tc_wait(a),
+            #[cfg(not(target_arch = "wasm32"))]
             "file_sync_status" => Ok(ToolResult::json(&self.file_sync_mcp_status(a)).into()),
+            #[cfg(not(target_arch = "wasm32"))]
             "file_sync_diff" => self.file_sync_mcp_diff(a).map(|j| ToolResult::json(&j).into()),
+            #[cfg(not(target_arch = "wasm32"))]
             "file_sync_attach" => self.mcp_writable().and_then(|_| self.file_sync_mcp_attach(a)).map(|j| ToolResult::json(&j).into()),
+            #[cfg(not(target_arch = "wasm32"))]
             "file_sync_apply" => self.mcp_writable().and_then(|_| self.file_sync_mcp_apply(a)).map(|j| ToolResult::json(&j).into()),
+            #[cfg(not(target_arch = "wasm32"))]
             "file_sync_detach" => self.file_sync_mcp_detach(a).map(|j| ToolResult::json(&j).into()),
             _ => Err(format!("Unknown tool {tool}")),
         };
@@ -134,17 +161,37 @@ impl Editor {
 
     fn mcp_session_info(&self) -> ToolResult {
         let doc = &self.game.doc;
+        #[cfg(not(target_arch = "wasm32"))]
         let me = std::process::id() as u64;
+        #[cfg(target_arch = "wasm32")]
+        let me = 0u64;
+        #[cfg(not(target_arch = "wasm32"))]
         let others: Vec<J> = sessions::list().into_iter().filter(|v| v.get("pid").and_then(|p| p.as_u64()) != Some(me)).collect();
+        #[cfg(target_arch = "wasm32")]
+        let others: Vec<J> = Vec::new();
         let groups: Vec<&str> = super::settings::Group::ALL.iter().filter(|g| self.mcp.settings.groups.allows(**g)).map(|g| g.key()).collect();
         let live = self.mcp_live_activity().map(|l| if l.joined { "connected" } else { "joining" });
+        #[cfg(not(target_arch = "wasm32"))]
+        let project = self.project.as_ref().map(|p| p.file.display().to_string());
+        #[cfg(target_arch = "wasm32")]
+        let project: Option<String> = None;
         ToolResult::json(&json!({
             "pid": me,
+            "platform": if cfg!(target_arch = "wasm32") { "web" } else { "desktop" },
             "title": doc.title,
             "file": doc.path.as_ref().map(|p| p.display().to_string()),
-            "roblox_place": doc.cloud.as_ref().map(|o| json!({ "place_id": o.place_id, "universe_id": o.universe_id, "name": o.name, "experience": o.experience, "version": o.version, "local_copy": o.local_copy })),
+            "roblox_place": doc.cloud.as_ref().map(|o| {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    json!({ "place_id": o.place_id, "universe_id": o.universe_id, "name": o.name, "experience": o.experience, "version": o.version, "local_copy": o.local_copy })
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    json!({ "place_id": o.place_id, "universe_id": o.universe_id, "name": o.name, "experience": o.experience, "version": o.version })
+                }
+            }),
             "team_create": live,
-            "project": self.project.as_ref().map(|p| p.file.display().to_string()),
+            "project": project,
             "mode": self.mcp_mode(),
             "datamodel": self.mcp_datamodel(),
             "loading": self.place_loading(),
@@ -212,6 +259,7 @@ impl Editor {
                         }
                     }
                 }
+                #[cfg(not(target_arch = "wasm32"))]
                 if self.game.play.is_none() {
                     let ea = &self.game.edit_audio;
                     if class == "Sound"
@@ -347,30 +395,37 @@ impl Editor {
         };
         let done = match side {
             None => {
-                if self.game.play.is_some() {
-                    return Err("Play is running; the edit DataModel is put away until Stop. Use target \"server\" or \"client\", or call stop first.".into());
+                #[cfg(target_arch = "wasm32")]
+                {
+                    return Err("Edit-mode Luau eval isn't available in Rustudio Web yet. Use set_properties / set_source / create_instance in edit mode, or start play and pass target \"server\" or \"client\".".into());
                 }
-                if self.place_loading() {
-                    return Err("A place is still loading; try again when it has opened.".into());
-                }
-                let identity = rustudio_engine::runtime::security::COMMAND;
-                self.edit_audio_tick();
-                let ea_len = self.game.edit_audio.lengths.clone();
-                let sync_done = self.plugins.with_edit_vm(&mut self.game.doc, |rt| -> R<Option<J>> {
-                    if let Ok(mut w) = rustudio_engine::runtime::world(&rt.lua) {
-                        for (&r, &len) in &ea_len {
-                            w.input.sound_len.insert(r, len);
-                        }
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    if self.game.play.is_some() {
+                        return Err("Play is running; the edit DataModel is put away until Stop. Use target \"server\" or \"client\", or call stop first.".into());
                     }
-                    rustudio_player::luau_eval::start(&rt.lua, &code, id, identity)?;
-                    rt.dispatch();
-                    Ok(rustudio_player::luau_eval::poll(&rt.lua, id))
-                })??;
-                self.edit_audio_tick();
-                if sync_done.is_some() {
-                    self.game.doc.commit_pending_script_changes("Run Luau (MCP)");
+                    if self.place_loading() {
+                        return Err("A place is still loading; try again when it has opened.".into());
+                    }
+                    let identity = rustudio_engine::runtime::security::COMMAND;
+                    self.edit_audio_tick();
+                    let ea_len = self.game.edit_audio.lengths.clone();
+                    let sync_done = self.plugins.with_edit_vm(&mut self.game.doc, |rt| -> R<Option<J>> {
+                        if let Ok(mut w) = rustudio_engine::runtime::world(&rt.lua) {
+                            for (&r, &len) in &ea_len {
+                                w.input.sound_len.insert(r, len);
+                            }
+                        }
+                        rustudio_player::luau_eval::start(&rt.lua, &code, id, identity)?;
+                        rt.dispatch();
+                        Ok(rustudio_player::luau_eval::poll(&rt.lua, id))
+                    })??;
+                    self.edit_audio_tick();
+                    if sync_done.is_some() {
+                        self.game.doc.commit_pending_script_changes("Run Luau (MCP)");
+                    }
+                    sync_done.map(|v| (v, 0))
                 }
-                sync_done.map(|v| (v, 0))
             }
             Some(side) => {
                 if !self.game.is_playing() {
@@ -388,10 +443,20 @@ impl Editor {
 
     fn mcp_eval_poll(&mut self, side: Option<Side>, id: u64) -> Option<J> {
         match side {
-            None => match self.plugins.with_edit_vm(&mut self.game.doc, |rt| rustudio_player::luau_eval::poll(&rt.lua, id)) {
-                Ok(r) => r,
-                Err(e) => Some(json!({ "ok": false, "error": e })),
-            },
+            None => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    match self.plugins.with_edit_vm(&mut self.game.doc, |rt| rustudio_player::luau_eval::poll(&rt.lua, id)) {
+                        Ok(r) => r,
+                        Err(e) => Some(json!({ "ok": false, "error": e })),
+                    }
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = id;
+                    Some(json!({ "ok": false, "error": "Edit-mode Luau eval is unavailable on web" }))
+                }
+            }
             Some(side) => self.game.mcp_eval_poll(side, id),
         }
     }
@@ -571,6 +636,7 @@ impl Editor {
         Ok(ToolResult::json(&json!({ "path": tree::path(&self.game.doc, r), "id": tree::id(r) })))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn mcp_insert_model(&mut self, a: &J) -> R<ToolResult> {
         let file = path_arg(a, "file")?;
         let parent = match s(a, "parent") {
@@ -583,6 +649,7 @@ impl Editor {
         Ok(ToolResult::json(&json!({ "inserted": refs.iter().map(|r| tree::path(&self.game.doc, *r)).collect::<Vec<_>>() })))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn mcp_apply_project(&mut self, a: &J) -> R<ToolResult> {
         let dry = flag(a, "dry_run", true);
         if !dry {
@@ -619,6 +686,7 @@ impl Editor {
         Ok(ToolResult::text(format!("{} {label}", if undo { "Undid" } else { "Redid" })))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn mcp_plugin(&mut self, tool: &str, a: &J) -> R<ToolResult> {
         if tool == "load_plugin" {
             let file = path_arg(a, "file")?;
@@ -647,6 +715,7 @@ impl Editor {
 
     fn mcp_ui_action(&mut self, a: &J) -> R<ToolResult> {
         let name = req(a, "action")?;
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(t) = crate::plugin_host::Trigger::parse(name) {
             match t {
                 crate::plugin_host::Trigger::Button(tb, b) => self.plugin_harness_click(&tb, &b),
@@ -694,6 +763,7 @@ impl Editor {
         })
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn mcp_send_input(&mut self, a: &J) -> R<Step> {
         use crate::app::HarnessAction as H;
         let steps = a.get("steps").and_then(|s| s.as_array()).ok_or("steps: a list")?;
@@ -769,6 +839,7 @@ impl Editor {
         Ok(())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn mcp_open_place(&mut self, a: &J) -> R<Step> {
         let file = path_arg(a, "file")?;
         if !file.exists() {
@@ -813,6 +884,7 @@ impl Editor {
         Ok(Step::Wait(Op::Load { live: true, frames: 0 }, Duration::from_secs(180)))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn mcp_save_place(&mut self, a: &J) -> R<ToolResult> {
         let file = path_arg(a, "file")?;
         if self.game.play.is_some() {
@@ -839,6 +911,7 @@ impl Editor {
         Ok(ToolResult::text(format!("Saved to {} (now the place's file)", file.display())))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn mcp_upload_asset(&mut self, a: &J) -> R<Step> {
         let file = path_arg(a, "file")?;
         if !file.is_file() {
@@ -916,6 +989,7 @@ impl Editor {
         Ok(Step::Wait(Op::Upload { rx, meta }, Duration::from_secs(180)))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn mcp_upload_assets(&mut self, a: &J) -> R<Step> {
         let (jobs, skipped) = collect_batch_upload_items(a)?;
         if jobs.is_empty() {
@@ -1130,6 +1204,7 @@ impl Editor {
         ))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn mcp_profile_diff(&self, a: &J) -> R<ToolResult> {
         profile_diff(a)
     }
@@ -1223,7 +1298,12 @@ impl Editor {
                 r.is_error = !ok;
                 Some(r)
             }
+            #[cfg(not(target_arch = "wasm32"))]
             Op::Shot { save, requested, settled, asked } => self.mcp_poll_shot(ctx, save.clone(), requested, settled, *asked),
+            #[cfg(target_arch = "wasm32")]
+            Op::Shot { save, requested, settled, asked, readback } => {
+                self.mcp_poll_shot_web(ctx, save.clone(), requested, settled, *asked, readback)
+            }
             Op::Play { want } => {
                 let playing = self.game.play.is_some();
                 if playing == *want && (!*want || !self.place_loading()) {
@@ -1233,7 +1313,10 @@ impl Editor {
                 }
                 None
             }
+            #[cfg(not(target_arch = "wasm32"))]
             Op::Input { until } => (self.harness.run.now().unwrap_or(f32::MAX) >= *until).then(|| ToolResult::text("Input sent")),
+            #[cfg(target_arch = "wasm32")]
+            Op::Input { .. } => Some(ToolResult::error("send_input is unavailable on web")),
             Op::Load { live, frames } => {
                 if let Some(e) = self.cloud.open_error.clone() {
                     return Some(ToolResult::error(format!("The place didn't open: {e}")));
@@ -1270,6 +1353,7 @@ impl Editor {
                 r.is_error = !ok;
                 Some(r)
             }
+            #[cfg(not(target_arch = "wasm32"))]
             Op::Upload { rx, meta } => match rx.try_recv() {
                 Ok(Ok(uploaded)) => {
                     let asset_id = uploaded.asset_id;
@@ -1315,6 +1399,7 @@ impl Editor {
                     Some(ToolResult::error("Asset upload thread stopped unexpectedly"))
                 }
             },
+            #[cfg(not(target_arch = "wasm32"))]
             Op::UploadBatch { rx } => match rx.try_recv() {
                 Ok(outcome) => {
                     let mut assets = Vec::new();
@@ -1416,6 +1501,7 @@ impl Editor {
                     }
                 }
                 guard.restore();
+                #[cfg(not(target_arch = "wasm32"))]
                 if let Some(p) = save_path.as_deref() {
                     if let Some(dir) = p.parent() {
                         if let Err(e) = std::fs::create_dir_all(dir) {
@@ -1427,9 +1513,12 @@ impl Editor {
                     }
                 }
                 let mut report = rustudio_core::profiler::report::report_json(&cap, *top, *spikes);
+                #[cfg(not(target_arch = "wasm32"))]
                 if let Some(p) = save_path.as_deref() {
                     report["saved_to"] = json!(p.display().to_string());
                 }
+                #[cfg(target_arch = "wasm32")]
+                let _ = save_path;
                 Some(ToolResult::json(&report))
             }
         }
@@ -1440,8 +1529,11 @@ impl Editor {
             Op::Eval { side, id, out_from, .. } => {
                 match side {
                     None => {
-                        let _ = self.plugins.with_edit_vm(&mut self.game.doc, |rt| rustudio_player::luau_eval::forget(&rt.lua, *id));
-                        self.game.doc.commit_pending_script_changes("Run Luau (MCP)");
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            let _ = self.plugins.with_edit_vm(&mut self.game.doc, |rt| rustudio_player::luau_eval::forget(&rt.lua, *id));
+                            self.game.doc.commit_pending_script_changes("Run Luau (MCP)");
+                        }
                     }
                     Some(side) if self.game.is_playing() => self.game.mcp_eval_forget(*side, *id),
                     Some(_) => {}
@@ -1464,12 +1556,15 @@ impl Editor {
                 r.is_error = true;
                 r
             }
+            #[cfg(not(target_arch = "wasm32"))]
             Op::Upload { .. } => ToolResult::error("Asset upload timed out after 3 minutes"),
+            #[cfg(not(target_arch = "wasm32"))]
             Op::UploadBatch { .. } => ToolResult::error("Batch asset upload timed out"),
             Op::Profile { .. } => ToolResult::error("Profile capture timed out"),
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn mcp_poll_shot(&mut self, ctx: &egui::Context, save: Option<PathBuf>, requested: &mut bool, settled: &mut bool, asked: Instant) -> Option<ToolResult> {
         if !*requested {
             let ready = self.game.viewport_rect.is_positive()
@@ -1509,9 +1604,75 @@ impl Editor {
         }
         Some(shot_result(w as u32, h as u32, rgba, save.as_deref(), *settled))
     }
+
+    #[cfg(target_arch = "wasm32")]
+    fn mcp_poll_shot_web(
+        &mut self,
+        ctx: &egui::Context,
+        _save: Option<PathBuf>,
+        requested: &mut bool,
+        settled: &mut bool,
+        asked: Instant,
+        readback: &mut Option<std::sync::mpsc::Receiver<Result<(u32, u32, Vec<u8>), String>>>,
+    ) -> Option<ToolResult> {
+        if !*requested {
+            let ready = self.game.viewport_rect.is_positive()
+                && !self.place_loading()
+                && self.game.draw_cache.waiting.is_empty()
+                && rustudio_core::assets::content_queue_size() == 0
+                && !self.game.assets.busy()
+                && !self.game.textures.decoding();
+            if !ready && asked.elapsed() < Duration::from_secs(12) {
+                ctx.request_repaint();
+                return None;
+            }
+            *requested = true;
+            *settled = ready;
+            let rx = self
+                .game
+                .renderer
+                .as_ref()
+                .zip(self.game.render_state.as_ref())
+                .and_then(|(r, rs)| r.read_frame_async(rs));
+            match rx {
+                Some(rx) => {
+                    *readback = Some(rx);
+                    ctx.request_repaint();
+                    return None;
+                }
+                None => {
+                    return Some(ToolResult::error(
+                        "No rendered 3D viewport frame yet (open a place so the 3D view is visible).",
+                    ));
+                }
+            }
+        }
+        if let Some(rs) = self.game.render_state.as_ref() {
+            let _ = rs.device.poll(egui_wgpu::wgpu::PollType::Poll);
+        }
+        let rx = readback.as_ref()?;
+        match rx.try_recv() {
+            Ok(Ok((w, h, rgba))) => {
+                *readback = None;
+                Some(shot_result(w, h, rgba, None, *settled))
+            }
+            Ok(Err(e)) => {
+                *readback = None;
+                Some(ToolResult::error(e))
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint();
+                None
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                *readback = None;
+                Some(ToolResult::error("GPU screenshot readback cancelled"))
+            }
+        }
+    }
 }
 
-/// The view as an MCP image (scaled to at most 1600 wide), saved too when asked.
+/// The view as an MCP image (scaled to at most 1600 wide on desktop, 1280 on web), saved too when asked.
 fn shot_result(w: u32, h: u32, mut rgba: Vec<u8>, save: Option<&Path>, settled: bool) -> ToolResult {
     for px in rgba.chunks_exact_mut(4) {
         px[3] = 255;
@@ -1519,14 +1680,23 @@ fn shot_result(w: u32, h: u32, mut rgba: Vec<u8>, save: Option<&Path>, settled: 
     let Some(img) = image::RgbaImage::from_raw(w, h, rgba) else {
         return ToolResult::error("The view's pixels didn't make an image");
     };
+    #[allow(unused_mut)]
     let mut note = format!("{w}x{h}{}", if settled { "" } else { " (taken before everything had loaded)" });
+    #[cfg(not(target_arch = "wasm32"))]
     if let Some(p) = save {
         match img.save(p) {
             Ok(()) => note += &format!(", saved to {}", p.display()),
             Err(e) => return ToolResult::error(format!("{}: {e}", p.display())),
         }
     }
-    let img = if w > 1600 { image::imageops::resize(&img, 1600, (h as f32 * 1600.0 / w as f32) as u32, image::imageops::FilterType::Triangle) } else { img };
+    #[cfg(target_arch = "wasm32")]
+    let _ = save;
+    let max_w: u32 = if cfg!(target_arch = "wasm32") { 1280 } else { 1600 };
+    let img = if w > max_w {
+        image::imageops::resize(&img, max_w, (h as f32 * max_w as f32 / w as f32) as u32, image::imageops::FilterType::Triangle)
+    } else {
+        img
+    };
     let mut png = std::io::Cursor::new(Vec::new());
     if let Err(e) = img.write_to(&mut png, image::ImageFormat::Png) {
         return ToolResult::error(format!("PNG: {e}"));
@@ -1537,6 +1707,7 @@ fn shot_result(w: u32, h: u32, mut rgba: Vec<u8>, save: Option<&Path>, settled: 
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn profile_diff(a: &J) -> R<ToolResult> {
     let before = path_arg(a, "before")?;
     let after = path_arg(a, "after")?;
@@ -1546,6 +1717,7 @@ fn profile_diff(a: &J) -> R<ToolResult> {
     Ok(ToolResult::json(&rustudio_core::profiler::report::diff_json(&ca, &cb, top)))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn collect_dir_files(dir: &Path, recursive: bool, out: &mut Vec<PathBuf>) -> R<()> {
     let entries = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
@@ -1563,6 +1735,7 @@ fn collect_dir_files(dir: &Path, recursive: bool, out: &mut Vec<PathBuf>) -> R<(
 }
 
 /// Parses `dir` and/or `files` for `upload_assets` into `(upload_jobs, skipped_files)`.
+#[cfg(not(target_arch = "wasm32"))]
 fn collect_batch_upload_items(a: &J) -> R<(Vec<(crate::asset_manager::ImportItem, Option<u64>)>, Vec<String>)> {
     let has_dir = a.get("dir").is_some_and(|v| !v.is_null());
     let has_files = a.get("files").is_some_and(|v| !v.is_null());
@@ -1641,6 +1814,7 @@ fn collect_batch_upload_items(a: &J) -> R<(Vec<(crate::asset_manager::ImportItem
 
 /// Maps an explicit `asset_type` override to the Roblox Assets API type and
 /// Asset Manager kind.
+#[cfg(not(target_arch = "wasm32"))]
 fn parse_asset_type(s: &str) -> R<(&'static str, crate::asset_manager::AssetKind)> {
     use crate::asset_manager::AssetKind;
     match s {

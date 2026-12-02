@@ -1,5 +1,5 @@
 //! 1:1 curve math, tangent computation, Euler unwrapping, curve generation,
-//! and analytical extent evaluation for RusTudio's native `AnimationClipEditor`
+//! and analytical extent evaluation for Rustudio's native `AnimationClipEditor`
 //! (derived from `Util/KeyframeUtils`, `Util/CurveUtils`,
 //! `Util/TrackUtils`, `Thunks/SplitTrack`, and
 //! `Thunks/Selection/GenerateCurve`).

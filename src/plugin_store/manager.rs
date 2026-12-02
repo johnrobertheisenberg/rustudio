@@ -153,6 +153,27 @@ impl PluginManager {
     /// unloads them with the old DataModel and loads them for the new one).
     pub fn on_place_opened(&mut self) {
         if self.runtime.follows_documents() {
+            if !self.loading_on() {
+                return;
+            }
+            let enabled = self.store.enabled();
+            let want: HashSet<String> = enabled.iter().map(|p| p.id.clone()).collect();
+            self.startup.retain(|p| want.contains(&p.id));
+            for id in self.runtime.loaded() {
+                if !want.contains(&id) {
+                    self.runtime.unload(&id);
+                }
+            }
+            let loaded: HashSet<String> = self.runtime.loaded().into_iter().collect();
+            let queued: HashSet<String> = self.startup.iter().map(|p| p.id.clone()).collect();
+            for p in enabled {
+                if !loaded.contains(&p.id) && !queued.contains(&p.id) {
+                    self.startup.push_back(p);
+                }
+            }
+            if self.watcher.is_some() {
+                self.watcher = Some(Watcher::new(&self.store.plugins_dir));
+            }
             return;
         }
         for id in self.runtime.loaded() {
@@ -171,16 +192,20 @@ impl PluginManager {
         if std::env::var("RUSTUDIO_PLUGIN_USER").ok().and_then(|v| v.parse::<u64>().ok()).is_some() {
             return;
         }
-        for p in self.store.list().into_iter().filter(|p| p.kind == PluginKind::Installed) {
-            if self.runtime.loaded().contains(&p.id) {
+        let loaded = self.runtime.loaded();
+        // Reload active local plugins too so InstalledPlugins/0/settings.json
+        // never swaps paths beneath a running local plugin mid-session.
+        for p in self.store.list() {
+            if loaded.contains(&p.id) {
                 self.runtime.unload(&p.id);
             }
         }
+        self.startup.clear();
         self.store = Store::open(self.store.root.clone(), self.store.plugins_dir.clone(), user_id);
         permissions::init(self.store.installed_dir().join("PluginPermissions.json"));
         self.synced = None;
         if self.loading_on() {
-            for p in self.store.enabled().into_iter().filter(|p| p.kind == PluginKind::Installed) {
+            for p in self.store.enabled() {
                 self.startup.push_back(p);
             }
         }
@@ -661,5 +686,76 @@ mod tests {
         }
         // a, off (turned on), Saved; b is off and 9 was removed.
         assert_eq!(m.runtime.loaded(), ["user_a.lua", "user_off.lua", "user_Saved.rbxmx"]);
+    }
+
+    #[test]
+    fn on_place_opened_reconciles_local_plugins_when_runtime_follows_documents() {
+        struct FollowingRuntime(NoRuntime);
+        impl PluginRuntime for FollowingRuntime {
+            fn load(&mut self, src: &PluginSource) -> Result<(), String> {
+                self.0.load(src)
+            }
+            fn unload(&mut self, id: &str) {
+                self.0.unload(id)
+            }
+            fn loaded(&self) -> Vec<String> {
+                self.0.loaded()
+            }
+            fn follows_documents(&self) -> bool {
+                true
+            }
+        }
+
+        let root = tmp("mgr-follow");
+        let dir = root.join("Plugins");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("initial.lua"), "print(1)").unwrap();
+        let store = Store::open(root.clone(), dir.clone(), 0);
+        let mut m = PluginManager::new(store, Box::new(FollowingRuntime(NoRuntime::default())));
+        for f in 1..6 {
+            m.tick(None, f);
+        }
+        assert_eq!(m.runtime.loaded(), ["user_initial.lua"]);
+
+        // Drop a new local plugin into Plugins/ and remove the old one, then open a place.
+        std::fs::remove_file(dir.join("initial.lua")).unwrap();
+        std::fs::write(dir.join("dropped.lua"), "print(2)").unwrap();
+        m.on_place_opened();
+        assert!(m.runtime.loaded().is_empty(), "removed plugin must be unloaded on place open");
+        for f in 6..12 {
+            m.tick(None, f);
+        }
+        assert_eq!(m.runtime.loaded(), ["user_dropped.lua"]);
+    }
+
+    #[test]
+    fn switch_user_reloads_active_local_plugins() {
+        let root = tmp("mgr-switch-user");
+        let dir = root.join("Plugins");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("eclipse.lua"), "print('eclipse')").unwrap();
+        let store = Store::open(root.clone(), dir.clone(), 0);
+        let mut m = PluginManager::new(store, Box::new(NoRuntime::default()));
+        for f in 1..6 {
+            m.tick(None, f);
+        }
+        assert_eq!(m.runtime.loaded(), ["user_eclipse.lua"]);
+
+        // Switching user unloads the active local plugin immediately and queues
+        // it to reload under the new user id.
+        m.switch_user(42);
+        assert_eq!(m.store.user_id, 42);
+        assert!(
+            m.runtime.loaded().is_empty(),
+            "active local plugin must be unloaded when user_id changes"
+        );
+        for f in 6..12 {
+            m.tick(None, f);
+        }
+        assert_eq!(
+            m.runtime.loaded(),
+            ["user_eclipse.lua"],
+            "active local plugin must reload after user_id switch"
+        );
     }
 }

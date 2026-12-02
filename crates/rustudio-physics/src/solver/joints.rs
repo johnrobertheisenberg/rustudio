@@ -13,7 +13,7 @@
 //! What the batch (dual.rs, lane CORE) gets per active connector, in `JointList`'s flat
 //! per-tick arrays: its two body slots (`a`, `b`; NONE = not in the solve: anchored,
 //! the world, or a no-reaction B), `n_rows`, the LDL row count / mask (conn /
-//!), the compliance floors (conn /) and the DUAL type (conn.vtbl[1]).
+//! ), the compliance floors (conn / ) and the DUAL type (conn.vtbl[1]).
 //! It calls `build_rows` (D1.1) with the body records and poses, and `write_back`
 //! (slot 7, D1.3) with the solved impulses.
 
@@ -26,7 +26,7 @@ use rbx_dom_weak::types::Ref;
 use rustc_hash::FxHashMap;
 
 use super::body::{self, BodySet, NONE};
-use super::dual::{ctype, BodyRec, ConnSrc, DualBatch, LevelCfg, MassRec};
+use super::dual::{BodyRec, ConnSrc, DualBatch, LevelCfg, MassRec};
 use super::island::Islands;
 use super::rows::LocalIndex;
 
@@ -47,7 +47,7 @@ pub struct Rec {
     pub w: Vec3,
     /// rec: world centre of mass.
     pub com: Vec3,
-    /// rec /: v, ω at the step start.
+    /// rec / : v, ω at the step start.
     pub v_ref: Vec3,
     pub w_ref: Vec3,
 }
@@ -108,7 +108,7 @@ pub struct JointCfg {
     pub sphere_frac: f32,
     /// cfg = 0.0087266 (0.5°) servo unwrap threshold.
     pub servo_unwrap: f32,
-    /// cfg / / /: adaptive ω / scale parameter blocks (D4).
+    /// cfg / / / : adaptive ω / scale parameter blocks (D4).
     pub sor_bilateral: [f32; 6],
     pub sor_unilateral: [f32; 6],
     pub scale_v: [f32; 6],
@@ -120,7 +120,7 @@ pub struct JointCfg {
     pub adapt_scale_p: bool,
     /// cfg = solver: adaptive timestepping (STEP: on) → substep integrator.
     pub adaptive: bool,
-    /// cfg /: compliance (DUAL §3.2 / §4.1).
+    /// cfg / : compliance (DUAL §3.2 / §4.1).
     pub compliance_v: f32,
     pub compliance_p: f32,
 }
@@ -171,12 +171,12 @@ pub struct Ctx<'a> {
     /// The geometric-stiffness output p9 (JOINT D1.4 [J2]): {own[A], own[B], the pair
     /// group's accumulator of B, of A}; `None` = no p9 (each builder skips its GS block).
     pub gs: Option<&'a std::cell::Cell<[Mat3; 4]>>,
-    /// The connector's kept λ0 per row (K[r] f64), read by the GS blocks.
+    /// The connector's kept λ0 per row (K[r] f64 ), read by the GS blocks.
     pub lam0: [f64; MAX_ROWS],
 }
 
 impl Ctx<'_> {
-    /// p9[k] += m or −= m.
+    /// p9[k] += m (Studio) or −= m (Studio).
     pub fn gs_add(&self, k: usize, m: Mat3, add: bool) {
         if let Some(c) = self.gs {
             let mut g = c.get();
@@ -190,8 +190,8 @@ impl Ctx<'_> {
 // The scratch row (DUAL §2.3 / JOINT D1.2, 0xb0 bytes)
 
 /// The scratch row is CORE's `rows::DualRow` (DUAL §2.3 / JOINT D1.2, 0xb0 bytes):
-/// λ (, f64 pair), rhs = (b, e) (), lo / hi per lane ( /), ω (),
-/// `jv` (..: A.lin, A.ang, B.lin, B.ang) and `jp` (the second copy,..).
+/// λ (, f64 pair), rhs = (b, e) (), lo / hi per lane ( / ), ω (),
+/// `jv` (: A.lin, A.ang, B.lin, B.ang) and `jp` (the second copy, ..).
 pub use super::rows::DualRow;
 
 /// What the slot-10 builders do to a row.
@@ -255,15 +255,15 @@ impl RowExt for DualRow {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Kept {
-    /// / f64: λ per unit time (v / p lane).
+    ///  / f64: λ per unit time (v / p lane).
     pub lam: [f64; 2],
-    /// / trust a; / previous λ; / Δλ; / Δ²λ.
+    ///  / trust a; / previous λ; / Δλ; / Δ²λ.
     pub a: [f32; 2],
     pub p: [f32; 2],
     pub d: [f32; 2],
     pub dd: [f32; 2],
-    /// / adapted relaxation ω (ctor 1.9 = 0x3ff33333);
-    /// / adapted scale (ctor 1.0).
+    ///  / adapted relaxation ω (ctor 1.9 = 0x3ff33333);
+    ///  / adapted scale (ctor 1.0).
     pub c: [f32; 2],
     pub s: [f32; 2],
 }
@@ -297,7 +297,7 @@ pub fn adapt_scale(rel: f32, s: f32, p: &[f32; 6]) -> f32 {
 }
 
 impl Kept {
-    /// Studio(K, x, c, h, unilateral, adapt, cfg), as Studio computes it:
+    /// Studio(K, x, c, h, unilateral, adapt, cfg):
     /// x = the row's solved impulse pair (f64), c = the ω it was solved with.
     pub fn store(&mut self, x: [f64; 2], c: [f32; 2], h: f32, unilateral: bool, adapt: bool, cfg: &JointCfg) {
         let inv = 1.0f64 / h as f64;
@@ -377,17 +377,19 @@ pub enum Kind {
     /// D3.20 ConstraintLinearVelocity (BodyVelocity): max force, target.
     BodyLinVel { max_force: Vec3, target: Vec3 },
     /// D3.18 LegacyGyroAngularVelocity (BodyAngularVelocity, [J3]): target, hi,
-    /// lo, use current ω.
+    ///  lo, use current ω.
     LegacyGyro { target: Vec3, hi: Vec3, lo: Vec3, use_current: bool },
     /// D3.19 LinearSpring (BodyPosition, [J3]).
     LinearSpring(dual_rows::LinearSpring),
+    /// AlignAxisToChord (AlignOrientation AlignType.PrimaryAxisLookAt, Studio).
+    AlignAxisToChord(dual_rows::AlignAxisToChord),
 }
 
 impl Kind {
     /// (nRows conn, mask conn) per class (JOINT §4.0 table). The servo modes of
-    /// Orientation / Align2Axes / Perp2Axes have no block rows: their mode setters
-    /// Studio write conn = 0 in servo mode, 7 / 3 / 1
-    /// rigid ([J2], JOINT I.11).
+    /// Orientation / Align2Axes / Perp2Axes / AlignAxisToChord have no block rows: their mode setters
+    /// Studio / Studio / Studio / Studio write conn = 0 in servo mode,
+    /// 7 / 3 / 1 / 3 rigid ([J2], JOINT I.11).
     pub fn shape(&self) -> (u8, u8) {
         match self {
             Kind::BallInSocket { .. } => (3, 7),
@@ -409,6 +411,23 @@ impl Kind {
             Kind::Winch(_) => (1, 0),
             Kind::BodyLinVel { .. } => (3, 0),
             Kind::LegacyGyro { .. } | Kind::LinearSpring(_) => (3, 0),
+            Kind::AlignAxisToChord(c) => (2, if c.servo { 0 } else { 3 }),
+        }
+    }
+
+    /// Velocity/position compliance floor for this batch's dt (conn / ):
+    /// AnimationConstraint soft spring sets floor[0] = 1 / (2·damping·h·ω0 + (h·ω0)²).
+    pub fn floor(&self, base: [f32; 2], h: f32) -> [f32; 2] {
+        let spring = |strength: f32, damping: f32| -> [f32; 2] {
+            let w0 = strength * dual_rows::TAU * dual_rows::ANIM_REF_HZ;
+            let hw0 = h * w0;
+            let denom = 2.0 * damping * hw0 + hw0 * hw0;
+            [if denom > 0.0 { 1.0 / denom } else { base[0] }, base[1]]
+        };
+        match self {
+            Kind::Achieve(c) if c.anim_spring => spring(c.k, c.d),
+            Kind::Orient(o) if o.anim_spring => spring(o.k, o.d),
+            _ => base,
         }
     }
 
@@ -431,7 +450,7 @@ pub struct Conn {
     pub n_ldl: u8,
     pub kept: [Kept; MAX_ROWS],
     /// conn / compliance floors (v / p): 0 from the base ctor Studio
-    /// (`param_1[0xb] = 0`, the qword at; JOINT §1.1 [J2]), so max(cfg, floor) = cfg's.
+    /// (`param_1[0xb] = 0`, the qword at ; JOINT §1.1 [J2]), so max(cfg, floor) = cfg's.
     pub floor: [f32; 2],
     /// conn bit 1: B is not in the solve (ReactionForce/TorqueEnabled false, I.0).
     pub no_reaction: bool,
@@ -448,7 +467,7 @@ impl Conn {
         Conn { kind, n_rows: n, mask, n_ldl, kept: [Kept::default(); MAX_ROWS], floor: [0.0; 2], no_reaction: false, max_level: 4, key }
     }
 
-    /// conn / again after a mode change.
+    /// conn / again after a mode change (Studio / Studio / Studio).
     pub fn refresh_mask(&mut self) {
         let (n, mask) = self.kind.shape();
         self.mask = mask;
@@ -514,6 +533,7 @@ pub fn build_kind(kind: &mut Kind, rows: &mut [DualRow], cx: &Ctx) {
         Kind::BodyLinVel { max_force, target } => d::constraint_linear_velocity(rows, cx, *max_force, *target),
         Kind::LegacyGyro { target, hi, lo, use_current } => d::legacy_gyro(rows, cx, *target, *hi, *lo, *use_current),
         Kind::LinearSpring(c) => d::body_position(rows, cx, c),
+        Kind::AlignAxisToChord(c) => d::align_axis_to_chord(rows, cx, c),
     }
 }
 
@@ -564,18 +584,101 @@ pub fn spring_level(k: f32, d: f32, m: f32) -> u8 {
 // Solver::Force items (JOINT I.14): VectorForce, LineForce (ForceLinear) and Torque
 // (ForceAngular), applied by Studio before the solve
 
+/// RocketPropulsion binary constants (Studio).
+pub const ROCKET_MAX_SPEED_CAP: f32 = 10000.0; // .rdata Studio
+pub const ROCKET_TURN_SCALE: f32 = 1.0 / 19.0; // .rdata Studio
+
 #[derive(Debug, Clone, Copy)]
 pub enum Force {
     /// ForceLinear slot 2 Studio: point in A, point in B, force
     /// (in A's / B's body frame or world, by `frame`), Magnitude, MaxForce,
-    /// bits (0 at COM, 1 LineForce mode, 2 inverse square), bit 0 reaction.
+    ///  bits (0 at COM, 1 LineForce mode, 2 inverse square), bit 0 reaction.
     Linear { p_a: Vec3, p_b: Vec3, force: Vec3, magnitude: f32, max_force: f32, at_com: bool, line: bool, inverse_square: bool, frame: u8, reaction: bool },
     /// ForceAngular slot 2 Studio: τ_A = frame·torque, τ_B = −τ_A.
     Angular { torque: Vec3, frame: u8, reaction: bool },
+    /// RocketPropulsion slot 78 Studio + turn helper Studio.
+    Rocket {
+        p_a: Vec3,
+        rot_a: Mat3,
+        target_offset: Vec3,
+        target_radius: f32,
+        cartoon_factor: f32,
+        max_speed: f32,
+        max_thrust: f32,
+        max_torque: Vec3,
+        turn_p: f32,
+        turn_d: f32,
+        firing: bool,
+    },
+}
+
+/// Evaluates `RBX::Rocket` force + turn torque (`Studio` + `Studio`).
+/// Returns `None` if already within `target_radius` (reached target), else `Some((F, out_torque))`
+/// to add into the root body's `/` accumulator.
+#[allow(clippy::too_many_arguments)]
+pub fn eval_rocket(
+    part_pos: Vec3,
+    r_part: Mat3,
+    v: Vec3,
+    w_part: Vec3,
+    diag_i: Vec3,
+    f_acc: Vec3,
+    tau_acc: Vec3,
+    goal: Vec3,
+    target_radius: f32,
+    cartoon_factor: f32,
+    max_speed: f32,
+    max_thrust: f32,
+    max_torque: Vec3,
+    turn_p: f32,
+    turn_d: f32,
+) -> Option<(Vec3, Vec3)> {
+    let d = goal - part_pos;
+    let dist = d.length();
+    if dist <= target_radius {
+        return None;
+    }
+    let d_hat = if dist > 1e-6 { d / dist } else { Vec3::ZERO };
+    // 2. Cancel gravity + prior accumulated forces on the root body.
+    let f0 = -f_acc;
+    // 3. Thrust sphere solve: |F0 + k·d_hat| = MaxThrust.
+    let s = f0.dot(d_hat);
+    let mt = max_thrust.abs();
+    let disc = mt * mt - f0.length_squared() + s * s;
+    let k = if disc > 0.0 { disc.sqrt() - s } else { 0.0 };
+    let mut f = f0 + d_hat * k;
+    // 4. Quadratic drag.
+    let v_cap = max_speed.clamp(1.0, ROCKET_MAX_SPEED_CAP);
+    f -= v * (v.length() * mt / (v_cap * v_cap));
+    // 5. Per-axis clamp ±MaxThrust.
+    f = Vec3::new(f.x.clamp(-mt, mt), f.y.clamp(-mt, mt), f.z.clamp(-mt, mt));
+    // 6. Aim direction blend.
+    let f_len2 = f.length_squared();
+    let f_hat = if f_len2 <= 1e-6 { Vec3::ZERO } else { f / f_len2.sqrt() };
+    let aim = (d_hat * cartoon_factor + f_hat * (1.0 - cartoon_factor)).normalize_or_zero();
+    // 7. Turn torque (Studio, -Z nose).
+    let rt = r_part.transpose();
+    let a_loc = rt * aim;
+    let tau_acc_loc = rt * tau_acc;
+    let w_loc = rt * w_part;
+    let kp = turn_p * ROCKET_TURN_SCALE;
+    let kd = turn_d * ROCKET_TURN_SCALE;
+    let mut tx = diag_i.x * kp * a_loc.y;
+    let mut ty = -diag_i.y * kp * a_loc.x;
+    if (tx - tau_acc_loc.x).abs() >= max_torque.x * diag_i.x {
+        tx += tau_acc_loc.x;
+    }
+    if (ty - tau_acc_loc.y).abs() >= max_torque.y * diag_i.y {
+        ty += tau_acc_loc.y;
+    }
+    tx -= kd * diag_i.x * w_loc.x;
+    ty -= kd * diag_i.y * w_loc.y;
+    let out_torque = r_part * Vec3::new(tx, ty, tau_acc_loc.z) - tau_acc;
+    Some((f, out_torque))
 }
 
 impl Force {
-    /// (F_A, τ_A, F_B, τ_B) for this tick.
+    /// (F_A, τ_A, F_B, τ_B) for this tick (Studio / Studio).
     pub fn eval(&self, ra: &Rec, pa: &Pose, rb: &Rec, pb: &Pose) -> (Vec3, Vec3, Vec3, Vec3) {
         let frame = |f: u8, x: Vec3| match f {
             0 => pa.rot(x),
@@ -607,12 +710,14 @@ impl Force {
                 let t = frame(fr, torque);
                 (Vec3::ZERO, t, Vec3::ZERO, -t)
             }
+            Force::Rocket { .. } => (Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, Vec3::ZERO),
         }
     }
 
     pub fn reaction(&self) -> bool {
         match *self {
             Force::Linear { reaction, .. } | Force::Angular { reaction, .. } => reaction,
+            Force::Rocket { .. } => false,
         }
     }
 }
@@ -644,6 +749,8 @@ pub struct JointList {
     pub force_inst: Vec<u32>,
     /// Slot-2 level requests of the spring arbiter (§5): (body slot, level).
     pub level_req: Vec<(u32, u8)>,
+    /// RocketPropulsion instances that entered TargetRadius during this frame's ticks.
+    pub reached_rockets: Vec<Ref>,
     force_out: Vec<(u32, Vec3, Vec3)>,
     had_req: bool,
 }
@@ -717,15 +824,21 @@ impl JointList {
         let frame_changed = |old: instance::End, new: instance::End| {
             old.body != new.body || old.pos != new.pos || old.rot != new.rot
         };
-        let wake = wake_for_edit && desc.in_world
-            && (!inst.in_world || frame_changed(inst.a, desc.a) || frame_changed(inst.b, desc.b));
+        let rocket_started = matches!(
+            (&inst.force, &desc.class),
+            (Some(Force::Rocket { firing: false, .. }) | None, instance::Class::RocketPropulsion { firing: true, .. })
+        );
+        let wake = (rocket_started && desc.in_world)
+            || (wake_for_edit && desc.in_world
+                && (!inst.in_world || frame_changed(inst.a, desc.a) || frame_changed(inst.b, desc.b)));
         inst.apply(desc, next_key);
         inst.seen = true;
         if wake { [desc.a.body, desc.b.body] } else { [None; 2] }
     }
 
     fn alloc(&mut self, r: Ref, desc: &Desc) -> u32 {
-        let inst = Inst::new(desc, &mut self.next_key);
+        let mut inst = Inst::new(desc, &mut self.next_key);
+        inst.r = r;
         let i = match self.free.pop() {
             Some(i) => {
                 self.insts[i as usize] = Some(inst);
@@ -842,8 +955,9 @@ impl JointList {
     /// Studio (JOINT I.14 step 2) for every force item whose body A is `due`
     /// this tick (`(phase & (A.level − 1)) == 0`): F, τ into the Solver::Force
     /// accumulator (rustudio's `BodySet::force/torque`, which the free velocity reads
-    /// with dt = L·h), B's reaction on A's tick.
-    pub fn apply_forces(&mut self, bodies: &mut BodySet, islands: &Islands) {
+    /// with dt = L·h), B's reaction on A's tick. RocketPropulsion runs second so it
+    /// sees gravity + all prior accumulated forces on the root body.
+    pub fn apply_forces(&mut self, bodies: &mut BodySet, islands: &Islands, gravity: Vec3) {
         if self.force_inst.is_empty() {
             return;
         }
@@ -860,10 +974,15 @@ impl JointList {
             let su = s as usize;
             (Rec { com: bodies.com[su], ..Default::default() }, Pose { r: bodies.mat[su], p: bodies.pos[su] })
         };
+        let mut rockets: Vec<u32> = Vec::new();
         self.force_out.clear();
         for &ii in &self.force_inst {
             let inst = self.insts[ii as usize].as_ref().unwrap();
             let Some(f) = inst.force else { continue };
+            if matches!(f, Force::Rocket { .. }) {
+                rockets.push(ii);
+                continue;
+            }
             let slot = |h: Option<rp::RigidBodyHandle>| h.map_or(NONE, |h| bodies.slot(h));
             let (sa, sb) = (slot(inst.a.body), slot(inst.b.body));
             // body = the root assembly's solver body; none → nothing
@@ -878,7 +997,7 @@ impl JointList {
                 self.force_out.push((sb, fb, tb));
             }
         }
-        // /: kept until the body's own solve (I.14 step 2: B's reaction on A's
+        //  / : kept until the body's own solve (I.14 step 2: B's reaction on A's
         // tick and cadence, whatever B's level)
         for &(s, f, t) in &self.force_out {
             let s = s as usize;
@@ -891,10 +1010,104 @@ impl JointList {
                 p.t_solver += t;
             }
         }
+        // RocketPropulsion (Studio + Studio): reads gravity + prior accumulated
+        // forces on the root body and adds its force/torque directly into the accumulator.
+        for ii in rockets {
+            let (sa, sb, inst_ref, force) = {
+                let inst = self.insts[ii as usize].as_ref().unwrap();
+                let slot = |h: Option<rp::RigidBodyHandle>| h.map_or(NONE, |h| bodies.slot(h));
+                (slot(inst.a.body), slot(inst.b.body), inst.r, inst.force)
+            };
+            let Some(Force::Rocket {
+                p_a,
+                rot_a,
+                target_offset,
+                target_radius,
+                cartoon_factor,
+                max_speed,
+                max_thrust,
+                max_torque,
+                turn_p,
+                turn_d,
+                firing,
+            }) = force
+            else {
+                continue;
+            };
+            if !firing || sa == NONE {
+                continue;
+            }
+            let su = sa as usize;
+            let isl = bodies.island[su];
+            if bodies.flags[su] & body::flag::DYNAMIC == 0 || isl == NONE || !islands.due[isl as usize] {
+                continue;
+            }
+            let pa = Pose { r: bodies.mat[su], p: bodies.pos[su] };
+            let pb = if sb == NONE {
+                Pose::IDENTITY
+            } else {
+                let sbu = sb as usize;
+                Pose { r: bodies.mat[sbu], p: bodies.pos[sbu] }
+            };
+            let part_pos = pa.point(p_a);
+            let r_part = pa.r * rot_a;
+            let goal = pb.point(target_offset);
+            let im = bodies.inv_mass[su];
+            let mass = if im > 0.0 { 1.0 / im } else { 0.0 };
+            let seed = gravity * mass * bodies.gravity_scale[su];
+            let idx = bodies.handle[su].into_raw_parts().0 as usize;
+            let (fs, ts) = bodies.persist.get(idx).map_or((Vec3::ZERO, Vec3::ZERO), |p| (p.f_solver, p.t_solver));
+            let f_acc = seed + bodies.force[su] + fs;
+            let tau_acc = bodies.torque[su] + ts;
+            let diag_i = match bodies.inertia_body[su] {
+                Some(m) => Vec3::new(m.x_axis.x, m.y_axis.y, m.z_axis.z),
+                None => {
+                    let ii_v = bodies.inv_inertia[su];
+                    Vec3::new(
+                        if ii_v.x > 0.0 { 1.0 / ii_v.x } else { 0.0 },
+                        if ii_v.y > 0.0 { 1.0 / ii_v.y } else { 0.0 },
+                        if ii_v.z > 0.0 { 1.0 / ii_v.z } else { 0.0 },
+                    )
+                }
+            };
+            match eval_rocket(
+                part_pos,
+                r_part,
+                bodies.linvel[su],
+                bodies.angvel[su],
+                diag_i,
+                f_acc,
+                tau_acc,
+                goal,
+                target_radius,
+                cartoon_factor,
+                max_speed,
+                max_thrust,
+                max_torque,
+                turn_p,
+                turn_d,
+            ) {
+                Some((f_out, tau_out)) => {
+                    if let Some(p) = bodies.persist.get_mut(idx) {
+                        p.f_solver += f_out;
+                        p.t_solver += tau_out;
+                    }
+                }
+                None => {
+                    if let Some(Force::Rocket { firing, .. }) = self.insts[ii as usize].as_mut().and_then(|x| x.force.as_mut()) {
+                        *firing = false;
+                    }
+                    if inst_ref.is_some() {
+                        self.reached_rockets.push(inst_ref);
+                    }
+                }
+            }
+        }
     }
 
     /// The rope winches' callback Studio (JOINT I.7 [J2]) for every active Winch
-    /// connector whose island is solved this tick, with dt = h (lab J3).
+    /// connector whose island is solved this tick, with dt = h (lab J3); also steps
+    /// BodyGyro (Studio) and RotateP (Studio).
     pub fn winch_callbacks(&mut self, bodies: &BodySet, islands: &Islands, h: f32) {
         for k in 0..self.conn.len() {
             let (ii, ci) = self.conn[k];
@@ -906,9 +1119,19 @@ impl JointList {
                 continue;
             }
             if let Some(inst) = self.insts[ii as usize].as_mut() {
+                if ci == 2 {
+                    if let Some(rp) = inst.rotate_p.as_mut() {
+                        const ROTATEP_MAX_STEP: f32 = 0.01;
+                        let delta = (rp.target_angle - rp.current_angle).clamp(-ROTATEP_MAX_STEP, ROTATEP_MAX_STEP);
+                        rp.current_angle += delta;
+                        if let Kind::Perp2Axes(p) = &mut inst.conns[2].kind {
+                            p.axis_a = Quat::from_axis_angle(rp.axis_z, rp.current_angle) * rp.axis_y;
+                        }
+                    }
+                }
                 match &mut inst.conns[ci as usize].kind {
                     Kind::Winch(w) => dual_rows::winch_step(w, h),
-                    // [J3] BodyGyro's slot 78, on the body's own solve tick: the
+                    // [J3] BodyGyro's slot 78 (Studio), on the body's own solve tick: the
                     // part's pose / ω at the step start and the diagonal of the body's inertia
                     Kind::BodyAngVel(c) if c.gyro.is_some() && self.a[k] != NONE => {
                         let s = self.a[k] as usize;
@@ -1045,7 +1268,8 @@ impl JointList {
             rows.copy_from_slice(&rows_buf[..n]);
             state.push((j as u32, kind));
             let mask = if jcfg.no_block { 0 } else { conn.mask };
-            batch.commit(conn.kind.ctype(), conn.key, [la, lb], n as u8, mask, conn.floor, ConnSrc::Joint(j as u32));
+            let floor = conn.kind.floor(conn.floor, cfg.dt);
+            batch.commit(conn.kind.ctype(), conn.key, [la, lb], n as u8, mask, floor, ConnSrc::Joint(j as u32));
         }
         // Studio per group (lower, then higher index), then per sim body its own
         // accumulator and Studio (sqrt of each positive sum): body += Σ col².

@@ -181,9 +181,29 @@ impl<'a> Matchmaker<'a> {
         if v.get("CanCollaborate").and_then(|b| b.as_bool()) == Some(true) {
             Ok(())
         } else {
-            Err(NetError::CannotCollaborate(
-                v.get("Error").and_then(|e| e.as_str()).unwrap_or("unknown").to_string(),
-            ))
+            let code = v
+                .get("Error")
+                .or_else(|| v.get("canCollaborateError"))
+                .or_else(|| v.get("CanCollaborateError"))
+                .or_else(|| v.get("error"))
+                .or_else(|| v.get("reason"))
+                .and_then(|e| e.as_str())
+                .unwrap_or("unknown");
+            let reason = match code {
+                "NotAgeVerified" => "Account age verification is required to collaborate on this experience (NotAgeVerified)".to_string(),
+                "OutsideAgeBucket" | "OutsideOwnerAgeBucket" | "OutsideAgeBucketTcPc" => {
+                    format!("Account age restrictions prevent Team Create collaboration on this experience ({code})")
+                }
+                "TooManyCollaborators" => "This Team Create session has reached its maximum number of active collaborators (TooManyCollaborators)".to_string(),
+                "PCBlock" => "Parental controls block Team Create collaboration on this account (PCBlock)".to_string(),
+                "NotAuthorized" => "This account does not have edit permission for this experience (NotAuthorized)".to_string(),
+                "AgeVerificationCountryBlocked" => "Age verification restrictions in your region block collaboration (AgeVerificationCountryBlocked)".to_string(),
+                "OtherCollaboratorSettingsPreventTrust" | "OtherUserCannotCollaborate" => {
+                    format!("Collaborator privacy or trust settings prevented joining ({code})")
+                }
+                other => format!("This account cannot collaborate on this universe ({other})"),
+            };
+            Err(NetError::CannotCollaborate(reason))
         }
     }
 

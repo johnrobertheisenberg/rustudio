@@ -2,6 +2,7 @@
 #include "luacode.h"
 
 #include "Luau/Compiler.h"
+#include "Luau/Parser.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -62,4 +63,27 @@ void luau_set_compile_constant_vectord(lua_CompileConstant* constant, double x, 
 void luau_set_compile_constant_string(lua_CompileConstant* constant, const char* s, size_t l)
 {
     Luau::setCompileConstantString(constant, s, l);
+}
+
+void luau_parse_errors(const char* source, size_t size, lua_ParseErrorCallback cb, void* userdata)
+{
+    if (!cb || !source)
+        return;
+
+    Luau::Allocator allocator;
+    Luau::AstNameTable names(allocator);
+    Luau::ParseOptions opts;
+    Luau::ParseResult result = Luau::Parser::parse(source, size, names, allocator, opts);
+
+    for (const Luau::ParseError& err : result.errors)
+    {
+        const Luau::Location& loc = err.getLocation();
+        lua_ParseErrorItem item;
+        item.beginLine = loc.begin.line + 1;
+        item.beginColumn = loc.begin.column + 1;
+        item.endLine = loc.end.line + 1;
+        item.endColumn = loc.end.column + 1;
+        item.message = err.what();
+        cb(userdata, &item);
+    }
 }

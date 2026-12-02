@@ -172,16 +172,16 @@ impl PluginVm {
     /// chain can lose the Plugin ancestor during that transfer.  `code` is
     /// collected from the transferred tree before execution and is therefore
     /// the stable ownership relation for every Script and ModuleScript.
-pub fn plugin_root_for_script(&self, script: Ref) -> Option<Ref> {
-    self.plugins
-        .iter()
-        .find(|plugin| {
-            plugin.code.contains(&script)
-                || plugin.scripts.contains(&script)
-                || plugin.later.contains(&script)
-        })
-        .map(|plugin| plugin.root)
-}
+    pub fn plugin_root_for_script(&self, script: Ref) -> Option<Ref> {
+        self.plugins
+            .iter()
+            .find(|plugin| {
+                plugin.code.contains(&script)
+                    || plugin.scripts.contains(&script)
+                    || plugin.later.contains(&script)
+            })
+            .map(|plugin| plugin.root)
+    }
 }
 
 pub fn vm(lua: &Lua) -> Option<mlua::AppDataRefMut<'_, PluginVm>> {
@@ -199,32 +199,26 @@ pub fn install(lua: &Lua) {
 pub fn plugin_root_of(lua: &Lua, r: Ref) -> Option<Ref> {
     let roots: Vec<Ref> = {
         let app = lua.app_data_ref::<PluginVm>()?;
-
         if let Some(root) = app.plugin_root_for_script(r) {
             return Some(root);
         }
-
         app.plugins.iter().map(|plugin| plugin.root).collect()
     };
-
     if roots.is_empty() {
         return None;
     }
-
-    let world = world(lua).ok()?;
-    let document = world.d();
-    let mut current = r;
-
-    while let Some(instance) = document.dom.get_by_ref(current) {
-        if roots.contains(&current) {
-            return Some(current);
+    let w = world(lua).ok()?;
+    let d = w.d();
+    let mut cur = r;
+    while let Some(i) = d.dom.get_by_ref(cur) {
+        if roots.contains(&cur) {
+            return Some(cur);
         }
-
-        current = instance.parent();
+        cur = i.parent();
     }
-
     None
 }
+
 /// The runtime's compile hook: a Script / LocalScript inside a loaded
 /// plugin also gets the `plugin` global (ModuleScripts don't: measured).
 pub fn script_env(lua: &Lua, r: Ref, env: &Table) -> mlua::Result<()> {

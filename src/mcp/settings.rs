@@ -133,7 +133,9 @@ impl Groups {
 pub struct McpSettings {
     pub enabled: bool,
     pub port: u16,
-    /// Calls must carry `Authorization: Bearer <token>`.
+    /// Stable per-browser session id used for the Web MCP relay URL (`/__mcp/<session_id>`).
+    pub session_id: String,
+    /// Calls must carry `Authorization: Bearer <token>` (or OAuth 2.1 on Web).
     pub require_token: bool,
     pub token: String,
     pub groups: Groups,
@@ -145,6 +147,7 @@ impl Default for McpSettings {
         McpSettings {
             enabled: false,
             port: DEFAULT_PORT,
+            session_id: String::new(),
             require_token: true,
             token: String::new(),
             groups: Groups::default(),
@@ -153,18 +156,29 @@ impl Default for McpSettings {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+const WEB_STORAGE_KEY: &str = "rustudio.mcp.settings.v1";
+
 /// The settings file, when this run keeps settings.
 pub fn path() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("RUSTUDIO_MCP_SETTINGS") {
-        return Some(PathBuf::from(p));
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if let Some(p) = std::env::var_os("RUSTUDIO_MCP_SETTINGS") {
+            return Some(PathBuf::from(p));
+        }
+        Some(dirs::config_dir()?.join("rustudio").join("mcp.json"))
     }
-    Some(dirs::config_dir()?.join("rustudio").join("mcp.json"))
+    #[cfg(target_arch = "wasm32")]
+    {
+        None
+    }
 }
 
 impl McpSettings {
-    /// The saved settings (defaults when there are none), with a token made
-    /// if there wasn't one.
+    /// The saved settings (defaults when there are none), with a token (and
+    /// web session id) made if there wasn't one.
     pub fn load(file: Option<&std::path::Path>) -> McpSettings {
+        #[cfg(not(target_arch = "wasm32"))]
         let mut s = file
             .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|t| match serde_json::from_str::<McpSettings>(&t) {
@@ -175,12 +189,27 @@ impl McpSettings {
                 }
             })
             .unwrap_or_default();
+
+        #[cfg(target_arch = "wasm32")]
+        let mut s = {
+            let _ = file;
+            web_sys::window()
+                .and_then(|w| w.local_storage().ok().flatten())
+                .and_then(|st| st.get_item(WEB_STORAGE_KEY).ok().flatten())
+                .and_then(|t| serde_json::from_str::<McpSettings>(&t).ok())
+                .unwrap_or_default()
+        };
+
         if s.token.len() < 16 {
             s.token = new_token();
+        }
+        if s.session_id.len() < 12 {
+            s.session_id = new_session_id();
         }
         s
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn save(&self, file: &std::path::Path) -> Result<(), String> {
         if let Some(dir) = file.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -195,24 +224,65 @@ impl McpSettings {
         }
         std::fs::rename(&tmp, file).map_err(|e| format!("{}: {e}", file.display()))
     }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn save_web(&self) -> Result<(), String> {
+        let text = serde_json::to_string(self).map_err(|e| e.to_string())?;
+        let storage = web_sys::window()
+            .and_then(|w| w.local_storage().ok().flatten())
+            .ok_or_else(|| "browser localStorage unavailable".to_string())?;
+        storage
+            .set_item(WEB_STORAGE_KEY, &text)
+            .map_err(|e| format!("localStorage write failed: {e:?}"))
+    }
 }
 
-/// 32 hex digits from the system's random source (a hash of the time and
-/// process where there is none).
-pub fn new_token() -> String {
-    use std::io::Read;
-    let mut bytes = [0u8; 16];
-    let random = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes)).is_ok();
-    if !random {
-        use sha2::Digest;
-        let seed = format!(
-            "{:?}{}{:p}",
-            std::time::SystemTime::now(),
-            std::process::id(),
-            &bytes as *const _
-        );
-        bytes.copy_from_slice(&sha2::Sha256::digest(seed.as_bytes())[..16]);
+fn fill_random(bytes: &mut [u8]) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let ok = web_sys::window()
+            .and_then(|w| w.crypto().ok())
+            .and_then(|c| c.get_random_values_with_u8_array(bytes).ok())
+            .is_some();
+        if !ok {
+            for b in bytes.iter_mut() {
+                *b = (js_sys::Math::random() * 256.0) as u8;
+            }
+        }
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use std::io::Read;
+        let random = std::fs::File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(bytes))
+            .is_ok();
+        if !random {
+            use sha2::Digest;
+            let seed = format!(
+                "{:?}{}{:p}",
+                std::time::SystemTime::now(),
+                std::process::id(),
+                bytes.as_ptr()
+            );
+            let digest = sha2::Sha256::digest(seed.as_bytes());
+            for (dst, src) in bytes.iter_mut().zip(digest.iter().cycle()) {
+                *dst = *src;
+            }
+        }
+    }
+}
+
+/// 32 hex digits from the system's random source.
+pub fn new_token() -> String {
+    let mut bytes = [0u8; 16];
+    fill_random(&mut bytes);
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// 16 hex digits for the Web MCP relay session URL.
+pub fn new_session_id() -> String {
+    let mut bytes = [0u8; 8];
+    fill_random(&mut bytes);
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 

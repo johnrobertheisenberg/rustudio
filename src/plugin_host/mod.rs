@@ -557,7 +557,7 @@ impl PluginHost {
         serde_json::Value::Array(out)
     }
 
-    /// Loads every bundled RusTudio Luau plugin in `dir` that isn't disabled in
+    /// Loads every bundled Rustudio Luau plugin in `dir` that isn't disabled in
     /// the Built-in Suite preferences.
     pub fn load_bundled_dir(&mut self, dir: &std::path::Path) -> Vec<Result<PluginId, String>> {
         match source::bundled_dir_order(dir) {
@@ -577,7 +577,7 @@ impl PluginHost {
         }
     }
 
-    /// Loads RusTudio's bundled Luau plugin suite from `rustudio_suite_plugins_dir()`
+    /// Loads Rustudio's bundled Luau plugin suite from `rustudio_suite_plugins_dir()`
     /// if the directory exists.
     pub fn load_bundled_suite(&mut self) -> Vec<Result<PluginId, String>> {
         if !self.enabled {

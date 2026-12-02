@@ -2262,6 +2262,26 @@ impl Editor {
                             .size(11.5)
                             .color(theme::TEXT_DIM),
                         );
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+                        let mut collab_editing = self.studio_data_collab_editing_enabled();
+                        if ui
+                            .checkbox(
+                                &mut collab_editing,
+                                RichText::new("Enable Collaborative Editing (Script Drafts)")
+                                    .size(12.5)
+                                    .color(theme::TEXT),
+                            )
+                            .changed()
+                        {
+                            self.set_studio_data_collab_editing_enabled(collab_editing);
+                        }
+                        ui.label(
+                            RichText::new("When enabled, script edits stay as private drafts until committed. Turn off for real-time Live Scripting (Roblox Studio default).")
+                                .size(11.0)
+                                .color(theme::TEXT_DIM),
+                        );
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
                             if ui

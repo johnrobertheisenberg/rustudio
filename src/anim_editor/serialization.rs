@@ -1,8 +1,8 @@
-//! Studio-matched bidirectional serialization for RusTudio's native
+//! Studio-matched bidirectional serialization for Rustudio's native
 //! `AnimationClipEditor`:
 //! - `KeyframeSequence` <-> `AnimationData`
 //! - `CurveAnimation` <-> `AnimationData` (binary `ValuesAndTimes` wire format
-//!   100% compatible with Roblox Studio & RusTudio's runtime `Animator`)
+//!   100% compatible with Roblox Studio & Rustudio's runtime `Animator`)
 //! - FBX animation import via `rustudio_core::fbx_anim`
 //! - `.rbxm` / `.rbxmx` animation clip export and import via `rbx_binary` / `rbx_xml`
 

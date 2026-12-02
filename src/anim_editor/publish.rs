@@ -1,4 +1,4 @@
-//! Publish-to-Roblox backend for RusTudio's native Animation Editor.
+//! Publish-to-Roblox backend for Rustudio's native Animation Editor.
 //!
 //! Uploads serialized `KeyframeSequence` / `CurveAnimation` `.rbxm` clips to
 //! Roblox via `CloudApi::upload_asset_ex` (`assetType: "Animation"`,

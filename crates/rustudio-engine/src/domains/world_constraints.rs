@@ -65,10 +65,10 @@ fn could_act(d: &Document, r: Ref, class: &str) -> bool {
     if !on || !in_workspace(d, r) {
         return false;
     }
-    let ends: Vec<Option<Ref>> = if class == "WeldConstraint" || class == "NoCollisionConstraint" {
+    let ends: Vec<Option<Ref>> = if class == "WeldConstraint" {
         vec![refp(d, r, "Part0"), refp(d, r, "Part1")]
     } else {
-        let p = |k: &str| refp(d, r, k).and_then(|a| d.dom.get_by_ref(a)).map(|a| a.parent()).filter(|p| is_part(d, *p));
+        let p = |k: &str| refp(d, r, k).and_then(|a| rustudio_core::body::attachment_part(d, a));
         if one_attachment(d, r, class) {
             vec![p("Attachment0")]
         } else {
@@ -88,6 +88,13 @@ fn active(lua: &Lua, r: Ref, class: &str) -> mlua::Result<bool> {
     let d = w.d();
     if !could_act(d, r, class) {
         return Ok(false);
+    }
+    if w.mode == RunMode::Edit {
+        // Studio Section 4 oracle: in Edit mode, rigid constraints are Active
+        // immediately while non-rigid mechanical/mover constraints remain false.
+        let rigid_in_edit = matches!(class, "WeldConstraint" | "RigidConstraint")
+            || (class == "AnimationConstraint" && boolp(d, r, "IsKinematic", false));
+        return Ok(rigid_in_edit);
     }
     Ok(SEEN.with(|s| {
         let mut s = s.borrow_mut();
@@ -276,7 +283,7 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
                 Err(rt_err("Querying applied forces is not currently supported."))
             }
         }
-        "GetConstraints" if class == "Attachment" => {
+        "GetConstraints" if doc::is_a(class, "Attachment") => {
             let found = {
                 let w = world(lua).ok()?;
                 let d = w.d();
@@ -293,12 +300,14 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
             };
             list(lua, found).map(Value::Table).and_then(one)
         }
-        "SetAxis" | "SetSecondaryAxis" if class == "Attachment" => (|| {
+        "SetAxis" | "SetSecondaryAxis" if doc::is_a(class, "Attachment") => (|| {
             let v = vec3_arg(args, 1)?;
-            let old = xf(world(lua)?.d(), this, "CFrame").map(|x| x.rot).unwrap_or(Mat3::IDENTITY);
-            let new = if name == "SetAxis" { with_axis(old, v) } else { with_secondary(old, v) };
+            let cur = xf(world(lua)?.d(), this, "CFrame")
+                .unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
+            let new = if name == "SetAxis" { with_axis(cur.rot, v) } else { with_secondary(cur.rot, v) };
             if let Some(rot) = new {
-                set_rot(lua, this, rot)?;
+                let key = if name == "SetAxis" { "Axis" } else { "SecondaryAxis" };
+                store_attachment_cframe(lua, this, key, Xform { pos: cur.pos, rot })?;
             }
             none()
         })(),
@@ -340,6 +349,11 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
 }
 
 pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option<Value>> {
+    // NoCollisionConstraint has no Active property in Studio (Section 4 oracle).
+    if class == "NoCollisionConstraint" && key == "Active" {
+        let full = world(lua)?.full_name(r);
+        return Err(rt_err(format!("Active is not a valid member of NoCollisionConstraint \"{full}\"")));
+    }
     // WeldConstraint isn't a Constraint, but its Active works the same way
     // (Studio: false until simulated, false with both parts anchored).
     if class == "WeldConstraint" && key == "Active" {

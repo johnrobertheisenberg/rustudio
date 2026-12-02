@@ -1,6 +1,6 @@
-# RusTudio Built-in Plugin Suite (`plugins/`)
+# Rustudio Built-in Plugin Suite (`plugins/`)
 
-Drop lightweight Luau/Vide built-in plugins here to run them directly inside RusTudio's `PluginHost` (at `BuiltInPlugin` security level, zero React-Lua / DeveloperFramework overhead).
+Drop lightweight Luau/Vide built-in plugins here to run them directly inside Rustudio's `PluginHost` (at `BuiltInPlugin` security level, zero React-Lua / DeveloperFramework overhead).
 
 ## Folder layout
 

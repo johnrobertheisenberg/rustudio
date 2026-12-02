@@ -34,6 +34,8 @@ enum Show {
     PluginTip,
     PluginPopup,
     Shortcuts,
+    /// RUSTUDIO_UI_SHOTS=script_editor: upgraded script editor showcase.
+    ScriptDemo(&'static str),
 }
 
 pub struct UiShots {
@@ -119,6 +121,17 @@ impl UiShots {
         if std::env::var("RUSTUDIO_UI_SHOTS").as_deref() == Ok("output") {
             let _ = std::fs::create_dir_all(&dir);
             let shots = vec![("output-run-ts".to_string(), Show::OutputRun)];
+            return UiShots { dir, shots, i: 0, t: 0, queue: Vec::new(), asked: false, rects: Default::default(), view_baseline: None, done: false };
+        }
+        // RUSTUDIO_UI_SHOTS=script_editor: upgraded script editor showcase.
+        if std::env::var("RUSTUDIO_UI_SHOTS").as_deref() == Ok("script_editor") {
+            let _ = std::fs::create_dir_all(&dir);
+            let shots = vec![
+                ("script-analysis".to_string(), Show::ScriptDemo("analysis")),
+                ("script-find-replace".to_string(), Show::ScriptDemo("find")),
+                ("script-global-find".to_string(), Show::ScriptDemo("global_find")),
+                ("script-split".to_string(), Show::ScriptDemo("split")),
+            ];
             return UiShots { dir, shots, i: 0, t: 0, queue: Vec::new(), asked: false, rects: Default::default(), view_baseline: None, done: false };
         }
         let mut shots: Vec<(String, Show)> = RibbonTab::ALL
@@ -390,6 +403,137 @@ impl Editor {
                     s.queue.push(Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
                     // Off the item, so nothing shows as hovered.
                     s.queue.push(Event::PointerMoved(Pos2::new(p.x + 2.0, p.y)));
+                }
+            }
+            (0, Show::ScriptDemo(which)) => {
+                let sss = self
+                    .game
+                    .doc
+                    .find_child(self.game.doc.dom.root_ref(), "ServerScriptService")
+                    .unwrap_or_else(|| self.game.doc.dom.root_ref());
+                let main_ref = self
+                    .game
+                    .doc
+                    .dom
+                    .descendants()
+                    .find(|i| i.class.as_str() == "Script" && i.name == "WeatherController")
+                    .map(|i| i.referent())
+                    .unwrap_or_else(|| {
+                        let sample = concat!(
+                            "if not game:IsLoaded() then\n",
+                            "\tgame.Loaded:Wait()\n",
+                            "end\n\n",
+                            "local ReplicatedStorage = game:GetService(\"ReplicatedStorage\")\n",
+                            "local Players = game:GetService(\"Players\")\n",
+                            "local TweenService = game:GetService(\"TweenService\")\n\n",
+                            "local Player = Players.LocalPlayer\n",
+                            "local Weather = require(ReplicatedStorage.Modules.Weather)\n\n",
+                            "local ACTOR_THREADS = 5\n",
+                            "local Threads = {} :: {Actor}\n",
+                            "local Raining = false\n\n",
+                            "local function StartRain(Settings)\n",
+                            "\tRaining = true\n",
+                            "\tTweenService:Create(workspace.Terrain.Clouds, TweenInfo.new(2), {\n",
+                            "\t\tCover = 0.85,\n",
+                            "\t}):Play()\n\n",
+                            "\tworkspace.DefaultAmbience:Stop()\n",
+                            "\tworkspace.RainStart:Play()\n",
+                            "\tlocal DistributedSettings = table.clone(Settings or Weather.defaults)\n",
+                            "\tif DistributedSettings.RainDensity then\n",
+                            "\t\tDistributedSettings.RainDensity /= ACTOR_THREADS\n",
+                            "\tend\n",
+                            "\tfor Index, Actor in pairs(Threads) do\n",
+                            "\t\tActor:SendMessage(\"StartRain\", Index == 1, DistributedSettings)\n",
+                            "\tend\n",
+                            "end\n\n",
+                            "local function EndRain()\n",
+                            "\tRaining = false\n",
+                            "\tworkspace.DefaultAmbience:Play()\n",
+                            "\tUnknownWeatherHelper(Raining)\n",
+                            "end\n\n",
+                            "for Index = 1, ACTOR_THREADS do\n",
+                            "\tlocal Actor = script.Main:Clone()\n",
+                            "\tActor.Name = \"Thread\" .. Index\n",
+                            "\ttable.insert(Threads, Actor)\n",
+                            "end\n",
+                            "StartRain(nil)\n",
+                            "EndRain()\n",
+                        );
+                        self.game.doc.insert(
+                            sss,
+                            rbx_dom_weak::InstanceBuilder::new("Script")
+                                .with_name("WeatherController")
+                                .with_property("Source", sample.to_string()),
+                        )
+                    });
+                let helper_ref = self
+                    .game
+                    .doc
+                    .dom
+                    .descendants()
+                    .find(|i| i.class.as_str() == "ModuleScript" && i.name == "RainEffects")
+                    .map(|i| i.referent())
+                    .unwrap_or_else(|| {
+                        let helper_src = concat!(
+                            "local RainEffects = {}\n\n",
+                            "function RainEffects.SetIntensity(level: number)\n",
+                            "\tlocal clamped = math.clamp(level, 0, 1)\n",
+                            "\tprint(\"Rain intensity:\", clamped)\n",
+                            "end\n\n",
+                            "function RainEffects.ClearRain()\n",
+                            "\tRainEffects.SetIntensity(0)\n",
+                            "end\n\n",
+                            "return RainEffects\n",
+                        );
+                        self.game.doc.insert(
+                            sss,
+                            rbx_dom_weak::InstanceBuilder::new("ModuleScript")
+                                .with_name("RainEffects")
+                                .with_property("Source", helper_src.to_string()),
+                        )
+                    });
+                self.game.doc.mark_saved_at(self.game.doc.revision);
+                self.open_script.push(main_ref);
+                if *which == "split" {
+                    self.open_script.push(helper_ref);
+                }
+            }
+            (3, Show::ScriptDemo(which)) => {
+                if let Some(main_ref) = self
+                    .game
+                    .doc
+                    .dom
+                    .descendants()
+                    .find(|i| i.class.as_str() == "Script" && i.name == "WeatherController")
+                    .map(|i| i.referent())
+                {
+                    if let Some(buf) = self.scripts.bufs.get_mut(&main_ref) {
+                        buf.show_diags = *which == "analysis";
+                        buf.find.open = *which == "find";
+                        buf.find.show_replace = *which == "find";
+                        if *which == "find" {
+                            buf.find.query = "Rain".into();
+                            buf.find.replace_with = "Storm".into();
+                        }
+                        buf.last_cursor = (18, 2);
+                    }
+                    self.scripts.global_find.open = *which == "global_find";
+                    if *which == "global_find" {
+                        self.scripts.global_find.query = "Rain".into();
+                        self.scripts.global_find.last_query_key.clear();
+                    }
+                    if *which == "split" {
+                        if let Some(helper_ref) = self
+                            .game
+                            .doc
+                            .dom
+                            .descendants()
+                            .find(|i| i.class.as_str() == "ModuleScript" && i.name == "RainEffects")
+                            .map(|i| i.referent())
+                        {
+                            self.scripts.split_requested = Some(helper_ref);
+                        }
+                    }
                 }
             }
             (8, show) if !s.asked && !matches!(show, Show::OutputRun) => {

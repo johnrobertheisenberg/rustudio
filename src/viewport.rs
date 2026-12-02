@@ -20,6 +20,13 @@ pub const AXIS_COLORS: [Color32; 3] = [
 ];
 const HOVER_COLOR: Color32 = Color32::from_rgb(255, 214, 92);
 
+fn selection_sig(sel: &[Ref]) -> (usize, u64) {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    sel.hash(&mut h);
+    (sel.len(), h.finish())
+}
+
 /// A gizmo handle: which axis, which end, which tool.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Handle {
@@ -111,7 +118,7 @@ fn dist_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
 /// World-space targets stay valid across mouse movements and camera changes.
 #[derive(Default)]
 pub(crate) struct MarqueeCentres {
-    key: Option<(u64, u64)>,
+    key: Option<(u64, u64, bool)>,
     targets: Vec<(Ref, Vec3)>,
 }
 
@@ -121,13 +128,96 @@ pub(crate) struct HoverPick {
     hit: Option<Ref>,
 }
 
-/// Visible Attachments (`Attachment.Visible`) under Workspace, cached by
-/// document revision: each draws its green sphere every frame, but the walk
-/// that finds them runs only when the document changes.
+/// A pickable 3D adornment marker drawn in the current frame (Attachment,
+/// Bone, Constraint, or Weld link), tested in `Editor::pick`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum AdornPick {
+    Sphere { r: Ref, center: Vec3, radius: f32, always_on_top: bool },
+    Segment { r: Ref, a: Vec3, b: Vec3, radius: f32, always_on_top: bool },
+}
+
+impl AdornPick {
+    fn target(self) -> Ref {
+        match self {
+            AdornPick::Sphere { r, .. } | AdornPick::Segment { r, .. } => r,
+        }
+    }
+
+    fn always_on_top(self) -> bool {
+        match self {
+            AdornPick::Sphere { always_on_top, .. } | AdornPick::Segment { always_on_top, .. } => always_on_top,
+        }
+    }
+
+    fn ray_hit(self, ray: &rustudio_core::math::Ray) -> Option<f32> {
+        match self {
+            AdornPick::Sphere { center, radius, .. } => {
+                let oc = center - ray.origin;
+                let along = oc.dot(ray.dir);
+                if along < 0.0 {
+                    return None;
+                }
+                let scale = (along * 0.014).clamp(1.0, 3.0);
+                let r = radius * scale;
+                let dist_sq = oc.length_squared() - along * along;
+                if dist_sq <= r * r {
+                    Some((along - (r * r - dist_sq).max(0.0).sqrt()).max(0.0))
+                } else {
+                    None
+                }
+            }
+            AdornPick::Segment { a, b, radius, .. } => {
+                let u = ray.dir;
+                let v = b - a;
+                let w0 = ray.origin - a;
+                let c = v.dot(v);
+                let (t, s) = if c < 1e-8 {
+                    ((-w0.dot(u)).max(0.0), 0.0)
+                } else {
+                    let b_uv = u.dot(v);
+                    let d_uw = u.dot(w0);
+                    let e_vw = v.dot(w0);
+                    let denom = c - b_uv * b_uv;
+                    let (mut t, mut s) = if denom.abs() > 1e-6 {
+                        ((b_uv * e_vw - c * d_uw) / denom, (e_vw - b_uv * d_uw) / denom)
+                    } else {
+                        (0.0, (e_vw / c).clamp(0.0, 1.0))
+                    };
+                    if s < 0.0 {
+                        s = 0.0;
+                        t = (-d_uw).max(0.0);
+                    } else if s > 1.0 {
+                        s = 1.0;
+                        t = (b_uv - d_uw).max(0.0);
+                    } else if t < 0.0 {
+                        t = 0.0;
+                        s = (e_vw / c).clamp(0.0, 1.0);
+                    }
+                    (t, s)
+                };
+                if t < 0.0 {
+                    return None;
+                }
+                let p_ray = ray.origin + u * t;
+                let p_seg = a + v * s;
+                let scale = (t * 0.014).clamp(1.0, 3.0);
+                let r = radius * scale;
+                ((p_ray - p_seg).length_squared() <= r * r).then_some(t)
+            }
+        }
+    }
+}
+
+/// Workspace attachments, bones, constraints, and rigid welds cached by
+/// document revision so `collect_attachment_gizmos` walks the DOM only on edits.
 #[derive(Default)]
 pub(crate) struct VisibleAttachments {
     key: Option<(u64, u64)>,
-    refs: Vec<Ref>,
+    visible_attachments: Vec<Ref>,
+    all_attachments: Vec<Ref>,
+    bones: Vec<Ref>,
+    constraints: Vec<Ref>,
+    welds: Vec<Ref>,
 }
 
 #[derive(PartialEq)]
@@ -138,6 +228,9 @@ struct HoverKey {
     point: Pos2,
     view_proj: Mat4,
     raw: bool,
+    show_welds: bool,
+    show_constraint_details: bool,
+    draw_constraints_on_top: bool,
 }
 
 impl Editor {
@@ -170,50 +263,79 @@ impl Editor {
 
     /// Distance along a ray to the nearest visible part (locked ones count).
     pub fn ray_distance(&self, ray: &rustudio_core::math::Ray) -> Option<f32> {
-        self.game.scene
-            .parts
-            .iter()
-            .zip(&self.game.scene.bounds)
-            .filter(|(sp, b)| {
-                let oc = b.truncate() - ray.origin;
-                let along = oc.dot(ray.dir);
-                sp.draw.alpha > 0.02
-                    && oc.length_squared() - along * along <= b.w * b.w
-                    && along >= -b.w
-            })
-            .filter_map(|(sp, _)| ray.hit_obb(&sp.xf, sp.size))
-            .filter(|t| *t > 0.0)
-            .min_by(f32::total_cmp)
+        let mut best = f32::INFINITY;
+        self.game.scene.raycast_candidates(ray.origin, ray.dir, best, |_idx, sp, max_t| {
+            if sp.draw.alpha <= 0.02 {
+                return max_t;
+            }
+            if let Some(t) = ray.hit_obb(&sp.xf, sp.size) {
+                if t > 0.0 && t < max_t {
+                    best = t;
+                    return t;
+                }
+            }
+            max_t
+        });
+        best.is_finite().then_some(best)
+    }
+
+    /// Closest hit among currently drawn 3D adornment markers matching `filter`.
+    /// Returns `(ray_t, always_on_top, target_ref)`.
+    fn pick_adorn(&self, ray: &rustudio_core::math::Ray, filter: impl Fn(Ref) -> bool) -> Option<(f32, bool, Ref)> {
+        let mut best_top: Option<(f32, Ref)> = None;
+        let mut best_depth: Option<(f32, Ref)> = None;
+        for &marker in &self.adorn_picks {
+            let r = marker.target();
+            if !filter(r) {
+                continue;
+            }
+            let Some(t) = marker.ray_hit(ray) else {
+                continue;
+            };
+            let slot = if marker.always_on_top() { &mut best_top } else { &mut best_depth };
+            if slot.is_none_or(|(bt, _)| t < bt) {
+                *slot = Some((t, r));
+            }
+        }
+        if let Some((t, r)) = best_top {
+            Some((t, true, r))
+        } else {
+            best_depth.map(|(t, r)| (t, false, r))
+        }
     }
 
     pub fn pick(&self, rect: Rect, p: Pos2, raw: bool) -> Option<Ref> {
         let _p = rustudio_core::bench::scope("viewport_pick");
         let ray = self.game.cam.ray(rect, p);
+        let adorn = self.pick_adorn(&ray, |_| true);
         let mut best: Option<(f32, Ref)> = None;
         let mut invisible_host: Option<(f32, Ref)> = None;
-        for (sp, b) in self.game.scene.parts.iter().zip(&self.game.scene.bounds) {
-            // Cheap bounding-sphere test first.
-            let oc = b.truncate() - ray.origin;
-            let along = oc.dot(ray.dir);
-            if oc.length_squared() - along * along > b.w * b.w || along < -b.w {
-                continue;
-            }
+        self.game.scene.raycast_candidates(ray.origin, ray.dir, f32::INFINITY, |_idx, sp, max_t| {
             if sp.locked {
-                continue;
+                return max_t;
             }
             if let Some(t) = ray.hit_obb(&sp.xf, sp.size) {
                 // Invisible FX volumes are editor targets, independent of physics.
                 // Prefer ordinary visible geometry so a large volume cannot
                 // intercept every click on the scene inside it.
-                let target = if sp.draw.alpha < 0.02 {
-                    if !rustudio_render::effects::is_emitter_host(&self.game.doc, sp.r) { continue; }
-                    &mut invisible_host
-                } else {
-                    &mut best
-                };
-                if target.is_none_or(|(bt, _)| t < bt) {
-                    *target = Some((t, sp.r));
+                if sp.draw.alpha < 0.02 {
+                    if rustudio_render::effects::is_emitter_host(&self.game.doc, sp.r)
+                        && invisible_host.is_none_or(|(bt, _)| t < bt)
+                    {
+                        invisible_host = Some((t, sp.r));
+                    }
+                    return max_t;
                 }
+                if t < max_t && best.is_none_or(|(bt, _)| t < bt) {
+                    best = Some((t, sp.r));
+                    return t;
+                }
+            }
+            max_t
+        });
+        if let Some((at, on_top, ar)) = adorn {
+            if on_top || best.is_none_or(|(bt, _)| at < bt) {
+                return Some(ar);
             }
         }
         let r = best.or(invisible_host)?.1;
@@ -228,6 +350,9 @@ impl Editor {
             point,
             view_proj: self.game.cam.view_proj(rect),
             raw,
+            show_welds: self.show_welds,
+            show_constraint_details: self.show_constraint_details,
+            draw_constraints_on_top: self.draw_constraints_on_top,
         };
         if self.game.is_playing() || self.hover_pick.key.as_ref() != Some(&key) {
             self.hover_pick = HoverPick { key: Some(key), hit: self.pick(rect, point, raw) };
@@ -238,9 +363,14 @@ impl Editor {
     fn sync_hover_refs(&mut self, hover: Ref) {
         let key = (hover, self.game.doc.id, self.game.doc.journal_end());
         if self.hover_outline_refs.0 != Some(key) {
-            let refs = std::iter::once(hover)
-                .chain(self.game.doc.dom.descendants_of(hover).map(|i| i.referent()))
-                .collect();
+            let refs = if self.game.doc.dom.get_by_ref(hover).is_some() {
+                std::iter::once(hover)
+                    .chain(self.game.doc.dom.descendants_of(hover).map(|i| i.referent()))
+                    .filter(|&r| self.game.scene.get(r).is_some())
+                    .collect()
+            } else {
+                Vec::new()
+            };
             self.hover_outline_refs = (Some(key), refs);
         }
     }
@@ -265,13 +395,14 @@ impl Editor {
         target
     }
 
-    /// The selected Attachment instances. Bones are the Animation Editor's,
-    /// not the viewport tool's.
+    /// The selected Attachment and Bone instances (`doc::is_a(c, "Attachment")`).
     pub(crate) fn selected_attachments(&self) -> Vec<Ref> {
         let doc = &self.game.doc;
         let mut out = Vec::new();
         for &r in &doc.selection {
-            if doc.class_of(r).is_some_and(|c| c == "Attachment") && !out.contains(&r) {
+            if doc.class_of(r).is_some_and(|c| rustudio_core::doc::is_a(&c, "Attachment"))
+                && !out.contains(&r)
+            {
                 out.push(r);
             }
         }
@@ -279,7 +410,7 @@ impl Editor {
     }
 
     fn gizmo_frame(&self) -> Option<(Vec3, Mat3, Vec3)> {
-        let parts = self.selected_parts();
+        let parts = self.selected_parts_shared();
         if parts.is_empty() {
             // Only Attachments: the gizmo sits at their world position (the
             // first one's frame in Local space); they have no size, so the
@@ -332,7 +463,7 @@ impl Editor {
         }
         // Attachments have no size: only Move and Rotate have handles for
         // an attachment-only selection.
-        if tool == Tool::Scale && self.selected_parts().is_empty() {
+        if tool == Tool::Scale && !self.has_selected_parts() {
             return out;
         }
         let Some((origin, axes, half)) = self.gizmo_frame() else {
@@ -419,18 +550,19 @@ impl Editor {
             .into_iter()
             .filter_map(|r| self.game.scene.get(r).map(|sp| (r, sp.xf, sp.size)))
             .collect();
-        // Directly selected Attachments move and turn too. One under a part
-        // that is moving with the selection is left alone: its parent
-        // carries it.
+        // Directly selected Attachments and Bones move and turn too. One under
+        // a part or ancestor Attachment/Bone that is already moving with the
+        // selection is left alone: its parent carries it.
         let part_refs: rustc_hash::FxHashSet<Ref> = parts.iter().map(|(r, _, _)| *r).collect();
-        let attachments: Vec<(Ref, Xform, Xform)> = self
-            .selected_attachments()
+        let sel_atts = self.selected_attachments();
+        let att_refs: rustc_hash::FxHashSet<Ref> = sel_atts.iter().copied().collect();
+        let attachments: Vec<(Ref, Xform, Xform)> = sel_atts
             .into_iter()
             .filter(|&r| {
                 let doc = &self.game.doc;
                 let mut cur = doc.dom.get_by_ref(r).map(|i| i.parent());
                 while let Some(parent) = cur.filter(|p| p.is_some()) {
-                    if part_refs.contains(&parent) {
+                    if part_refs.contains(&parent) || att_refs.contains(&parent) {
                         return false;
                     }
                     cur = doc.dom.get_by_ref(parent).map(|i| i.parent());
@@ -888,13 +1020,28 @@ impl Editor {
         };
         let has_touch = !over_ui_layer && ctx.input(|i| i.any_touches() || i.pointer.any_down());
         let plugin_owns_viewport = self.native_plugins_own_viewport();
-        let handles = if !plugin_owns_viewport
-            && (pointer.is_some() || has_touch || resp.drag_started_by(PointerButton::Primary))
-        {
+        let pre_handles_computed = !plugin_owns_viewport
+            && (pointer.is_some() || has_touch || resp.drag_started_by(PointerButton::Primary));
+        let handles = if pre_handles_computed {
             self.handles(rect)
         } else {
             Vec::new()
         };
+        let pre_handles_state = (pre_handles_computed
+            && !self.game.is_playing()
+            && self.drag.is_none()
+            && self.part_drag.is_none())
+        .then(|| {
+            (
+                selection_sig(&self.game.doc.selection),
+                self.game.doc.journal_end(),
+                self.tool,
+                self.game.local_space,
+                self.game.cam.pos.to_array().map(f32::to_bits),
+                self.game.cam.yaw.to_bits(),
+                self.game.cam.pitch.to_bits(),
+            )
+        });
         let hover_handle = if self.drag.is_none() {
             pointer.and_then(|p| self.handle_at(&handles, p))
         } else {
@@ -925,13 +1072,16 @@ impl Editor {
 
         self.game.sync_view_draws(&ctx);
         // Hover: the hovered part (or model's parts) drawn again, highlighted.
+        const HOVER_OUTLINE_MAX_PARTS: usize = 256;
         let mut overlay = Vec::new();
         if let Some(h) = self.hover {
             self.sync_hover_refs(h);
-            if let Some(rend) = self.game.renderer.as_ref() {
-                for &r in &self.hover_outline_refs.1 {
-                    if let Some(d) = rend.item_draws(r).and_then(|d| d.first()) {
-                        overlay.push(*d);
+            if self.hover_outline_refs.1.len() <= HOVER_OUTLINE_MAX_PARTS {
+                if let Some(rend) = self.game.renderer.as_ref() {
+                    for &r in &self.hover_outline_refs.1 {
+                        if let Some(d) = rend.item_draws(r).and_then(|d| d.first()) {
+                            overlay.push(*d);
+                        }
                     }
                 }
             }
@@ -1008,7 +1158,7 @@ impl Editor {
         // background box, hidden when behind camera.
         if !self.cloud.collaborator_labels.is_empty() {
             let label_painter = painter.with_clip_rect(rect);
-            let font = egui::FontId::proportional(14.0);
+            let font = egui::FontId::new(14.0, egui::FontFamily::Name("bold".into()));
             for (world, name) in &self.cloud.collaborator_labels {
                 let Some(point) = self.game.cam.project(rect, *world) else { continue; };
                 if !rect.contains(point) {
@@ -1367,11 +1517,16 @@ impl Editor {
         }
         if resp.clicked_by(PointerButton::Primary) && !suppress_click_after_long_press && !customizing && !in_game && !press_taken && !brushing && picking_ref {
             if let Some(p) = pointer {
-                let raw = self.pick(rect, p, true);
-                let top = self.pick(rect, p, false);
-                let chosen = match (raw, top) {
-                    (Some(r), _) if self.ref_pick_accepts(r) => Some(r),
-                    (_, Some(t)) if self.ref_pick_accepts(t) => Some(t),
+                let ray = self.game.cam.ray(rect, p);
+                let adorn_chosen = self
+                    .pick_adorn(&ray, |r| self.ref_pick_accepts(r))
+                    .map(|(_, _, r)| r);
+                let raw = adorn_chosen.or_else(|| self.pick(rect, p, true));
+                let top = adorn_chosen.or_else(|| self.pick(rect, p, false));
+                let chosen = match (adorn_chosen, raw, top) {
+                    (Some(r), _, _) => Some(r),
+                    (_, Some(r), _) if self.ref_pick_accepts(r) => Some(r),
+                    (_, _, Some(t)) if self.ref_pick_accepts(t) => Some(t),
                     _ => None,
                 };
                 if let Some(r) = chosen {
@@ -1477,13 +1632,54 @@ impl Editor {
         if let Some(h) = self.hover.filter(|_| show_hover && !self.clean_view && !plugin_owns_viewport && self.part_drag.is_none() && self.drag.is_none()) {
             let _s = rustudio_core::bench::scope("vp_hover_outline");
             self.sync_hover_refs(h);
-            let refs = std::mem::take(&mut self.hover_outline_refs.1);
-            self.draw_outline_union(&painter, rect, &refs,
-                Stroke::new(crate::studio_settings::hover_outline_px(), crate::studio_settings::color("Studio", "Hover Over Color", theme::HOVER_3D)), false);
-            self.hover_outline_refs.1 = refs;
+            let stroke = Stroke::new(
+                crate::studio_settings::hover_outline_px(),
+                crate::studio_settings::color("Studio", "Hover Over Color", theme::HOVER_3D),
+            );
+            if self.hover_outline_refs.1.len() > HOVER_OUTLINE_MAX_PARTS {
+                let mut lo = Vec3::splat(f32::INFINITY);
+                let mut hi = Vec3::splat(f32::NEG_INFINITY);
+                let mut found = false;
+                for &r in &self.hover_outline_refs.1 {
+                    if let Some(p) = self.game.scene.get(r) {
+                        let (mn, mx) = part_aabb(p);
+                        lo = lo.min(mn);
+                        hi = hi.max(mx);
+                        found = true;
+                    }
+                }
+                if found {
+                    let xf = Xform { pos: (lo + hi) * 0.5, rot: Mat3::IDENTITY };
+                    self.draw_box(&painter, rect, &xf, hi - lo, stroke);
+                }
+            } else {
+                let refs = std::mem::take(&mut self.hover_outline_refs.1);
+                self.draw_outline_union(&painter, rect, &refs, stroke, false);
+                self.hover_outline_refs.1 = refs;
+            }
         }
         // A free drag hides the handles (Studio draws only the pivot then).
-        let handles = if self.part_drag.is_some() || plugin_owns_viewport { Vec::new() } else { self.handles(rect) };
+        let handles = if self.part_drag.is_some() || plugin_owns_viewport {
+            Vec::new()
+        } else if pre_handles_state.is_some_and(|pre| {
+            !self.game.is_playing()
+                && self.drag.is_none()
+                && self.part_drag.is_none()
+                && pre
+                    == (
+                        selection_sig(&self.game.doc.selection),
+                        self.game.doc.journal_end(),
+                        self.tool,
+                        self.game.local_space,
+                        self.game.cam.pos.to_array().map(f32::to_bits),
+                        self.game.cam.yaw.to_bits(),
+                        self.game.cam.pitch.to_bits(),
+                    )
+        }) {
+            handles
+        } else {
+            self.handles(rect)
+        };
         // A grab point per handle: arrow/handle tips, and 45° along each ring
         // (where no other ring crosses it).
         self.gizmo_points = handles
@@ -1787,50 +1983,375 @@ impl Editor {
             Stroke::new(crate::studio_settings::selection_outline_px(), crate::studio_settings::color("Studio", "Select Color", theme::SELECT)), true);
     }
 
-    /// Appends the attachment visuals to the frame's 3D adorn list: Studio's
-    /// selection widget (a green sphere with the yellow `Axis` and orange
-    /// `SecondaryAxis` arrows) for every selected Attachment, and the green
-    /// sphere alone for `Visible` ones, which Studio draws whether selected
-    /// or not. Bones are left to the Animation Editor's own visualization.
+    /// Appends 3D adornment draws for Attachments, Bones, Welds (`ShowWelds`),
+    /// and Constraints (`Visible` / `ShowConstraintDetails` / selected) to
+    /// `self.game.extra_adorn`, and updates `self.adorn_picks` for single-click
+    /// 3D viewport picking and `RefPick`.
     pub(crate) fn collect_attachment_gizmos(&mut self) {
+        use rustudio_core::doc::{self, enum_u32, f32_of, vec3_of, xform_of};
+        use rustudio_render::adorn::{self, ConstraintVizParams};
+
         let _p = rustudio_core::bench::scope("vp_attachment_gizmos");
-        let draws: Vec<_> = {
+        self.adorn_picks.clear();
+        let on_top = self.draw_constraints_on_top;
+        let show_details = self.show_constraint_details;
+        let show_welds = self.show_welds;
+        let picking_attachment = self.props.ref_pick.as_ref().is_some_and(|pk| {
+            pk.expected_class == "Attachment" || doc::is_a(&pk.expected_class, "Attachment")
+        });
+
+        let (draws, picks) = {
             let doc = &self.game.doc;
             let key = (doc.id, doc.journal_end());
             if self.visible_attachments.key != Some(key) {
-                let mut refs = Vec::new();
+                let mut visible_attachments = Vec::new();
+                let mut all_attachments = Vec::new();
+                let mut bones = Vec::new();
+                let mut constraints = Vec::new();
+                let mut welds = Vec::new();
                 if let Some(ws) = doc.workspace() {
                     for inst in doc.dom.descendants_of(ws) {
-                        if inst.class == "Attachment"
-                            && matches!(doc.prop(inst.referent(), "Visible"), Some(Variant::Bool(true)))
-                        {
-                            refs.push(inst.referent());
+                        let r = inst.referent();
+                        let cls = inst.class.as_str();
+                        if cls == "Attachment" {
+                            all_attachments.push(r);
+                            if matches!(doc.prop(r, "Visible"), Some(Variant::Bool(true))) {
+                                visible_attachments.push(r);
+                            }
+                        } else if cls == "Bone" {
+                            bones.push(r);
+                        } else {
+                            if doc::is_a(cls, "Constraint") || cls == "NoCollisionConstraint" {
+                                constraints.push(r);
+                            }
+                            if matches!(
+                                cls,
+                                "WeldConstraint"
+                                    | "Weld"
+                                    | "ManualWeld"
+                                    | "Snap"
+                                    | "Glue"
+                                    | "ManualGlue"
+                                    | "Motor"
+                                    | "Motor6D"
+                                    | "RigidConstraint"
+                            ) {
+                                welds.push(r);
+                            }
                         }
                     }
                 }
-                self.visible_attachments = VisibleAttachments { key: Some(key), refs };
+                self.visible_attachments = VisibleAttachments {
+                    key: Some(key),
+                    visible_attachments,
+                    all_attachments,
+                    bones,
+                    constraints,
+                    welds,
+                };
             }
+
             let mut draws = Vec::new();
-            let mut selected: Vec<Ref> = Vec::new();
+            let mut picks = Vec::new();
+            let selected_set: rustc_hash::FxHashSet<Ref> = doc.selection.iter().copied().collect();
+
+            // 1. Attachments (non-Bone): sphere when Visible / selected / details / RefPick;
+            //    yellow Axis + orange SecondaryAxis arrows when selected or ShowConstraintDetails.
+            let mut drawn_atts: rustc_hash::FxHashSet<Ref> = rustc_hash::FxHashSet::default();
             for &r in &doc.selection {
-                if !doc.class_of(r).is_some_and(|c| c == "Attachment") || selected.contains(&r) {
-                    continue;
-                }
-                selected.push(r);
-                if let Some(xf) = rustudio_core::attachment::world(doc, r, true) {
-                    draws.extend(rustudio_render::adorn::attachment_gizmo_draws(xf));
-                }
-            }
-            for &r in &self.visible_attachments.refs {
-                if selected.contains(&r) {
+                if doc.class_of(r).as_deref() != Some("Attachment") || !drawn_atts.insert(r) {
                     continue;
                 }
                 if let Some(xf) = rustudio_core::attachment::world(doc, r, true) {
-                    draws.push(rustudio_render::adorn::attachment_sphere_draw(xf));
+                    for mut d in adorn::attachment_gizmo_draws(xf) {
+                        d.always_on_top = on_top;
+                        draws.push(d);
+                    }
+                    picks.push(AdornPick::Sphere {
+                        r,
+                        center: xf.pos,
+                        radius: 0.26,
+                        always_on_top: on_top,
+                    });
                 }
             }
-            draws
+            let att_iter: &[Ref] = if show_details || picking_attachment {
+                &self.visible_attachments.all_attachments
+            } else {
+                &self.visible_attachments.visible_attachments
+            };
+            for &r in att_iter {
+                if !drawn_atts.insert(r) {
+                    continue;
+                }
+                if let Some(xf) = rustudio_core::attachment::world(doc, r, true) {
+                    if show_details {
+                        for mut d in adorn::attachment_gizmo_draws(xf) {
+                            d.always_on_top = on_top;
+                            draws.push(d);
+                        }
+                    } else {
+                        let mut d = adorn::attachment_sphere_draw(xf);
+                        d.always_on_top = on_top;
+                        draws.push(d);
+                    }
+                    picks.push(AdornPick::Sphere {
+                        r,
+                        center: xf.pos,
+                        radius: 0.26,
+                        always_on_top: on_top,
+                    });
+                }
+            }
+
+            // 2. Bones: tapered bone prisms to child Bones (or joint sphere on leaf).
+            //    Drawn when Visible, selected, ShowConstraintDetails, RefPick expecting Attachment,
+            //    or an ancestor part/model is selected.
+            for &r in &self.visible_attachments.bones {
+                let is_sel = selected_set.contains(&r);
+                let visible = is_sel
+                    || show_details
+                    || picking_attachment
+                    || matches!(doc.prop(r, "Visible"), Some(Variant::Bool(true)))
+                    || doc.selection.iter().any(|&s| doc.is_ancestor(s, r));
+                if !visible {
+                    continue;
+                }
+                let Some(xf) = rustudio_core::attachment::world(doc, r, true) else {
+                    continue;
+                };
+                let child_positions: Vec<Vec3> = doc
+                    .dom
+                    .get_by_ref(r)
+                    .map(|inst| {
+                        inst.children()
+                            .iter()
+                            .copied()
+                            .filter(|&c| doc.class_of(c).as_deref() == Some("Bone"))
+                            .filter_map(|c| rustudio_core::attachment::world(doc, c, true).map(|cx| cx.pos))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                draws.extend(adorn::bone_gizmo_draws(xf, &child_positions, is_sel, on_top));
+                picks.push(AdornPick::Sphere {
+                    r,
+                    center: xf.pos,
+                    radius: 0.22,
+                    always_on_top: on_top,
+                });
+                for &cp in &child_positions {
+                    picks.push(AdornPick::Segment {
+                        r,
+                        a: xf.pos,
+                        b: cp,
+                        radius: 0.14,
+                        always_on_top: on_top,
+                    });
+                }
+            }
+
+            // 3. Welds (`ShowWelds` Alt+W, or selected weld/joint).
+            for &r in &self.visible_attachments.welds {
+                if !show_welds && !selected_set.contains(&r) {
+                    continue;
+                }
+                let Some((p0, p1)) = rustudio_core::body::joint_parts(doc, r) else {
+                    continue;
+                };
+                let (pos0, pos1) = if doc.class_of(r).as_deref() == Some("RigidConstraint") {
+                    let refp = |k: &str| match doc.prop(r, k) {
+                        Some(Variant::Ref(x)) if x.is_some() => Some(x),
+                        _ => None,
+                    };
+                    let a0 = refp("Attachment0").and_then(|a| rustudio_core::attachment::world(doc, a, true));
+                    let a1 = refp("Attachment1").and_then(|a| rustudio_core::attachment::world(doc, a, true));
+                    match (a0, a1) {
+                        (Some(x0), Some(x1)) => (x0.pos, x1.pos),
+                        _ => match (xform_of(doc, p0), xform_of(doc, p1)) {
+                            (Some(x0), Some(x1)) => (x0.pos, x1.pos),
+                            _ => continue,
+                        },
+                    }
+                } else {
+                    match (xform_of(doc, p0), xform_of(doc, p1)) {
+                        (Some(x0), Some(x1)) => (x0.pos, x1.pos),
+                        _ => continue,
+                    }
+                };
+                let enabled = rustudio_core::body::joint_enabled(doc, r);
+                let is_rigid = doc.class_of(r).as_deref() == Some("RigidConstraint");
+                draws.extend(adorn::weld_gizmo_draws(pos0, pos1, enabled, is_rigid, on_top));
+                picks.push(AdornPick::Segment {
+                    r,
+                    a: pos0,
+                    b: pos1,
+                    radius: 0.16,
+                    always_on_top: on_top,
+                });
+            }
+
+            // 4. Mechanical, Mover, and NoCollision constraints (`Visible`, `ShowConstraintDetails`, or selected).
+            for &r in &self.visible_attachments.constraints {
+                let is_sel = selected_set.contains(&r);
+                let visible = is_sel
+                    || show_details
+                    || matches!(doc.prop(r, "Visible"), Some(Variant::Bool(true)));
+                if !visible {
+                    continue;
+                }
+                let Some(class_u) = doc.class_of(r) else {
+                    continue;
+                };
+                let class = class_u.as_str();
+                let (a0, a1) = if class == "NoCollisionConstraint" {
+                    let Some((p0, p1)) = rustudio_core::body::joint_parts(doc, r) else {
+                        continue;
+                    };
+                    let (Some(x0), Some(x1)) = (xform_of(doc, p0), xform_of(doc, p1)) else {
+                        continue;
+                    };
+                    (x0, Some(x1))
+                } else {
+                    let refp = |k: &str| match doc.prop(r, k) {
+                        Some(Variant::Ref(x)) if x.is_some() => Some(x),
+                        _ => None,
+                    };
+                    let Some(att0) = refp("Attachment0") else {
+                        continue;
+                    };
+                    let Some(x0) = rustudio_core::attachment::world(doc, att0, true) else {
+                        continue;
+                    };
+                    let x1 = refp("Attachment1")
+                        .and_then(|att1| rustudio_core::attachment::world(doc, att1, true));
+                    (x0, x1)
+                };
+
+                let color = match doc.prop(r, "Color") {
+                    Some(Variant::BrickColor(b)) => {
+                        let rgb = scene::brick_rgb(b);
+                        [rgb[0] as f32 / 255.0, rgb[1] as f32 / 255.0, rgb[2] as f32 / 255.0]
+                    }
+                    _ => match class {
+                        "NoCollisionConstraint" => [0.95, 0.35, 0.25],
+                        "AnimationConstraint" => [0.20, 0.85, 0.90],
+                        _ => [0.95, 0.78, 0.20],
+                    },
+                };
+                let num = |k: &str, d: f32| f32_of(doc.prop(r, k)).unwrap_or(d);
+                let flag = |k: &str, d: bool| match doc.prop(r, k) {
+                    Some(Variant::Bool(b)) => b,
+                    _ => d,
+                };
+                let enu = |k: &str, d: u32| enum_u32(doc.prop(r, k)).unwrap_or(d);
+                let enabled = rustudio_core::body::joint_enabled(doc, r);
+
+                let length = if class == "RopeConstraint" && flag("WinchEnabled", false) {
+                    num("WinchTarget", num("Length", 5.0))
+                } else {
+                    num("Length", 5.0)
+                };
+                let vector = match class {
+                    "VectorForce" => vec3_of(doc.prop(r, "Force")).unwrap_or(Vec3::ZERO),
+                    "Torque" => vec3_of(doc.prop(r, "Torque")).unwrap_or(Vec3::ZERO),
+                    "LinearVelocity" => vec3_of(doc.prop(r, "VectorVelocity")).unwrap_or(Vec3::ZERO),
+                    "AngularVelocity" => vec3_of(doc.prop(r, "AngularVelocity")).unwrap_or(Vec3::ZERO),
+                    _ => Vec3::ZERO,
+                };
+                let target_pos = match class {
+                    "AlignPosition" if enu("Mode", 1) == 0 => vec3_of(doc.prop(r, "Position")),
+                    "AlignOrientation" if enu("Mode", 1) == 0 => {
+                        vec3_of(doc.prop(r, "LookAtPosition"))
+                            .or_else(|| xform_of(doc, r).map(|x| x.pos))
+                    }
+                    _ => None,
+                };
+
+                let vis_prop = flag("Visible", false);
+                let (lower_limit, upper_limit) = match class {
+                    "HingeConstraint" => (num("LowerAngle", -45.0), num("UpperAngle", 45.0)),
+                    "BallSocketConstraint" => (0.0, num("UpperAngle", 45.0)),
+                    "UniversalConstraint" | "TorsionSpringConstraint" => (0.0, num("MaxAngle", 45.0)),
+                    "SpringConstraint" => (num("MinLength", 0.0), num("MaxLength", 5.0)),
+                    _ => (num("LowerLimit", 0.0), num("UpperLimit", 5.0)),
+                };
+                let rel_to = enu("RelativeTo", 0);
+                let vec_world = match class {
+                    "VectorForce" | "Torque" | "LinearVelocity" | "AngularVelocity" => {
+                        match rel_to {
+                            0 => a0.rot * vector,
+                            1 => a1.map(|x| x.rot * vector).unwrap_or(vector),
+                            _ => vector,
+                        }
+                    }
+                    _ => vector,
+                };
+                let magnitude = match class {
+                    "LineForce" => num("Magnitude", 10.0),
+                    "LinearVelocity" => num("LineVelocity", 0.0),
+                    _ => 0.0,
+                };
+                let length = if class == "SpringConstraint" {
+                    num("FreeLength", 1.0)
+                } else {
+                    length
+                };
+                let params = ConstraintVizParams {
+                    enabled,
+                    visible: vis_prop,
+                    radius: num("Radius", 0.15),
+                    size: num("Size", 0.15),
+                    thickness: num("Thickness", 0.1),
+                    limits_enabled: flag("LimitsEnabled", false),
+                    lower_limit,
+                    upper_limit,
+                    twist_limits_enabled: flag("TwistLimitsEnabled", false),
+                    twist_lower_angle: num("TwistLowerAngle", -45.0),
+                    twist_upper_angle: num("TwistUpperAngle", 45.0),
+                    limit_angle0: num("LimitAngle0", 90.0),
+                    limit_angle1: num("LimitAngle1", 90.0),
+                    actuator_type: enu("ActuatorType", 0),
+                    angular_actuator_type: enu("AngularActuatorType", 0),
+                    inclination_angle: num("InclinationAngle", 0.0),
+                    rotation_axis_visible: flag("RotationAxisVisible", false),
+                    coils: num("Coils", 3.0),
+                    length,
+                    vector: vec_world,
+                    target_pos,
+                    magnitude,
+                };
+                draws.extend(adorn::constraint_gizmo_draws(
+                    class,
+                    a0,
+                    a1,
+                    color,
+                    &params,
+                    show_details || is_sel,
+                    on_top,
+                ));
+
+                picks.push(AdornPick::Sphere {
+                    r,
+                    center: a0.pos,
+                    radius: 0.24,
+                    always_on_top: on_top,
+                });
+                if let Some(x1) = a1 {
+                    if (x1.pos - a0.pos).length_squared() > 0.01 {
+                        picks.push(AdornPick::Segment {
+                            r,
+                            a: a0.pos,
+                            b: x1.pos,
+                            radius: 0.18,
+                            always_on_top: on_top,
+                        });
+                    }
+                }
+            }
+
+            (draws, picks)
         };
+        self.adorn_picks = picks;
         self.game.extra_adorn.extend(draws);
     }
 
@@ -1853,7 +2374,7 @@ impl Editor {
     /// in front of the camera). Added to the base selection (Shift / Ctrl).
     fn marquee_pick(&mut self, rect: Rect, area: Rect) -> Vec<Ref> {
         let _p = rustudio_core::bench::scope("marquee_pick");
-        let key = (self.game.doc.id, self.game.doc.journal_end());
+        let key = (self.game.doc.id, self.game.doc.journal_end(), self.show_constraint_details);
         if self.marquee_centres.key != Some(key) || self.game.is_playing() {
             self.marquee_centres = MarqueeCentres {
                 key: Some(key),
@@ -1909,16 +2430,18 @@ impl Editor {
                 }
             }
         }
-        // Studio's beginBoxSelect also lists visible Attachments, each by its
-        // WorldPosition (docs/MECHANICS.md, Round 17). Bones are Attachment
-        // subclasses but belong to the Animation Editor, not box selection.
+        // Studio's beginBoxSelect also lists visible Attachments and Bones
+        // (and all Attachments/Bones while ShowConstraintDetails is on), each
+        // by its WorldPosition.
         if let Some(ws) = self.game.doc.workspace() {
             for inst in self.game.doc.dom.descendants_of(ws) {
-                if inst.class != "Attachment" {
+                if !rustudio_core::doc::is_a(&inst.class, "Attachment") {
                     continue;
                 }
                 let r = inst.referent();
-                if !matches!(self.game.doc.prop(r, "Visible"), Some(Variant::Bool(true))) {
+                if !self.show_constraint_details
+                    && !matches!(self.game.doc.prop(r, "Visible"), Some(Variant::Bool(true)))
+                {
                     continue;
                 }
                 if let Some(xf) = rustudio_core::attachment::world(&self.game.doc, r, true) {

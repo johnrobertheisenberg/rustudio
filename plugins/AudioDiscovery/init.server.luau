@@ -1,6 +1,6 @@
 --!strict
 --[[
-    RusTudio Built-in Suite: Audio Discovery (Luau / Vide)
+    Rustudio Built-in Suite: Audio Discovery (Luau / Vide)
 
     1:1 recreation of Roblox Studio's AudioDiscovery built-in plugin
     (Window, LeftPanel 5-column table [OK, Id, Name, Time, Creator],
@@ -33,7 +33,7 @@ local widget = plugin:CreateDockWidgetPluginGui(
 	DockWidgetPluginGuiInfo.new(Enum.InitialDockState.Bottom, false, false, 720, 320, 360, 180)
 )
 widget.Title = "Audio Discovery"
-widget.Name = "RusTudioAudioDiscovery"
+widget.Name = "RustudioAudioDiscovery"
 
 local C_BG = StudioTheme.color(Enum.StudioStyleGuideColor.MainBackground)
 local C_HEADER = StudioTheme.color(Enum.StudioStyleGuideColor.Titlebar)

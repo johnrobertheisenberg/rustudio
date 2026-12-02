@@ -1663,30 +1663,25 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     g.set(
         "prompt_ui",
         lua.create_function(|lua, ()| {
+            if DISABLE_STUDIO_PROMPT_UI.with(|c| c.get()) {
+                return Ok(Value::Nil);
+            }
             let Some(dir) = rustudio_core::default_scripts::studio_dir() else { return Ok(Value::Nil) };
             let path = dir.join("ExtraContent/scripts/CoreScripts/CoreScripts/ProximityPrompt.lua");
-            let Some(mut src) = rustudio_core::studio_vfs::read_vfs_path_text(&path)
+            let Some(raw) = rustudio_core::studio_vfs::read_vfs_path_text(&path)
                 .or_else(|| std::fs::read_to_string(&path).ok()) else { return Ok(Value::Nil) };
-            let shims: [(&str, &str); 6] = [
-                ("local CoreGui = game:GetService(\"CoreGui\")\n", ""),
-                ("local CorePackages = game:GetService(\"CorePackages\")\n", ""),
-                ("local RobloxGui = CoreGui.RobloxGui\n", ""),
-                (
-                    "local CoreUtility = require(RobloxGui.Modules.CoreUtility)",
-                    "local CoreUtility = { waitForChildOfClass = function(p, c) local x = p:FindFirstChildOfClass(c) while not x do p.ChildAdded:Wait() x = p:FindFirstChildOfClass(c) end return x end }",
-                ),
-                (
-                    "local AppFonts = require(CorePackages.Workspace.Packages.Style).AppFonts",
-                    "local AppFonts = { default = { getMedium = function() return Enum.Font.BuilderSansMedium end } }",
-                ),
-                ("UserInputService:GetPlatform() == Enum.Platform.OSX", "false"),
-            ];
-            for (from, to) in shims {
-                if !src.contains(from) {
+            let src = match apply_prompt_ui_shims(&raw) {
+                Ok(s) => s,
+                Err(missing) => {
+                    if let Ok(mut w) = world(lua) {
+                        w.output.push((
+                            rustudio_core::log::Level::Warn,
+                            format!("ProximityPrompt UI: Studio CoreScript shim did not match {missing:?}; falling back to built-in UI"),
+                        ));
+                    }
                     return Ok(Value::Nil);
                 }
-                src = src.replacen(from, to, 1);
-            }
+            };
             let f = lua.load(src).set_name("=CoreGui.RobloxGui.CoreScripts/ProximityPrompt").set_environment(crate::globals_parity::new_env(lua, None)?).into_function()?;
             Ok(Value::Function(f))
         })?,
@@ -2036,4 +2031,64 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
         }
     }
     Ok(())
+}
+
+thread_local! {
+    static DISABLE_STUDIO_PROMPT_UI: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Forces `G.prompt_ui()` to return `nil` on the current thread so tests can
+/// exercise the built-in ProximityPrompt fallback renderer even when Roblox
+/// Studio CoreScripts are installed locally. Returns the previous value.
+pub fn set_disable_studio_prompt_ui(disabled: bool) -> bool {
+    DISABLE_STUDIO_PROMPT_UI.with(|c| c.replace(disabled))
+}
+
+fn apply_prompt_ui_shims(raw: &str) -> Result<String, &'static str> {
+    let mut src = raw.replace("\r\n", "\n");
+    let shims: [(&str, &str); 6] = [
+        ("local CoreGui = game:GetService(\"CoreGui\")\n", ""),
+        ("local CorePackages = game:GetService(\"CorePackages\")\n", ""),
+        ("local RobloxGui = CoreGui.RobloxGui\n", ""),
+        (
+            "local CoreUtility = require(RobloxGui.Modules.CoreUtility)",
+            "local CoreUtility = { waitForChildOfClass = function(p, c) local x = p:FindFirstChildOfClass(c) while not x do p.ChildAdded:Wait() x = p:FindFirstChildOfClass(c) end return x end }",
+        ),
+        (
+            "local AppFonts = require(CorePackages.Workspace.Packages.Style).AppFonts",
+            "local AppFonts = { default = { getMedium = function() return Enum.Font.BuilderSansMedium end } }",
+        ),
+        ("UserInputService:GetPlatform() == Enum.Platform.OSX", "false"),
+    ];
+    for (from, to) in shims {
+        if !src.contains(from) {
+            return Err(from);
+        }
+        src = src.replacen(from, to, 1);
+    }
+    Ok(src)
+}
+
+#[cfg(test)]
+mod prompt_ui_tests {
+    use super::*;
+
+    #[test]
+    fn prompt_ui_shims_normalize_crlf_and_report_missing() {
+        let crlf_src = concat!(
+            "local CoreGui = game:GetService(\"CoreGui\")\r\n",
+            "local CorePackages = game:GetService(\"CorePackages\")\r\n",
+            "local RobloxGui = CoreGui.RobloxGui\r\n",
+            "local CoreUtility = require(RobloxGui.Modules.CoreUtility)\r\n",
+            "local AppFonts = require(CorePackages.Workspace.Packages.Style).AppFonts\r\n",
+            "local isMac = UserInputService:GetPlatform() == Enum.Platform.OSX\r\n",
+        );
+        let shimmed = apply_prompt_ui_shims(crlf_src).expect("CRLF shims should match");
+        assert!(!shimmed.contains('\r'));
+        assert!(shimmed.contains("local isMac = false"));
+        assert!(!shimmed.contains("CoreGui.RobloxGui"));
+
+        let missing = apply_prompt_ui_shims("local CoreGui = game:GetService(\"CoreGui\")\n");
+        assert_eq!(missing, Err("local CorePackages = game:GetService(\"CorePackages\")\n"));
+    }
 }

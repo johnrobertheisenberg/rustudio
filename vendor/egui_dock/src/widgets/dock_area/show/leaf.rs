@@ -492,7 +492,7 @@ impl<Tab> DockArea<'_, Tab> {
                 tabs_ui.output_mut(|o| o.cursor_icon = CursorIcon::Grabbing);
             }
 
-            let (is_active, label, tab_style, closeable, pop_out) = {
+            let (is_active, label, icon_size, tab_style, closeable, pop_out) = {
                 let leaf = self.dock_state[path]
                     .get_leaf_mut()
                     .expect("This node must be a leaf");
@@ -501,6 +501,7 @@ impl<Tab> DockArea<'_, Tab> {
                 (
                     leaf.active == tab_index || is_being_dragged,
                     tab_viewer.title(&mut leaf.tabs[tab_index.0]),
+                    tab_viewer.tab_icon(&mut leaf.tabs[tab_index.0]),
                     tab_style.unwrap_or(style.tab.clone()),
                     tab_viewer.is_closeable(&leaf.tabs[tab_index.0]),
                     tab_viewer
@@ -525,11 +526,12 @@ impl<Tab> DockArea<'_, Tab> {
                 let layer_id = LayerId::new(Order::Tooltip, id);
                 let response = tabs_ui
                     .scope_builder(UiBuilder::new().layer_id(layer_id), |ui| {
-                        self.tab_title(
+                        let (resp, close_resp, pop_resp, icon_rect) = self.tab_title(
                             ui,
                             &tab_style,
                             id,
                             label,
+                            icon_size,
                             is_active && Some(path) == focused,
                             is_active,
                             is_being_dragged,
@@ -537,7 +539,14 @@ impl<Tab> DockArea<'_, Tab> {
                             show_close_button,
                             pop_out.clone(),
                             fade,
-                        )
+                        );
+                        if let Some(ir) = icon_rect {
+                            let leaf = self.dock_state[path]
+                                .get_leaf_mut()
+                                .expect("This node must be a leaf");
+                            tab_viewer.paint_tab_icon(ui, &mut leaf.tabs[tab_index.0], ir);
+                        }
+                        (resp, close_resp, pop_resp)
                     })
                     .response;
                 let title_id = response.id;
@@ -556,11 +565,12 @@ impl<Tab> DockArea<'_, Tab> {
                 if tab_index.0 != 0 {
                     tabs_ui.allocate_space(vec2(tab_style.spacing, 0.0));
                 }
-                let (mut response, close_response, pop_response) = self.tab_title(
+                let (mut response, close_response, pop_response, icon_rect) = self.tab_title(
                     tabs_ui,
                     &tab_style,
                     id,
                     label,
+                    icon_size,
                     is_active && Some(path) == focused,
                     is_active,
                     is_being_dragged,
@@ -569,6 +579,12 @@ impl<Tab> DockArea<'_, Tab> {
                     pop_out.clone(),
                     fade,
                 );
+                if let Some(ir) = icon_rect {
+                    let leaf = self.dock_state[path]
+                        .get_leaf_mut()
+                        .expect("This node must be a leaf");
+                    tab_viewer.paint_tab_icon(tabs_ui, &mut leaf.tabs[tab_index.0], ir);
+                }
                 let title_id = response.id;
                 let close_clicked = close_response.is_some_and(|res| res.clicked());
                 if pop_response.is_some_and(|res| res.clicked()) {
@@ -1190,6 +1206,7 @@ impl<Tab> DockArea<'_, Tab> {
         tab_style: &TabStyle,
         id: Id,
         label: WidgetText,
+        icon_size: Option<f32>,
         focused: bool,
         active: bool,
         is_being_dragged: bool,
@@ -1197,11 +1214,13 @@ impl<Tab> DockArea<'_, Tab> {
         show_close_button: bool,
         pop_out: Option<(String, bool)>,
         fade: Option<&Style>,
-    ) -> (Response, Option<Response>, Option<Response>) {
+    ) -> (Response, Option<Response>, Option<Response>, Option<Rect>) {
         let style = fade.unwrap_or_else(|| self.style.as_ref().unwrap());
         let galley = label.into_galley(ui, None, f32::INFINITY, TextStyle::Button);
         let x_spacing = 8.0;
-        let text_width = galley.size().x + 2.0 * x_spacing;
+        let icon_gap = 5.0;
+        let icon_extra = icon_size.map_or(0.0, |s| s + icon_gap);
+        let text_width = galley.size().x + icon_extra + 2.0 * x_spacing;
         let close_button_size = if show_close_button {
             Style::TAB_CLOSE_BUTTON_SIZE.min(style.tab_bar.height)
         } else {
@@ -1273,10 +1292,13 @@ impl<Tab> DockArea<'_, Tab> {
 
         let mut text_rect = tab_rect;
         text_rect.set_width(text_rect.width() - close_button_size - pop_button_size);
-        let text_pos = {
-            let pos = Align2::CENTER_CENTER.pos_in_rect(&text_rect.shrink2(vec2(x_spacing, 0.0)));
-            pos - galley.size() / 2.0
-        };
+        let content_w = galley.size().x + icon_extra;
+        let center = Align2::CENTER_CENTER.pos_in_rect(&text_rect.shrink2(vec2(x_spacing, 0.0)));
+        let start_x = center.x - content_w / 2.0;
+        let icon_rect = icon_size.map(|s| {
+            Rect::from_center_size(pos2(start_x + s * 0.5, center.y), Vec2::splat(s))
+        });
+        let text_pos = pos2(start_x + icon_extra, center.y - galley.size().y / 2.0);
 
         ui.painter()
             .add(TextShape::new(text_pos, galley, tab_style.text_color));
@@ -1368,7 +1390,7 @@ impl<Tab> DockArea<'_, Tab> {
             close_response
         });
 
-        (response, close_response, pop_response)
+        (response, close_response, pop_response, icon_rect)
     }
 
     #[allow(clippy::too_many_arguments)]

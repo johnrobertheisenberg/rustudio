@@ -1746,16 +1746,18 @@ impl AssetManager {
                             self.actions.push(Action::OpenAccount);
                         }
                     }
-                    let has_local_models = modal.items.iter().any(|i| {
-                        matches!(i.status, ImportStatus::Pending)
-                            && matches!(i.path.extension().and_then(|e| e.to_str()), Some("rbxm" | "rbxmx"))
-                    });
+                    let is_local_model = |p: &std::path::Path| {
+                        p.extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("rbxm") || e.eq_ignore_ascii_case("rbxmx"))
+                    };
+                    let has_local_models = modal
+                        .items
+                        .iter()
+                        .any(|i| matches!(i.status, ImportStatus::Pending) && is_local_model(&i.path));
                     if has_local_models && ui.button("Insert .rbxm/.rbxmx Locally").clicked() {
-                        for (idx, item) in modal.items.iter_mut().enumerate() {
-                            if matches!(item.status, ImportStatus::Pending)
-                                && matches!(item.path.extension().and_then(|e| e.to_str()), Some("rbxm" | "rbxmx"))
-                            {
-                                item.status = ImportStatus::LocalImported;
+                        for (idx, item) in modal.items.iter().enumerate() {
+                            if matches!(item.status, ImportStatus::Pending) && is_local_model(&item.path) {
                                 local_imports.push((idx, item.path.clone()));
                             }
                         }

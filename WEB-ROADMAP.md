@@ -1,4 +1,4 @@
-# RusTudio Web — Architecture & Milestone Roadmap
+# Rustudio Web — Architecture & Milestone Roadmap
 
 > Fork of [`rippelz/rustudio`](https://github.com/rippelz/rustudio) targeting the browser via **Rust → WebAssembly (`wasm32-unknown-unknown`) + WebGPU / WebGL2 + `eframe`/`egui`**, with an optional lightweight backend proxy for Roblox APIs and CORS-restricted assets.
 
@@ -46,9 +46,7 @@
 
 ## 2. Repository Layout & Remotes
 
-- **Local checkout:** `/home/beebit/code/active/projects/rustudio-web`
-- **`origin`:** `https://github.com/rippelz/rustudio-web.git` (private)
-- **`upstream`:** `https://github.com/rippelz/rustudio.git` (public desktop upstream)
+- **`upstream`:** `https://github.com/rustudio-org/rustudio.git`
 
 Planned new workspace crate/folder structure (additive, preserving desktop build):
 - `crates/rustudio-web/` — WASM entry point (`wasm-bindgen`, `eframe::WebRunner`, JS/DOM bridge for file drop, clipboard, pointer lock, URL params, OPFS/IndexedDB).

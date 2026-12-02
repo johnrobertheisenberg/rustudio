@@ -246,9 +246,30 @@ struct LiveView {
     backlogged: bool,
     drafts: crate::live_drafts::DraftStore,
     script_service: Option<u64>,
+    version_control_service: Option<u64>,
+    remote_cursor_service: Option<u64>,
+    collaborators_service: Option<u64>,
     script_configuration_sent: bool,
     next_script_request: i64,
-    script_commits: HashMap<i64,(u64,std::time::Instant,String)>,
+    /// Pending `SendAtomicOperation` requests: `(server_id, sent_at, text, is_live_auto)`.
+    script_commits: HashMap<i64, (u64, std::time::Instant, String, bool)>,
+    /// Active Jupiter OT live-scripting sessions keyed by local script `Ref`.
+    live_ot_sessions: HashMap<rbx_types::Ref, rustudio_net::jupiter::JupiterClient>,
+    /// Reverse lookup from `LiveScriptingService` session id to local script `Ref`.
+    ot_by_session_id: HashMap<i32, rbx_types::Ref>,
+    next_ot_session_id: i32,
+    /// Peer remote cursors per open script (`RemoteCursorService`).
+    remote_cursors: HashMap<rbx_types::Ref, Vec<rustudio_net::jupiter::UserCursors>>,
+    /// Peer script editors reported by `VersionControlService` (`script_guid -> user_ids`).
+    vc_script_editors: HashMap<String, HashSet<u64>>,
+    /// Script GUIDs for which we sent `VersionControlService.ScriptStartEdit`.
+    vc_editing_scripts: HashSet<String>,
+    /// Last `CollaboratorsService` status enum we requested (`1=Editing3D, 2=Scripting, 3=PrivateScripting`).
+    last_collab_status: Option<u32>,
+    /// Throttle for outbound `RemoteCursorService` updates per script.
+    last_remote_cursor_sent: HashMap<rbx_types::Ref, ((usize, usize, usize, usize), std::time::Instant)>,
+    /// Metadata for drafts whose script was deleted on the server (`server_id -> (name, class, guid)`).
+    deleted_drafts: HashMap<u64, (String, String, String)>,
     last_presence: std::time::Instant,
     last_camera: Option<[f32; 5]>,
     /// What each referent sent this session is (by path), for reports.
@@ -972,7 +993,7 @@ impl Editor {
                 self.cloud.live = Some(LiveView {
                     session, model: rustudio_net::model::LiveModel::new(),
                     origin: self.cloud.live_origin.take(), place, universe, document_id: None, requested_document_id: self.game.doc.id,
-                    owner_user: None, own_player: None, publish_service: None, save_pending: None, sync_failed: false, backlogged: false, drafts: crate::live_drafts::DraftStore::for_place(place), script_service: None, script_configuration_sent: false, next_script_request: 1, script_commits: HashMap::new(),
+                    owner_user: None, own_player: None, publish_service: None, save_pending: None, sync_failed: false, backlogged: false, drafts: crate::live_drafts::DraftStore::for_place(place), script_service: None, version_control_service: None, remote_cursor_service: None, collaborators_service: None, script_configuration_sent: false, next_script_request: 1, script_commits: HashMap::new(), live_ot_sessions: HashMap::new(), ot_by_session_id: HashMap::new(), next_ot_session_id: 1, remote_cursors: HashMap::new(), vc_script_editors: HashMap::new(), vc_editing_scripts: HashSet::new(), last_collab_status: None, last_remote_cursor_sent: HashMap::new(), deleted_drafts: HashMap::new(),
                     last_presence: std::time::Instant::now(), last_camera: None, labels: HashMap::new(), deleted: HashMap::new(), sent: Default::default(), unsynced: Vec::new(), collaborators: HashSet::new(), players: HashMap::new(), selections: HashMap::new(), last_selection: None, last_activity: std::time::Instant::now(), last_active: None, saved_terrain: None, terrain_lods: HashMap::new(),
                 });
                 self.info(format!("Joining live Team Create place {place}…"));
@@ -1013,6 +1034,12 @@ impl Editor {
     /// A Team Create session is open (joining or joined).
     pub fn live_session_open(&self)->bool { self.cloud.live.is_some() }
 
+    /// Gracefully closes any active live Team Create session (sending QUIC
+    /// CONNECTION_CLOSE and flushing pending script drafts) before exit.
+    pub fn disconnect_live_session(&mut self) {
+        self.cloud.live = None;
+    }
+
     pub fn live_team_create_place(&self)->Option<u64> {
         self.cloud.live.as_ref().filter(|l|l.document_id==Some(self.game.doc.id)).map(|l|l.place)
     }
@@ -1023,65 +1050,898 @@ impl Editor {
         Some(live.drafts.get(id).is_some())
     }
 
+    /// Reads `StudioData.EnableScriptCollabByDefaultOnLoad` from the open place
+    /// (`false` by default, matching Roblox Studio's Live Scripting default).
+    pub fn studio_data_collab_editing_enabled(&self) -> bool {
+        let root = self.game.doc.dom.root();
+        for &child in root.children() {
+            if let Some(inst) = self.game.doc.dom.get_by_ref(child) {
+                if inst.class.as_str() == "StudioData" {
+                    return matches!(
+                        inst.properties.get(&rbx_dom_weak::ustr("EnableScriptCollabByDefaultOnLoad")),
+                        Some(rbx_types::Variant::Bool(true))
+                    );
+                }
+            }
+        }
+        false
+    }
+
+    /// Sets `StudioData.EnableScriptCollabByDefaultOnLoad` (creating `StudioData`
+    /// under `DataModel` if missing) so the setting replicates and persists.
+    pub fn set_studio_data_collab_editing_enabled(&mut self, enabled: bool) {
+        let root_ref = self.game.doc.dom.root_ref();
+        let studio_data_ref = self
+            .game
+            .doc
+            .dom
+            .root()
+            .children()
+            .iter()
+            .copied()
+            .find(|&c| {
+                self.game
+                    .doc
+                    .dom
+                    .get_by_ref(c)
+                    .is_some_and(|i| i.class.as_str() == "StudioData")
+            });
+        let target = match studio_data_ref {
+            Some(r) => r,
+            None => self.game.doc.insert(
+                root_ref,
+                rbx_dom_weak::InstanceBuilder::new("StudioData").with_name("StudioData"),
+            ),
+        };
+        let mut updates = vec![(
+            target,
+            rbx_dom_weak::ustr("EnableScriptCollabByDefaultOnLoad"),
+            rbx_types::Variant::Bool(enabled),
+        )];
+        if let Some(vc_ref) = self.game.doc.dom.root().children().iter().copied().find(|&c| {
+            self.game
+                .doc
+                .dom
+                .get_by_ref(c)
+                .is_some_and(|i| i.class.as_str() == "VersionControlService")
+        }) {
+            updates.push((
+                vc_ref,
+                rbx_dom_weak::ustr("ScriptCollabEnabled"),
+                rbx_types::Variant::Bool(enabled),
+            ));
+        }
+        self.game
+            .doc
+            .set_props("Toggle Collaborative Editing", updates, None);
+        if enabled {
+            self.info(
+                "Collaborative Editing (Script Drafts) enabled: script edits stay as private drafts until committed.",
+            );
+        } else {
+            self.info(
+                "Live Scripting enabled: script edits sync immediately in Team Create.",
+            );
+        }
+    }
+
+    /// Effective Collaborative Editing (Drafts) mode for the current Team Create
+    /// session, following Roblox Studio's precedence:
+    /// 1. `VersionControlService.ScriptCollabEnabled` (runtime replicated),
+    /// 2. `LiveScriptingService.ServerLiveEditingMode` (`1 = Live`, `2 = Drafts`),
+    /// 3. `StudioData.EnableScriptCollabByDefaultOnLoad` (default `false` = Live Scripting).
+    pub fn live_collab_editing_enabled(&self) -> bool {
+        let root = self.game.doc.dom.root();
+        let mut server_mode: Option<u32> = None;
+        for &child in root.children() {
+            let Some(inst) = self.game.doc.dom.get_by_ref(child) else {
+                continue;
+            };
+            match inst.class.as_str() {
+                "VersionControlService" => {
+                    if let Some(rbx_types::Variant::Bool(b)) =
+                        inst.properties.get(&rbx_dom_weak::ustr("ScriptCollabEnabled"))
+                    {
+                        return *b;
+                    }
+                }
+                "LiveScriptingService" => {
+                    if let Some(rbx_types::Variant::Enum(e)) =
+                        inst.properties.get(&rbx_dom_weak::ustr("ServerLiveEditingMode"))
+                    {
+                        server_mode = Some(e.to_u32());
+                    }
+                }
+                _ => {}
+            }
+        }
+        match server_mode {
+            Some(1) => false,
+            Some(2) => true,
+            _ => self.studio_data_collab_editing_enabled(),
+        }
+    }
+
+    /// Live QUIC round-trip time in milliseconds, when connected.
+    pub fn live_rtt_ms(&self) -> Option<u32> {
+        let live = self
+            .cloud
+            .live
+            .as_ref()
+            .filter(|l| l.document_id == Some(self.game.doc.id))?;
+        live.session.rtt_ms().filter(|&ms| ms > 0)
+    }
+
+    /// Resolves a peer's Collaborator display color `[r, g, b]` in `0..=1` by UserId.
+    fn collaborator_color_for_user(&self, live: &LiveView, user_id: u64) -> [f32; 3] {
+        for &r in &live.collaborators {
+            let Some(inst) = self.game.doc.dom.get_by_ref(r) else {
+                continue;
+            };
+            let uid = match inst.properties.get(&rbx_dom_weak::ustr("UserId")) {
+                Some(rbx_types::Variant::Int64(v)) if *v > 0 => Some(*v as u64),
+                Some(rbx_types::Variant::Int32(v)) if *v > 0 => Some(*v as u64),
+                _ => None,
+            };
+            if uid == Some(user_id) {
+                if let Some(rbx_types::Variant::Color3(c)) =
+                    inst.properties.get(&rbx_dom_weak::ustr("CollaboratorColor3"))
+                {
+                    return [c.r, c.g, c.b];
+                }
+            }
+        }
+        const FALLBACK: [[f32; 3]; 6] = [
+            [0.31, 0.75, 1.00],
+            [0.98, 0.56, 0.25],
+            [0.40, 0.85, 0.52],
+            [0.85, 0.45, 0.96],
+            [0.97, 0.78, 0.26],
+            [0.96, 0.40, 0.52],
+        ];
+        FALLBACK[(user_id as usize) % FALLBACK.len()]
+    }
+
+    /// Returns `(peer_name, peer_color_rgb)` if an active remote collaborator
+    /// currently has `reference` selected (used by Explorer row highlights).
+    pub fn live_peer_selecting(&self, reference: rbx_types::Ref) -> Option<(String, [f32; 3])> {
+        if let Ok(spec) = std::env::var("RUSTUDIO_DEBUG_COLLABORATORS") {
+            if !spec.trim().is_empty() {
+                if let Some(inst) = self.game.doc.dom.get_by_ref(reference) {
+                    for raw in spec.split(';') {
+                        let p: Vec<&str> = raw.split(',').map(str::trim).collect();
+                        if p.len() >= 11 && !p[10].is_empty() && p[10] == inst.name {
+                            let idle = p.get(9).is_some_and(|v| matches!(*v, "1" | "true" | "idle"));
+                            if !idle {
+                                if let (Ok(r), Ok(g), Ok(b)) =
+                                    (p[6].parse::<f32>(), p[7].parse::<f32>(), p[8].parse::<f32>())
+                                {
+                                    return Some((p[0].to_string(), [r, g, b]));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let live = self
+            .cloud
+            .live
+            .as_ref()
+            .filter(|l| l.document_id == Some(self.game.doc.id))?;
+        let sid = live.model.server_id(reference)?;
+        for (&pid, sel) in &live.selections {
+            if Some(pid) == live.own_player || !sel.contains(&sid) {
+                continue;
+            }
+            let uid = live.players.get(&pid).copied().unwrap_or(0);
+            if Some(uid) == live.owner_user {
+                continue;
+            }
+            let player_inst = live
+                .model
+                .reference(pid)
+                .and_then(|r| self.game.doc.dom.get_by_ref(r));
+            if player_inst.is_some_and(|p| {
+                matches!(
+                    p.properties.get(&rbx_dom_weak::ustr("CloudEditPlayerActive")),
+                    Some(rbx_types::Variant::Bool(false))
+                )
+            }) {
+                continue;
+            }
+            let name = player_inst
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| format!("Collaborator {uid}"));
+            let color = self.collaborator_color_for_user(live, uid);
+            return Some((name, color));
+        }
+        None
+    }
+
+    /// Remote collaborators' cursor/selection overlays for an open script tab.
+    pub fn live_script_remote_cursors(
+        &self,
+        reference: rbx_types::Ref,
+    ) -> Vec<(String, [f32; 3], Vec<rustudio_net::jupiter::CursorSpan>)> {
+        if let Ok(spec) = std::env::var("RUSTUDIO_DEBUG_REMOTE_CURSORS") {
+            if !spec.trim().is_empty() {
+                let mut debug_out = Vec::new();
+                for raw in spec.split(';') {
+                    let p: Vec<&str> = raw.split(',').map(str::trim).collect();
+                    if p.len() < 8 {
+                        continue;
+                    }
+                    if let (Ok(r), Ok(g), Ok(b), Ok(al), Ok(ac), Ok(pl), Ok(pc)) = (
+                        p[1].parse::<f32>(),
+                        p[2].parse::<f32>(),
+                        p[3].parse::<f32>(),
+                        p[4].parse::<usize>(),
+                        p[5].parse::<usize>(),
+                        p[6].parse::<usize>(),
+                        p[7].parse::<usize>(),
+                    ) {
+                        debug_out.push((
+                            p[0].to_string(),
+                            [r, g, b],
+                            vec![rustudio_net::jupiter::CursorSpan {
+                                anchor_line: al,
+                                anchor_col: ac,
+                                pos_line: pl,
+                                pos_col: pc,
+                            }],
+                        ));
+                    }
+                }
+                if !debug_out.is_empty() {
+                    return debug_out;
+                }
+            }
+        }
+        let Some(live) = self
+            .cloud
+            .live
+            .as_ref()
+            .filter(|l| l.document_id == Some(self.game.doc.id))
+        else {
+            return Vec::new();
+        };
+        let Some(list) = live.remote_cursors.get(&reference) else {
+            return Vec::new();
+        };
+        let own_last = live.last_remote_cursor_sent.get(&reference).map(|(k, _)| *k);
+        let mut out = Vec::new();
+        for uc in list {
+            if uc.cursors.is_empty() {
+                continue;
+            }
+            let uid = uc.owner_user_id.max(0) as u64;
+            if uid > 0 && Some(uid) == live.owner_user {
+                let matches_own = uc.cursors.first().is_some_and(|c| {
+                    own_last == Some((c.anchor_line, c.anchor_col, c.pos_line, c.pos_col))
+                });
+                if matches_own {
+                    continue;
+                }
+            }
+            let name = if !uc.player_name.is_empty() {
+                uc.player_name.clone()
+            } else {
+                format!("User {uid}")
+            };
+            let color = self.collaborator_color_for_user(live, uid);
+            out.push((name, color, uc.cursors.clone()));
+        }
+        out
+    }
+
+    fn send_collab_status(live: &mut LiveView, status: u32) {
+        if live.last_collab_status == Some(status) {
+            return;
+        }
+        if let Some(svc) = live.collaborators_service {
+            let args = rustudio_net::scripts::collaborator_status_request(status);
+            if live
+                .session
+                .send_event(
+                    svc,
+                    "CollaboratorsService".into(),
+                    "CollaboratorStatusUpdateRequestedSignal".into(),
+                    args,
+                )
+                .is_ok()
+            {
+                live.last_collab_status = Some(status);
+            }
+        }
+    }
+
+    fn ensure_live_scripting_config_sent(live: &mut LiveView) -> Result<(), String> {
+        if !live.script_configuration_sent {
+            if let Some(service) = live.script_service {
+                live.session
+                    .send_event(
+                        service,
+                        "LiveScriptingService".into(),
+                        "LiveEditingClientConfiguration".into(),
+                        vec![rustudio_net::scripts::client_configuration()],
+                    )
+                    .map_err(|e| e.to_string())?;
+                live.script_configuration_sent = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// Registers an open script tab with `LiveScriptingService` (Jupiter OT) or
+    /// `VersionControlService` (Drafts), plus `RemoteCursorService` and collaborator status.
+    pub fn live_script_opened(&mut self, reference: rbx_types::Ref) {
+        let collab_editing = self.live_collab_editing_enabled();
+        let Some((guid, current_source)) = self.game.doc.dom.get_by_ref(reference).and_then(|i| {
+            if !matches!(i.class.as_str(), "Script" | "LocalScript" | "ModuleScript") {
+                return None;
+            }
+            let guid = match i.properties.get(&rbx_dom_weak::ustr("ScriptGuid")) {
+                Some(rbx_types::Variant::String(g)) if !g.is_empty() => g.clone(),
+                _ => return None,
+            };
+            let src = match i.properties.get(&rbx_dom_weak::ustr("Source")) {
+                Some(rbx_types::Variant::String(s)) => s.clone(),
+                _ => String::new(),
+            };
+            Some((guid, src))
+        }) else {
+            return;
+        };
+        let Some(live) = self
+            .cloud
+            .live
+            .as_mut()
+            .filter(|l| l.document_id == Some(self.game.doc.id))
+        else {
+            return;
+        };
+        let Some(_server_id) = live.model.server_id(reference) else {
+            return;
+        };
+        if !collab_editing {
+            if !live.live_ot_sessions.contains_key(&reference) {
+                if let Some(service) = live.script_service {
+                    if Self::ensure_live_scripting_config_sent(live).is_ok() {
+                        let sid = live.next_ot_session_id;
+                        live.next_ot_session_id = live.next_ot_session_id.saturating_add(1);
+                        let mut client =
+                            rustudio_net::jupiter::JupiterClient::new(sid, guid.clone());
+                        client.text = current_source;
+                        if live
+                            .session
+                            .send_event(
+                                service,
+                                "LiveScriptingService".into(),
+                                "BeginEdit".into(),
+                                rustudio_net::scripts::begin_edit(i64::from(sid), &guid),
+                            )
+                            .is_ok()
+                        {
+                            live.ot_by_session_id.insert(sid, reference);
+                            live.live_ot_sessions.insert(reference, client);
+                        }
+                    }
+                }
+                if let Some(rcs) = live.remote_cursor_service {
+                    let _ = live.session.send_event(
+                        rcs,
+                        "RemoteCursorService".into(),
+                        "RequestAllRemoteCursorPositionForScript".into(),
+                        rustudio_net::scripts::remote_cursor_request_all(&guid),
+                    );
+                }
+            }
+            Self::send_collab_status(live, 2);
+        } else {
+            if live.vc_editing_scripts.insert(guid.clone()) {
+                if let Some(vc) = live.version_control_service {
+                    let _ = live.session.send_event(
+                        vc,
+                        "VersionControlService".into(),
+                        "ScriptStartEdit".into(),
+                        rustudio_net::scripts::version_control_start_edit(&guid),
+                    );
+                }
+            }
+            Self::send_collab_status(live, 3);
+        }
+    }
+
+    /// Ends live scripting / draft editing notifications when a script tab closes.
+    pub fn live_script_closed(&mut self, reference: rbx_types::Ref) {
+        let guid = self.game.doc.dom.get_by_ref(reference).and_then(|i| {
+            match i.properties.get(&rbx_dom_weak::ustr("ScriptGuid")) {
+                Some(rbx_types::Variant::String(g)) if !g.is_empty() => Some(g.clone()),
+                _ => None,
+            }
+        });
+        let Some(live) = self
+            .cloud
+            .live
+            .as_mut()
+            .filter(|l| l.document_id == Some(self.game.doc.id))
+        else {
+            return;
+        };
+        if let Some(client) = live.live_ot_sessions.remove(&reference) {
+            live.ot_by_session_id.remove(&client.session_id);
+            live.remote_cursors.remove(&reference);
+            live.last_remote_cursor_sent.remove(&reference);
+            if let Some(rcs) = live.remote_cursor_service {
+                let clear_payload =
+                    rustudio_net::jupiter::encode_remote_cursor(&[], client.timestamps());
+                let _ = live.session.send_event(
+                    rcs,
+                    "RemoteCursorService".into(),
+                    "UpdateClientRemoteCursorPosition".into(),
+                    rustudio_net::scripts::remote_cursor_update(&client.script_guid, clear_payload),
+                );
+            }
+            if let Some(service) = live.script_service {
+                let _ = live.session.send_event(
+                    service,
+                    "LiveScriptingService".into(),
+                    "EndEdit".into(),
+                    rustudio_net::scripts::end_edit(i64::from(client.session_id)),
+                );
+            }
+        }
+        if let Some(g) = guid {
+            if live.vc_editing_scripts.remove(&g) {
+                if let Some(vc) = live.version_control_service {
+                    let _ = live.session.send_event(
+                        vc,
+                        "VersionControlService".into(),
+                        "ScriptStopEdit".into(),
+                        rustudio_net::scripts::version_control_stop_edit(&g),
+                    );
+                }
+            }
+        }
+        if live.live_ot_sessions.is_empty() && live.vc_editing_scripts.is_empty() {
+            Self::send_collab_status(live, 1);
+        }
+    }
+
+    /// Broadcasts the local caret/selection to peers via `RemoteCursorService`
+    /// (throttled in Live Scripting mode).
+    pub fn live_script_cursor_moved(
+        &mut self,
+        reference: rbx_types::Ref,
+        anchor_line: usize,
+        anchor_col: usize,
+        pos_line: usize,
+        pos_col: usize,
+    ) {
+        if self.live_collab_editing_enabled() {
+            return;
+        }
+        let Some(guid) = self.game.doc.dom.get_by_ref(reference).and_then(|i| {
+            match i.properties.get(&rbx_dom_weak::ustr("ScriptGuid")) {
+                Some(rbx_types::Variant::String(g)) if !g.is_empty() => Some(g.clone()),
+                _ => None,
+            }
+        }) else {
+            return;
+        };
+        let Some(live) = self
+            .cloud
+            .live
+            .as_mut()
+            .filter(|l| l.document_id == Some(self.game.doc.id))
+        else {
+            return;
+        };
+        let Some(rcs) = live.remote_cursor_service else {
+            return;
+        };
+        let key = (anchor_line, anchor_col, pos_line, pos_col);
+        if let Some((prev, at)) = live.last_remote_cursor_sent.get(&reference) {
+            if *prev == key || at.elapsed() < std::time::Duration::from_millis(80) {
+                return;
+            }
+        }
+        let ts = live
+            .live_ot_sessions
+            .get(&reference)
+            .map(|c| c.timestamps())
+            .unwrap_or_default();
+        let payload = rustudio_net::jupiter::encode_remote_cursor(
+            &[rustudio_net::jupiter::CursorSpan {
+                anchor_line,
+                anchor_col,
+                pos_line,
+                pos_col,
+            }],
+            ts,
+        );
+        if live
+            .session
+            .send_event(
+                rcs,
+                "RemoteCursorService".into(),
+                "UpdateClientRemoteCursorPosition".into(),
+                rustudio_net::scripts::remote_cursor_update(&guid, payload),
+            )
+            .is_ok()
+        {
+            live.last_remote_cursor_sent
+                .insert(reference, (key, std::time::Instant::now()));
+        }
+    }
+
+    /// Server base source for a script in an active Team Create session (used
+    /// for inline draft diff bars in the script editor gutter).
+    pub fn live_script_base_source(&self, reference: rbx_types::Ref) -> Option<String> {
+        let live = self.cloud.live.as_ref().filter(|l| l.document_id == Some(self.game.doc.id))?;
+        let id = live.model.server_id(reference)?;
+        live.drafts.source(id).map(str::to_string)
+    }
+
+    fn commit_live_draft(&mut self, server_id: u64, overwrite: bool) {
+        let Some(live) = self
+            .cloud
+            .live
+            .as_mut()
+            .filter(|l| l.document_id == Some(self.game.doc.id))
+        else {
+            return;
+        };
+        let Some(reference) = live.model.reference(server_id) else {
+            self.error("The script was removed on the server; use Restore in Drafts to recreate it.");
+            return;
+        };
+        let result = live.drafts.commit_text(server_id, overwrite).and_then(|text| {
+            let inst = self
+                .game
+                .doc
+                .dom
+                .get_by_ref(reference)
+                .ok_or("The script was removed")?;
+            let guid = inst
+                .properties
+                .get(&"ScriptGuid".into())
+                .and_then(|v| {
+                    if let rbx_types::Variant::String(g) = v {
+                        Some(g.clone())
+                    } else {
+                        None
+                    }
+                });
+            if let (Some(service), Some(guid)) = (live.script_service, guid) {
+                Self::ensure_live_scripting_config_sent(live)?;
+                let request = live.next_script_request;
+                live.next_script_request = live
+                    .next_script_request
+                    .checked_add(1)
+                    .ok_or("Script request counter exhausted")?;
+                let base = live
+                    .drafts
+                    .source(server_id)
+                    .ok_or("The server source is unavailable")?;
+                let args = rustudio_net::scripts::replace(request, &guid, base, &text);
+                live.session
+                    .send_event(
+                        service,
+                        "LiveScriptingService".into(),
+                        "SendAtomicOperation".into(),
+                        args,
+                    )
+                    .map_err(|e| e.to_string())?;
+                live.script_commits
+                    .insert(request, (server_id, std::time::Instant::now(), text, false));
+                Ok(true)
+            } else {
+                live.session
+                    .send_property(
+                        server_id,
+                        inst.class.to_string(),
+                        "Source".into(),
+                        rustudio_net::replicator::PropValue::String(text),
+                    )
+                    .map_err(|e| e.to_string())?;
+                live.drafts.submitted(server_id);
+                Ok(false)
+            }
+        });
+        match result {
+            Ok(true) => self.info("Waiting for the server to confirm the script commit"),
+            Ok(false) => self.info("Script draft sent; its recovery copy is retained"),
+            Err(error) => self.error(error),
+        }
+    }
+
     pub fn live_draft_toolbar(&mut self,ui:&mut egui::Ui,reference:rbx_types::Ref) {
         let Some(live)=self.cloud.live.as_ref().filter(|l|l.document_id==Some(self.game.doc.id)) else {return;};
         let Some(id)=live.model.server_id(reference) else {return;};
         let Some(draft)=live.drafts.get(id).cloned() else {
-            ui.label(egui::RichText::new("Live script edits are kept as private drafts until you commit them").small().color(theme::TEXT_DIM));
             return;
         };
         let conflict=live.drafts.conflict(id);
-        let committing=live.script_commits.values().any(|(script,_,_)| *script==id);
+        let committing=live.script_commits.values().any(|(script,_,_,_)| *script==id);
         let server=live.drafts.source(id).unwrap_or("").to_string();
         let mut action=0;
-        ui.horizontal(|ui| {
-            ui.label(if conflict {"Draft conflicts with a newer server version"} else if draft.submitted {"Draft sent to server"} else {"Local draft"});
-            if !draft.submitted && ui.add_enabled(!committing,egui::Button::new(if conflict {"Replace server with my draft"} else {"Commit draft"})).clicked() {action=1;}
-            if ui.add_enabled(!committing,egui::Button::new("Use server version")).clicked() {action=2;}
-        });
-        if conflict {egui::CollapsingHeader::new("Compare server and draft").show(ui,|ui| {
-            ui.columns(2,|cols| {
-                cols[0].label("Server");egui::ScrollArea::both().id_salt(("server_source_diff",id)).max_height(180.0).show(&mut cols[0],|ui|{ui.monospace(&server);});
-                cols[1].label("My draft");egui::ScrollArea::both().id_salt(("draft_source_diff",id)).max_height(180.0).show(&mut cols[1],|ui|{ui.monospace(&draft.text);});
+        egui::Frame::NONE
+            .fill(theme::PANEL_DARK)
+            .stroke(egui::Stroke::new(1.0, if conflict { theme::WARN } else { theme::DIVIDER }))
+            .inner_margin(egui::Margin::symmetric(10, 5))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let dot_col = if conflict { theme::WARN } else { theme::ACCENT };
+                    ui.label(egui::RichText::new("●").size(10.0).color(dot_col));
+                    ui.label(
+                        egui::RichText::new(if conflict {
+                            "Draft conflicts with a newer server version"
+                        } else if draft.submitted {
+                            "Draft sent to server"
+                        } else {
+                            "Uncommitted draft"
+                        })
+                        .size(12.0)
+                        .color(if conflict { theme::WARN } else { theme::TEXT }),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(
+                                !committing,
+                                egui::Button::new(egui::RichText::new("Discard").size(11.5).color(theme::TEXT_DIM)),
+                            )
+                            .on_hover_text("Revert to the server version")
+                            .clicked()
+                        {
+                            action = 2;
+                        }
+                        if !draft.submitted {
+                            let label = if conflict { "Replace Server" } else { "Commit" };
+                            if ui
+                                .add_enabled(
+                                    !committing,
+                                    egui::Button::new(egui::RichText::new(label).size(11.5).color(egui::Color32::WHITE))
+                                        .fill(theme::ACCENT),
+                                )
+                                .clicked()
+                            {
+                                action = 1;
+                            }
+                        }
+                    });
+                });
             });
-        });}
-        if action==1 {
-            let live=self.cloud.live.as_mut().unwrap();
-            let result=live.drafts.commit_text(id,conflict).and_then(|text| {
-                let inst=self.game.doc.dom.get_by_ref(reference).ok_or("The script was removed")?;
-                let guid=inst.properties.get(&"ScriptGuid".into()).and_then(|v| if let rbx_types::Variant::String(g)=v {Some(g.clone())} else {None});
-                if let (Some(service),Some(guid))=(live.script_service,guid) {
-                    if !live.script_configuration_sent {
-                        live.session.send_event(service,"LiveScriptingService".into(),"LiveEditingClientConfiguration".into(),vec![rustudio_net::scripts::client_configuration()]).map_err(|e|e.to_string())?;
-                        live.script_configuration_sent=true;
-                    }
-                    let request=live.next_script_request;live.next_script_request=live.next_script_request.checked_add(1).ok_or("Script request counter exhausted")?;
-                    let base=live.drafts.source(id).ok_or("The server source is unavailable")?;
-                    let args=rustudio_net::scripts::replace(request,&guid,base,&text);
-                    live.session.send_event(service,"LiveScriptingService".into(),"SendAtomicOperation".into(),args).map_err(|e|e.to_string())?;
-                    live.script_commits.insert(request,(id,std::time::Instant::now(),text));
-                    Ok(true)
-                } else {
-                    live.session.send_property(id,inst.class.to_string(),"Source".into(),rustudio_net::replicator::PropValue::String(text)).map_err(|e|e.to_string())?;
-                    live.drafts.submitted(id);Ok(false)
-                }
+        if conflict {
+            egui::CollapsingHeader::new("Compare server and draft").show(ui, |ui| {
+                crate::drafts_panel::draw_source_diff(
+                    ui,
+                    ("live_draft_diff", id),
+                    "Server",
+                    "My Draft",
+                    &server,
+                    &draft.text,
+                    200.0,
+                );
             });
-            match result {Ok(true)=>self.info("Waiting for the server to confirm the script commit"),Ok(false)=>self.info("Script draft sent; its recovery copy is retained"),Err(error)=>self.error(error)}
-        } else if action==2 {self.discard_live_draft(reference);}
+        }
+        if action == 1 {
+            self.commit_live_draft(id, conflict);
+        } else if action == 2 {
+            self.discard_live_draft(reference);
+        }
     }
 
     pub fn discard_live_draft(&mut self,reference:rbx_types::Ref) {
         let Some(live)=self.cloud.live.as_mut() else {return;};
         let Some(id)=live.model.server_id(reference) else {return;};
-        if let Some(source)=live.drafts.discard(id) {
-            self.game.doc.set_props("Discard script draft",vec![(reference,"Source".into(),rbx_types::Variant::String(source.clone()))],None);
-            if let Some(buf)=self.scripts.bufs.get_mut(&reference) {buf.text=source;}
+        self.discard_live_draft_by_id(id);
+    }
+
+    fn discard_live_draft_by_id(&mut self, server_id: u64) {
+        let Some(live) = self.cloud.live.as_mut() else {
+            return;
+        };
+        live.deleted_drafts.remove(&server_id);
+        let reference = live.model.reference(server_id);
+        if let Some(source) = live.drafts.discard(server_id) {
+            if let Some(reference) = reference {
+                if self.game.doc.dom.get_by_ref(reference).is_some() {
+                    self.game.doc.set_props(
+                        "Discard script draft",
+                        vec![(reference, "Source".into(), rbx_types::Variant::String(source.clone()))],
+                        None,
+                    );
+                    if let Some(buf) = self.scripts.bufs.get_mut(&reference) {
+                        buf.text = source;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Dockable native Drafts panel (`Tab::Drafts`, Window > Script > Drafts).
+    pub fn drafts_panel_ui(&mut self, ui: &mut egui::Ui) {
+        let collab_editing = self.live_collab_editing_enabled();
+        let (live_active, entries) = if let Some(live) = self
+            .cloud
+            .live
+            .as_ref()
+            .filter(|l| l.document_id == Some(self.game.doc.id))
+        {
+            let mut list: Vec<crate::drafts_panel::DraftEntry> = Vec::new();
+            let mut ids: Vec<u64> = live.drafts.ids().collect();
+            ids.sort_unstable();
+            for sid in ids {
+                let Some(draft) = live.drafts.get(sid) else {
+                    continue;
+                };
+                let server_source = live.drafts.source(sid).unwrap_or("").to_string();
+                let script_ref = live
+                    .model
+                    .reference(sid)
+                    .filter(|r| self.game.doc.dom.get_by_ref(*r).is_some());
+                let (name, full_path, class_name, script_guid, deleted_on_server) =
+                    if let Some(r) = script_ref {
+                        let inst = self.game.doc.dom.get_by_ref(r).unwrap();
+                        let guid = match inst.properties.get(&rbx_dom_weak::ustr("ScriptGuid")) {
+                            Some(rbx_types::Variant::String(g)) => g.clone(),
+                            _ => String::new(),
+                        };
+                        (
+                            inst.name.clone(),
+                            crate::live_sync::path(&self.game.doc, r),
+                            inst.class.to_string(),
+                            guid,
+                            false,
+                        )
+                    } else if let Some((name, class, guid)) = live.deleted_drafts.get(&sid) {
+                        (
+                            name.clone(),
+                            live.labels
+                                .get(&sid)
+                                .cloned()
+                                .unwrap_or_else(|| name.clone()),
+                            class.clone(),
+                            guid.clone(),
+                            true,
+                        )
+                    } else {
+                        (
+                            format!("Script #{sid}"),
+                            format!("Deleted script #{sid}"),
+                            "Script".to_string(),
+                            String::new(),
+                            true,
+                        )
+                    };
+                let status = if deleted_on_server {
+                    crate::drafts_panel::DraftEntryStatus::DeletedOnServer
+                } else if live.drafts.conflict(sid) {
+                    crate::drafts_panel::DraftEntryStatus::Conflict
+                } else if draft.submitted {
+                    crate::drafts_panel::DraftEntryStatus::Submitted
+                } else {
+                    crate::drafts_panel::DraftEntryStatus::Modified
+                };
+                let mut peer_editors = Vec::new();
+                if !script_guid.is_empty() {
+                    if let Some(uids) = live.vc_script_editors.get(&script_guid) {
+                        for &uid in uids {
+                            if Some(uid) == live.owner_user {
+                                continue;
+                            }
+                            let label = live
+                                .players
+                                .iter()
+                                .find(|(_, &u)| u == uid)
+                                .and_then(|(&pid, _)| live.model.reference(pid))
+                                .and_then(|r| self.game.doc.dom.get_by_ref(r))
+                                .map(|p| p.name.clone())
+                                .unwrap_or_else(|| format!("User {uid}"));
+                            peer_editors.push(label);
+                        }
+                        peer_editors.sort();
+                    }
+                }
+                list.push(crate::drafts_panel::DraftEntry {
+                    script_ref,
+                    server_id: sid,
+                    script_guid,
+                    name,
+                    full_path,
+                    class_name,
+                    status,
+                    base_source: draft.base.clone(),
+                    draft_source: draft.text.clone(),
+                    server_source,
+                    peer_editors,
+                });
+            }
+            list.sort_by(|a, b| a.full_path.cmp(&b.full_path));
+            (true, list)
+        } else {
+            (false, Vec::new())
+        };
+
+        let actions = crate::drafts_panel::drafts_panel_ui(
+            ui,
+            &mut self.drafts_panel,
+            &entries,
+            live_active,
+            collab_editing,
+        );
+        for action in actions {
+            match action {
+                crate::drafts_panel::DraftsAction::OpenScript(r) => {
+                    self.open_script.push(r);
+                }
+                crate::drafts_panel::DraftsAction::Commit(ids) => {
+                    for sid in ids {
+                        self.commit_live_draft(sid, false);
+                    }
+                }
+                crate::drafts_panel::DraftsAction::CommitReplacing(sid) => {
+                    self.commit_live_draft(sid, true);
+                }
+                crate::drafts_panel::DraftsAction::Discard(ids) => {
+                    for sid in ids {
+                        self.discard_live_draft_by_id(sid);
+                    }
+                }
+                crate::drafts_panel::DraftsAction::Restore(sid) => {
+                    let restore_info = self.cloud.live.as_ref().and_then(|live| {
+                        let draft = live.drafts.get(sid)?.text.clone();
+                        let (name, class, _) = live
+                            .deleted_drafts
+                            .get(&sid)
+                            .cloned()
+                            .unwrap_or_else(|| ("RestoredScript".into(), "Script".into(), String::new()));
+                        Some((name, class, draft))
+                    });
+                    if let Some((name, class, text)) = restore_info {
+                        let target_service = match class.as_str() {
+                            "LocalScript" => "StarterPlayer",
+                            "ModuleScript" => "ReplicatedStorage",
+                            _ => "ServerScriptService",
+                        };
+                        let parent = self
+                            .game
+                            .doc
+                            .dom
+                            .root()
+                            .children()
+                            .iter()
+                            .copied()
+                            .find(|&c| {
+                                self.game
+                                    .doc
+                                    .dom
+                                    .get_by_ref(c)
+                                    .is_some_and(|i| i.class.as_str() == target_service)
+                            })
+                            .or_else(|| self.game.doc.workspace())
+                            .unwrap_or_else(|| self.game.doc.dom.root_ref());
+                        let new_ref = self.game.doc.insert(
+                            parent,
+                            rbx_dom_weak::InstanceBuilder::new(class)
+                                .with_name(name.clone())
+                                .with_property("Source", rbx_types::Variant::String(text)),
+                        );
+                        self.discard_live_draft_by_id(sid);
+                        self.open_script.push(new_ref);
+                        self.info(format!("Restored deleted draft \"{name}\" under {target_service}."));
+                    }
+                }
+            }
         }
     }
 
     /// Sends one frame's journal marks, planned by [`crate::live_sync`].
     fn send_live_edits(&mut self, live: &mut LiveView, marks: &[rustudio_core::doc::Mark]) {
         use crate::live_sync::LiveOp;
+        let collab_editing = self.live_collab_editing_enabled();
         crate::live_sync::renew_shared_script_guids(&mut self.game.doc, &live.model, marks);
         let session = &live.session;
         let plan = crate::live_sync::plan(&self.game.doc, &mut live.model, marks, &mut || session.allocate_id().map_err(|e| e.to_string()));
@@ -1118,7 +1978,105 @@ impl Editor {
                     (reference, path.clone(), format!("set {path}.{name}"), live.session.send_property(id, class, name, value))
                 }
                 LiveOp::Source { id, text } => {
-                    if let Err(error) = live.drafts.edit(id, text) { self.warn(error); }
+                    let reference = live.model.reference(id);
+                    if collab_editing {
+                        if let Err(error) = live.drafts.edit(id, text) {
+                            self.warn(error);
+                        } else if let Some(guid) = reference
+                            .and_then(|r| self.game.doc.prop(r, "ScriptGuid"))
+                            .and_then(|v| match v {
+                                rbx_types::Variant::String(g) if !g.is_empty() => Some(g),
+                                _ => None,
+                            })
+                        {
+                            if live.vc_editing_scripts.insert(guid.clone()) {
+                                if let Some(vc) = live.version_control_service {
+                                    let _ = live.session.send_event(
+                                        vc,
+                                        "VersionControlService".into(),
+                                        "ScriptStartEdit".into(),
+                                        rustudio_net::scripts::version_control_start_edit(&guid),
+                                    );
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    // Live Scripting mode (Roblox Studio default): sync edits straight to the server!
+                    let mut synced_via_ot = false;
+                    if let (Some(r), Some(service)) = (reference, live.script_service) {
+                        if let Some(client) = live.live_ot_sessions.get_mut(&r) {
+                            if client.opened {
+                                if let Some(jupiter_op) = client.local_edit(&text) {
+                                    let args = rustudio_net::scripts::send_operation(
+                                        i64::from(client.session_id),
+                                        jupiter_op.to_json(),
+                                    );
+                                    if let Err(error) = live.session.send_event(
+                                        service,
+                                        "LiveScriptingService".into(),
+                                        "SendOperation".into(),
+                                        args,
+                                    ) {
+                                        self.warn(format!("Live Scripting: failed to send edit: {error}"));
+                                    } else {
+                                        live.drafts.receive(id, text.clone());
+                                        synced_via_ot = true;
+                                    }
+                                } else {
+                                    synced_via_ot = true;
+                                }
+                            }
+                        }
+                    }
+                    if !synced_via_ot {
+                        let inst_meta = reference.and_then(|r| self.game.doc.dom.get_by_ref(r)).map(|i| {
+                            let guid = match i.properties.get(&rbx_dom_weak::ustr("ScriptGuid")) {
+                                Some(rbx_types::Variant::String(g)) if !g.is_empty() => Some(g.clone()),
+                                _ => None,
+                            };
+                            (i.class.to_string(), guid)
+                        });
+                        if let (Some(service), Some((_, Some(guid))), Some(base)) = (
+                            live.script_service,
+                            inst_meta.as_ref(),
+                            live.drafts.source(id).map(str::to_string),
+                        ) {
+                            if Self::ensure_live_scripting_config_sent(live).is_ok() {
+                                let request = live.next_script_request;
+                                live.next_script_request = live.next_script_request.saturating_add(1);
+                                let args = rustudio_net::scripts::replace(request, guid, &base, &text);
+                                match live.session.send_event(
+                                    service,
+                                    "LiveScriptingService".into(),
+                                    "SendAtomicOperation".into(),
+                                    args,
+                                ) {
+                                    Ok(()) => {
+                                        live.script_commits.insert(
+                                            request,
+                                            (id, std::time::Instant::now(), text.clone(), true),
+                                        );
+                                        live.drafts.receive(id, text);
+                                    }
+                                    Err(error) => {
+                                        self.warn(format!("Live Scripting: atomic update failed: {error}"));
+                                    }
+                                }
+                            }
+                        } else if let Some((class, _)) = inst_meta {
+                            if let Err(error) = live.session.send_property(
+                                id,
+                                class,
+                                "Source".into(),
+                                rustudio_net::replicator::PropValue::String(text.clone()),
+                            ) {
+                                self.warn(format!("Live Scripting: source property update failed: {error}"));
+                            } else {
+                                live.drafts.receive(id, text);
+                            }
+                        }
+                    }
                     continue;
                 }
                 LiveOp::Delete { reference, id } => {
@@ -1126,7 +2084,9 @@ impl Editor {
                     let label = format!("deleted {path}");
                     log::info!("Team Create: {label} ({id:#x})");
                     live.deleted.insert(id, (reference, path.clone(), label.clone()));
-                    (reference, path, label, live.session.send_delete(id))
+                    let res = live.session.send_delete(id);
+                    let _ = live.session.send_destroy_instances(vec![id]);
+                    (reference, path, label, res)
                 }
             };
             match result {
@@ -1354,12 +2314,203 @@ impl Editor {
                         if let rustudio_net::replicator::RepOp::Event {id,name,args} = &op {
                             if Some(*id)==live.script_service && name=="LiveScriptingService.SendAtomicUpdateResponse" {
                                 use rustudio_net::replicator::PropValue as P;
-                                if let [P::Int(request),P::Enum(status)]=args.as_slice() {
-                                    if let Some((script,_,text))=live.script_commits.remove(request) {
-                                        match status {
-                                            0=>{live.drafts.confirmed(script,text);self.info("Script draft committed by the Team Create server");},
-                                            2=>{live.drafts.rejected(script);self.warn("The script changed on the server; your draft was retained for comparison");},
-                                            _=>self.error("The server rejected the script commit; your draft was retained"),
+                                if let [P::Int(request) | P::Int64(request), P::Enum(status)] = args.as_slice() {
+                                    if let Some((script,_,text,is_live_auto))=live.script_commits.remove(request) {
+                                        match (status, is_live_auto) {
+                                            (0, true) => {
+                                                live.drafts.confirmed(script, text);
+                                            }
+                                            (0, false) => {
+                                                live.drafts.confirmed(script, text);
+                                                self.info("Script draft committed by the Team Create server");
+                                            }
+                                            (2, true) => {
+                                                self.warn("Live Scripting: script changed concurrently on the server");
+                                            }
+                                            (2, false) => {
+                                                live.drafts.rejected(script);
+                                                self.warn("The script changed on the server; your draft was retained for comparison");
+                                            }
+                                            (_, true) => {
+                                                self.warn("Live Scripting: server rejected script update");
+                                            }
+                                            (_, false) => {
+                                                self.error("The server rejected the script commit; your draft was retained");
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if Some(*id) == live.script_service && name == "LiveScriptingService.OpenedWithSource" {
+                                use rustudio_net::replicator::PropValue as P;
+                                if let [P::Int(sid) | P::Int64(sid), P::String(source)] = args.as_slice() {
+                                    if let Some(&script_ref) = live.ot_by_session_id.get(&(*sid as i32)) {
+                                        if let Some(client) = live.live_ot_sessions.get_mut(&script_ref) {
+                                            client.on_opened(source.clone());
+                                        }
+                                        if let Some(server_id) = live.model.server_id(script_ref) {
+                                            live.drafts.receive(server_id, source.clone());
+                                        }
+                                        if let Some(inst) = live.model.dom_mut().get_by_ref_mut(script_ref) {
+                                            inst.properties.insert(
+                                                rbx_dom_weak::ustr("Source"),
+                                                rbx_types::Variant::String(source.clone()),
+                                            );
+                                        }
+                                        if let Some(buf) = self.scripts.bufs.get_mut(&script_ref) {
+                                            buf.text = source.clone();
+                                        }
+                                        live_marks.push(rustudio_core::doc::Mark::Prop(
+                                            script_ref,
+                                            rbx_dom_weak::ustr("Source"),
+                                        ));
+                                    }
+                                }
+                            }
+                            if Some(*id) == live.script_service && name == "LiveScriptingService.SendOperation" {
+                                use rustudio_net::replicator::PropValue as P;
+                                if let [P::Int(sid) | P::Int64(sid), P::String(op_json)] = args.as_slice() {
+                                    if let Ok(remote_op) = rustudio_net::jupiter::JupiterOp::from_json(op_json) {
+                                        if let Some(&script_ref) = live.ot_by_session_id.get(&(*sid as i32)) {
+                                            if let Some(client) = live.live_ot_sessions.get_mut(&script_ref) {
+                                                let (new_text, transformed_atoms) = client.receive_remote(&remote_op);
+                                                if let Some(server_id) = live.model.server_id(script_ref) {
+                                                    live.drafts.receive(server_id, new_text.clone());
+                                                }
+                                                if let Some(inst) = live.model.dom_mut().get_by_ref_mut(script_ref) {
+                                                    inst.properties.insert(
+                                                        rbx_dom_weak::ustr("Source"),
+                                                        rbx_types::Variant::String(new_text.clone()),
+                                                    );
+                                                }
+                                                if let Some(buf) = self.scripts.bufs.get_mut(&script_ref) {
+                                                    buf.text = new_text.clone();
+                                                }
+                                                // Shift the local TextEdit caret/selection around remote edits cleanly.
+                                                let ed_id = egui::Id::new(("script_text", script_ref));
+                                                if let Some(mut st) = egui::TextEdit::load_state(ctx, ed_id) {
+                                                    if let Some(cr) = st.cursor.char_range() {
+                                                        let max_ch = new_text.chars().count();
+                                                        let p = rustudio_net::jupiter::transform_char_offset(
+                                                            cr.primary.index.0,
+                                                            &transformed_atoms,
+                                                        )
+                                                        .min(max_ch);
+                                                        let s = rustudio_net::jupiter::transform_char_offset(
+                                                            cr.secondary.index.0,
+                                                            &transformed_atoms,
+                                                        )
+                                                        .min(max_ch);
+                                                        st.cursor.set_char_range(Some(
+                                                            egui::text::CCursorRange::two(
+                                                                egui::text::CCursor::new(s),
+                                                                egui::text::CCursor::new(p),
+                                                            ),
+                                                        ));
+                                                        st.store(ctx, ed_id);
+                                                    }
+                                                }
+                                                live_marks.push(rustudio_core::doc::Mark::Prop(
+                                                    script_ref,
+                                                    rbx_dom_weak::ustr("Source"),
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if Some(*id) == live.script_service
+                                && (name == "LiveScriptingService.KickFromEdit"
+                                    || name == "LiveScriptingService.FailedToOpen")
+                            {
+                                use rustudio_net::replicator::PropValue as P;
+                                if let Some(P::Int(sid) | P::Int64(sid)) = args.first() {
+                                    if let Some(script_ref) = live.ot_by_session_id.remove(&(*sid as i32)) {
+                                        live.live_ot_sessions.remove(&script_ref);
+                                        live.remote_cursors.remove(&script_ref);
+                                    }
+                                }
+                                if let Some(P::String(msg)) = args.get(1) {
+                                    if !msg.is_empty() {
+                                        self.warn(format!("Live Scripting: {msg}"));
+                                    }
+                                }
+                            }
+                            if Some(*id) == live.script_service && name == "LiveScriptingService.BroadcastMessage" {
+                                use rustudio_net::replicator::PropValue as P;
+                                if let Some(P::String(msg)) = args.first() {
+                                    match args.get(1) {
+                                        Some(P::Enum(1)) => self.warn(format!("Team Create: {msg}")),
+                                        Some(P::Enum(2)) => self.error(format!("Team Create: {msg}")),
+                                        _ => self.info(format!("Team Create: {msg}")),
+                                    }
+                                }
+                            }
+                            if Some(*id) == live.remote_cursor_service
+                                && (name == "RemoteCursorService.BroadcastRemoteCursorPositions"
+                                    || name == "RemoteCursorService.BroadcastRemoteCursorPositionsWithConnectionId")
+                            {
+                                use rustudio_net::replicator::PropValue as P;
+                                let (target_ref, json_opt): (Option<rbx_types::Ref>, Option<&str>) = match args.as_slice() {
+                                    [P::String(guid), P::String(json)] => {
+                                        let r = live
+                                            .live_ot_sessions
+                                            .iter()
+                                            .find(|(_, c)| c.script_guid == *guid)
+                                            .map(|(&r, _)| r)
+                                            .or_else(|| {
+                                                live.model.dom_mut().descendants().find_map(|i| {
+                                                    matches!(
+                                                        i.properties.get(&rbx_dom_weak::ustr("ScriptGuid")),
+                                                        Some(rbx_types::Variant::String(g)) if g == guid
+                                                    )
+                                                    .then_some(i.referent())
+                                                })
+                                            });
+                                        (r, Some(json.as_str()))
+                                    }
+                                    [P::Int(cid) | P::Int64(cid), P::String(json)] => {
+                                        (live.ot_by_session_id.get(&(*cid as i32)).copied(), Some(json.as_str()))
+                                    }
+                                    [P::Ref(Some(script_sid)), P::String(json)] => {
+                                        (live.model.reference(*script_sid), Some(json.as_str()))
+                                    }
+                                    _ => (None, None),
+                                };
+                                if let (Some(script_ref), Some(json)) = (target_ref, json_opt) {
+                                    let incoming = rustudio_net::jupiter::decode_remote_cursors(json);
+                                    log::debug!(
+                                        "Team Create remote cursors ({name}): {} peer(s) for {script_ref:?}",
+                                        incoming.len()
+                                    );
+                                    let slot = live.remote_cursors.entry(script_ref).or_default();
+                                    for uc in incoming {
+                                        slot.retain(|existing| existing.owner_user_id != uc.owner_user_id);
+                                        if !uc.cursors.is_empty() {
+                                            slot.push(uc);
+                                        }
+                                    }
+                                }
+                            }
+                            if Some(*id) == live.version_control_service
+                                && (name == "VersionControlService.ScriptEditorAdded"
+                                    || name == "VersionControlService.ScriptEditorRemoved")
+                            {
+                                use rustudio_net::replicator::PropValue as P;
+                                if let Some(P::String(guid)) = args.first() {
+                                    let editor_uid = match args.get(1) {
+                                        Some(P::Int(u) | P::Int64(u)) if *u > 0 => Some(*u as u64),
+                                        Some(P::Ref(Some(pid))) => live.players.get(pid).copied(),
+                                        _ => None,
+                                    };
+                                    if let Some(uid) = editor_uid {
+                                        if name.ends_with("Added") {
+                                            live.vc_script_editors
+                                                .entry(guid.clone())
+                                                .or_default()
+                                                .insert(uid);
+                                        } else if let Some(set) = live.vc_script_editors.get_mut(guid) {
+                                            set.remove(&uid);
                                         }
                                     }
                                 }
@@ -1377,7 +2528,7 @@ impl Editor {
                                 } else if let Some(save) = live.save_pending.take() {
                                     let version = match args.get(1) {
                                         Some(P::Dictionary(metadata)) => metadata.iter().find_map(|(key, value)| match (key.as_str(), value) {
-                                            ("version_number", P::Int(v)) if *v > 0 => Some(*v as u64),
+                                            ("version_number", P::Int(v) | P::Int64(v)) if *v > 0 => Some(*v as u64),
                                             _ => None,
                                         }),
                                         _ => None,
@@ -1501,7 +2652,26 @@ impl Editor {
                             Op::NewInstance { id, .. } | Op::Reparent { id, .. } => Some((*id, None)),
                             Op::ChangeProperty { id, name, .. } => Some((*id, Some(name.clone()))),
                             Op::ChangeAttribute { id, .. } => Some((*id, Some("Attributes".to_string()))),
-                            Op::DeleteInstance { .. } => { live_rebuild = true; None }
+                            Op::DeleteInstance { id } => {
+                                if live.drafts.get(*id).is_some() {
+                                    if let Some(inst) = live
+                                        .model
+                                        .reference(*id)
+                                        .and_then(|r| live.model.dom_mut().get_by_ref(r))
+                                    {
+                                        let guid = match inst.properties.get(&rbx_dom_weak::ustr("ScriptGuid")) {
+                                            Some(rbx_types::Variant::String(g)) => g.clone(),
+                                            _ => String::new(),
+                                        };
+                                        live.deleted_drafts.insert(
+                                            *id,
+                                            (inst.name.clone(), inst.class.to_string(), guid),
+                                        );
+                                    }
+                                }
+                                live_rebuild = true;
+                                None
+                            }
                             Op::JoinDataBegin => { live_rebuild = true; None }
                             // A listed service may be made here, with children parked for it.
                             Op::Services(_) => { live_rebuild = true; None }
@@ -1566,7 +2736,29 @@ impl Editor {
                         let title = live.origin.as_ref().map(|o| o.name.clone())
                             .unwrap_or_else(|| format!("Place {}", live.place));
                         let mut document = Document::from_play_dom(dom, format!("{title} (Live)"));
-                        document.cloud = live.origin.clone();
+                        let origin = live.origin.clone().unwrap_or_else(|| CloudOrigin {
+                            universe_id: live.universe,
+                            place_id: live.place,
+                            name: title.clone(),
+                            experience: title.clone(),
+                            team_create: Some(true),
+                            ..CloudOrigin::default()
+                        });
+                        if let Some(root_inst) = document.dom.get_by_ref_mut(document.dom.root_ref()) {
+                            let place_k = rbx_dom_weak::ustr("PlaceId");
+                            if !root_inst.properties.contains_key(&place_k) {
+                                root_inst
+                                    .properties
+                                    .insert(place_k, rbx_types::Variant::Int64(live.place as i64));
+                            }
+                            let game_k = rbx_dom_weak::ustr("GameId");
+                            if !root_inst.properties.contains_key(&game_k) {
+                                root_inst
+                                    .properties
+                                    .insert(game_k, rbx_types::Variant::Int64(live.universe as i64));
+                            }
+                        }
+                        document.cloud = Some(origin);
                         document.ensure_current_camera(); // Studio's own, never sent (live_sync::local_camera)
                         self.set_document(document);
                         // A test run's --camera holds for the live document too.
@@ -1581,6 +2773,18 @@ impl Editor {
                         Self::sync_live_peers_from_dom(&self.game.doc.dom, &mut live);
                         live.publish_service = self.game.doc.dom.descendants().find(|i| i.class.as_str()=="TeamCreatePublishService").and_then(|i| live.model.server_id(i.referent()));
                         live.script_service=self.game.doc.dom.descendants().find(|i|i.class.as_str()=="LiveScriptingService").and_then(|i|live.model.server_id(i.referent()));
+                        live.version_control_service = self.game.doc.dom.descendants().find(|i| i.class.as_str() == "VersionControlService").and_then(|i| live.model.server_id(i.referent()));
+                        live.remote_cursor_service = self.game.doc.dom.descendants().find(|i| i.class.as_str() == "RemoteCursorService").and_then(|i| live.model.server_id(i.referent()));
+                        live.collaborators_service = self.game.doc.dom.descendants().find(|i| i.class.as_str() == "CollaboratorsService").and_then(|i| live.model.server_id(i.referent()));
+                        if let Some(vc) = live.version_control_service {
+                            let _ = live.session.send_event(
+                                vc,
+                                "VersionControlService".into(),
+                                "RequestAllEditorsSignal".into(),
+                                rustudio_net::scripts::version_control_request_editors(),
+                            );
+                        }
+                        Self::send_collab_status(&mut live, 1);
                         self.cloud.open = false;
                         self.info(format!("Joined live Team Create place {}: {} instances", live.place, live.model.instance_count()));
                         if (live.terrain_lods.is_empty() && terrain_packets.is_empty()
@@ -1700,8 +2904,19 @@ impl Editor {
         if live.document_id.is_some() {
             self.collect_live_collaborators(&live);
         }
-        let timed_out:Vec<_>=live.script_commits.iter().filter_map(|(request,(_,sent,_))| (sent.elapsed()>std::time::Duration::from_secs(60)).then_some(*request)).collect();
-        for request in timed_out {live.script_commits.remove(&request);self.warn("The server has not confirmed the script commit; the local draft is retained");}
+        let timed_out: Vec<(i64, bool)> = live
+            .script_commits
+            .iter()
+            .filter_map(|(request, (_, sent, _, is_live_auto))| {
+                (sent.elapsed() > std::time::Duration::from_secs(60)).then_some((*request, *is_live_auto))
+            })
+            .collect();
+        for (request, is_live_auto) in timed_out {
+            live.script_commits.remove(&request);
+            if !is_live_auto {
+                self.warn("The server has not confirmed the script commit; the local draft is retained");
+            }
+        }
         if let Err(error)=live.drafts.flush_due() {self.warn(error);}
         if keep {
             self.cloud.live = Some(live);
@@ -1884,25 +3099,7 @@ impl Editor {
             if let Some(pid) = player_server_id {
                 seen_players.insert(pid);
             }
-            // Studio 0.748: CollaboratorColor3.
-            let color = match inst.properties.get(&"CollaboratorColor3".into()) {
-                Some(rbx_types::Variant::Color3(c)) => [c.r, c.g, c.b],
-                _ => [80.0 / 255.0, 190.0 / 255.0, 1.0],
-            };
-            // Studio 0.748 collaborator selection Highlight:
-            // FillColor = OutlineColor = CollaboratorColor3, FillTransparency = 0.75 (alpha 0.25),
-            // OutlineTransparency = 0.0 (alpha 1.0), DepthMode = Occluded (on_top = false).
-            if let Some(selection) = player_server_id.and_then(|id| live.selections.get(&id)) {
-                push_selection_highlight(
-                    &self.game.doc,
-                    &self.game.scene,
-                    &mut self.game.extra_highlights,
-                    selection,
-                    color,
-                );
-            }
-            // Studio 0.748: skip idle collaborators
-            // (`Collaborator.IsIdle`, or `!Player.CloudEditPlayerActive` if absent).
+            // Skip idle collaborators before adding selection highlights or 3D camera gizmos.
             let is_idle = match inst.properties.get(&"IsIdle".into()) {
                 Some(rbx_types::Variant::Bool(b)) => *b,
                 _ => player_inst.is_some_and(|p| matches!(
@@ -1912,6 +3109,20 @@ impl Editor {
             };
             if is_idle {
                 continue;
+            }
+            let color = match inst.properties.get(&"CollaboratorColor3".into()) {
+                Some(rbx_types::Variant::Color3(c)) => [c.r, c.g, c.b],
+                _ => [80.0 / 255.0, 190.0 / 255.0, 1.0],
+            };
+            // Collaborator selection highlight: occluded, 25% fill alpha, solid outline.
+            if let Some(selection) = player_server_id.and_then(|id| live.selections.get(&id)) {
+                push_selection_highlight(
+                    &self.game.doc,
+                    &self.game.scene,
+                    &mut self.game.extra_highlights,
+                    selection,
+                    color,
+                );
             }
             // Studio 0.748: reads Player.CloudEditCameraCoordinateFrame,
             // falling back to Collaborator.CFrame if the Player lacks it.
@@ -1945,6 +3156,12 @@ impl Editor {
             else {
                 continue;
             };
+            if matches!(
+                player_inst.properties.get(&"CloudEditPlayerActive".into()),
+                Some(rbx_types::Variant::Bool(false))
+            ) {
+                continue;
+            }
             let color = [80.0 / 255.0, 190.0 / 255.0, 1.0];
             if let Some(selection) = live.selections.get(&pid) {
                 push_selection_highlight(
@@ -1954,12 +3171,6 @@ impl Editor {
                     selection,
                     color,
                 );
-            }
-            if matches!(
-                player_inst.properties.get(&"CloudEditPlayerActive".into()),
-                Some(rbx_types::Variant::Bool(false))
-            ) {
-                continue;
             }
             let Some(rbx_types::Variant::CFrame(frame)) =
                 player_inst.properties.get(&"CloudEditCameraCoordinateFrame".into())
@@ -2333,7 +3544,7 @@ impl Editor {
                 );
                 ui.add_space(6.0);
                 ui.label(
-                    "Joining a live Team Create session from RusTudio uses an unofficial implementation \
+                    "Joining a live Team Create session from Rustudio uses an unofficial implementation \
                      of Roblox's live replication protocol. Using it may risk account moderation or \
                      unexpected sync issues compared to opening a local copy.",
                 );
@@ -2527,7 +3738,7 @@ impl Editor {
         self.game.cam.focus = self.game.cam.pos + self.game.cam.forward() * 32.0;
     }
 
-    pub(crate) fn open_script_by_guid(&mut self, guid: &str) {
+    pub(crate) fn open_script_by_guid(&mut self, guid: &str, line: Option<usize>) {
         if let Some(reference) = self
             .game
             .doc
@@ -2542,6 +3753,9 @@ impl Editor {
             .map(|i| i.referent())
         {
             self.open_script.push(reference);
+            if let Some(ln) = line.filter(|&l| l > 0) {
+                self.scripts.goto.insert(reference, ln);
+            }
         }
     }
 

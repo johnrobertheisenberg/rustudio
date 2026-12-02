@@ -20,8 +20,11 @@
 const TABLE: [i32; 9] = [100_000_000, 8, 4, 3, 2, -3, -4, -8, -16];
 /// PhysicsImprovedCyclicExecutiveThrottleThresholdTenth (Studio = 8) / 10.
 const BUDGET: f32 = 0.8;
-/// Steps owed at which the level rises regardless of cost (Studio = 2).
+/// Steps owed at which the level rises when physics cost is elevated (Studio = 2).
 const LATE_STEPS: u32 = 2;
+/// Ignore the first few unthrottled 60 Hz frames so cold-start hitches (shader/asset
+/// init, OS scheduling) don't seed `full_ms` with a spike and rocket throttle to level 8.
+const WARMUP_FRAMES: u32 = 4;
 /// The stepped fraction at or below which a frame runs only
 /// `mech::THROTTLED_MAX_PHYSICS_STEPS` world steps (0.4).
 const THROTTLED_STEPS_FRACTION: f32 = 0.4;
@@ -59,6 +62,8 @@ pub struct Throttle {
     level: u8,
     /// 60 Hz frames since Play started (world).
     frame: u32,
+    /// Full-frame samples seen so far; the first `WARMUP_FRAMES` are ignored.
+    full_samples: u32,
     /// This frame's decision.
     throttled: bool,
     /// Wall ms of one unthrottled 60 Hz frame (moving average).
@@ -103,8 +108,15 @@ impl Throttle {
     }
 
     /// The environment sits out (the rest of) this frame although the level let it step
-    /// (physics.rs: a hurried frame). The frame is not an unthrottled frame's cost sample.
+    /// (physics.rs: a hurried frame). Flush any unthrottled ticks already run this frame
+    /// so repeated hurries cannot freeze `full_ms` at a stale high value.
     pub fn cut(&mut self) {
+        if self.ticks > 0 && !self.throttled {
+            let est = self.tick_ms * (4.0 / f32::from(self.ticks));
+            self.record_full_frame(est);
+            self.ticks = 0;
+            self.tick_ms = 0.0;
+        }
         self.throttled = true;
     }
 
@@ -152,6 +164,10 @@ impl Throttle {
 
     /// One unthrottled frame took `ms` of wall time.
     pub fn record_full_frame(&mut self, ms: f32) {
+        if self.full_samples < WARMUP_FRAMES {
+            self.full_samples += 1;
+            return;
+        }
         let alpha = if cfg!(target_arch = "wasm32") { 0.08 } else { 0.2 };
         self.full_ms = if self.full_ms == 0.0 {
             ms
@@ -164,6 +180,11 @@ impl Throttle {
     /// time one 60 Hz frame of game time may take, `owed` the 60 Hz steps the batch
     /// could not run.
     pub fn adapt(&mut self, frame_ms: f32, owed: u32) {
+        if self.ticks == 4 && !self.throttled {
+            self.record_full_frame(self.tick_ms);
+            self.ticks = 0;
+            self.tick_ms = 0.0;
+        }
         if self.mode != Mode::Default || self.full_ms == 0.0 {
             return;
         }
@@ -172,7 +193,9 @@ impl Throttle {
         // frame (~7 ms) while Humanoids stay unthrottled (`throttle_exempt`).
         let share = if cfg!(target_arch = "wasm32") { 0.42 } else { BUDGET };
         let budget = share * frame_ms;
-        if budget <= self.full_ms * self.fraction() || owed >= LATE_STEPS {
+        if budget <= self.full_ms * self.fraction()
+            || (owed >= LATE_STEPS && self.full_ms > budget * 0.5)
+        {
             if self.level < 8 {
                 self.level += 1;
             }
@@ -235,6 +258,10 @@ mod tests {
     #[test]
     fn adapts_to_the_budget() {
         let mut t = Throttle::default();
+        // Finish startup warmup before steady-state adaptation begins.
+        for _ in 0..WARMUP_FRAMES {
+            t.record_full_frame(2.0);
+        }
         // 60 ms per full frame against a 16.7 ms frame: rises until it fits.
         t.begin_frame();
         for _ in 0..4 {
@@ -253,9 +280,72 @@ mod tests {
             t.adapt(1000.0 / 60.0, 0);
         }
         assert_eq!(t.level(), 0);
-        // Owed steps raise it even when cheap.
+        // Owed steps from render stalls do NOT raise throttle when physics is cheap.
+        t.adapt(1000.0 / 60.0, 3);
+        assert_eq!(t.level(), 0);
+        // When physics cost is genuinely elevated (> 50% of budget), owed steps DO raise it.
+        for _ in 0..30 {
+            t.record_full_frame(8.0);
+        }
         t.adapt(1000.0 / 60.0, 3);
         assert_eq!(t.level(), 1);
+    }
+
+    #[test]
+    fn frame_one_spike_immunity() {
+        let mut t = Throttle::default();
+        // Huge cold-start hitch on frame 1 (and warmup frames) must not throttle physics.
+        t.begin_frame();
+        for _ in 0..4 {
+            t.record_tick(250.0);
+        }
+        t.adapt(1000.0 / 60.0, 4);
+        assert_eq!(t.level(), 0);
+        assert_eq!(t.percent(), 100.0);
+
+        for _ in 1..WARMUP_FRAMES {
+            t.begin_frame();
+            for _ in 0..4 {
+                t.record_tick(50.0);
+            }
+            t.adapt(1000.0 / 60.0, 3);
+            assert_eq!(t.level(), 0);
+        }
+        // Steady cheap frames with render-side owed steps stay unthrottled at 100%.
+        for _ in 0..30 {
+            t.begin_frame();
+            for _ in 0..4 {
+                t.record_tick(0.5);
+            }
+            t.adapt(1000.0 / 60.0, 3);
+            assert_eq!(t.level(), 0);
+            assert_eq!(t.percent(), 100.0);
+        }
+    }
+
+    #[test]
+    fn cut_flushes_partial_ticks_so_full_ms_decays() {
+        let mut t = Throttle::default();
+        for _ in 0..WARMUP_FRAMES {
+            t.record_full_frame(2.0);
+        }
+        t.record_full_frame(80.0);
+        for _ in 0..20 {
+            t.adapt(1000.0 / 60.0, 0);
+        }
+        assert!(t.level() >= 7);
+        // Even if every subsequent unthrottled frame is cut mid-frame by hurry(),
+        // partial unthrottled ticks still decay full_ms back down to level 0.
+        for _ in 0..200 {
+            if !t.begin_frame() {
+                t.record_tick(0.5);
+                t.record_tick(0.5);
+                t.cut();
+            }
+            t.adapt(1000.0 / 60.0, 0);
+        }
+        assert_eq!(t.level(), 0);
+        assert_eq!(t.percent(), 100.0);
     }
 
     /// Studio's frame step cap: 12 world steps, 4 once the throttle steps the

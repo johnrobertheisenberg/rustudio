@@ -75,6 +75,7 @@ pub(crate) fn connect_web(universe: u64, place: u64, account: Option<u64>) -> Re
         cancel,
         commands,
         next_id,
+        rtt_ms: Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX)),
     })
 }
 

@@ -314,6 +314,9 @@ impl Physics {
                 }
                 let Some(bb) = bb else { continue };
                 let lead = (pspeed + gv(b.linvel()).length()) * NEAR_LEAD_S;
+                if !lead.is_finite() {
+                    continue;
+                }
                 if pbb.loosened(NEAR_MARGIN + lead).intersects(&bb) {
                     want.push(a.body);
                 }
@@ -394,6 +397,9 @@ impl Physics {
             }
             return;
         };
+        if !pspeed.is_finite() {
+            return;
+        }
         // The client's own part, anchored, in its Workspace (cp builds only those).
         let own_static = |r: &Ref, pb: &PartBody| pb.asm.is_none() && !cp.external.contains(r) && !c2s.contains_key(r);
         // (Rescanned at once after a jump of half the margin: a teleport into an island

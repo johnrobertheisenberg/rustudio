@@ -394,15 +394,38 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
         }
         (_, "Active") if rustudio_core::doc::is_a(class, "JointInstance") => {
             let w = world(lua)?;
+            if class == "VelocityMotor" {
+                return Ok(Some(Value::Boolean(false)));
+            }
+            if w.mode == RunMode::Edit && matches!(class, "Rotate" | "RotateV" | "RotateP") {
+                return Ok(Some(Value::Boolean(false)));
+            }
             let d = w.d();
             let part = |k: &str| match d.prop(r, k) {
-                Some(Variant::Ref(p)) if p.is_some() && d.exists(p) => Some(p),
+                Some(Variant::Ref(p))
+                    if p.is_some()
+                        && d.class_of(p)
+                            .is_some_and(|c| rustudio_core::doc::is_a(&c, "BasePart")) =>
+                {
+                    Some(p)
+                }
                 _ => None,
             };
+            let anchored = |p: Ref| {
+                matches!(d.prop(p, "Anchored"), Some(Variant::Bool(true)))
+                    || d.class_of(p).is_some_and(|c| c == "Terrain")
+            };
             let on = !matches!(d.prop(r, "Enabled"), Some(Variant::Bool(false)))
-                && part("Part0").is_some()
-                && part("Part1").is_some()
-                && d.workspace().is_some_and(|ws| d.is_ancestor(ws, r));
+                && match (d.workspace(), part("Part0"), part("Part1")) {
+                    (Some(ws), Some(p0), Some(p1)) => {
+                        p0 != p1
+                            && d.is_ancestor(ws, r)
+                            && d.is_ancestor(ws, p0)
+                            && d.is_ancestor(ws, p1)
+                            && !(anchored(p0) && anchored(p1))
+                    }
+                    _ => false,
+                };
             return Ok(Some(Value::Boolean(on)));
         }
         ("FloatCurve" | "MarkerCurve" | "RotationCurve", "Length")
@@ -419,7 +442,7 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
 
 pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlua::Result<bool> {
     match class {
-        "IKControl" | "Motor" => {
+        "IKControl" | "Motor" | "Motor6D" => {
             state(lua).dirty = true;
             Ok(false)
         }
@@ -434,7 +457,7 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
 pub fn write_acts(class: &str, key: &str) -> bool {
     matches!(
         (class, key),
-        ("Motor", "DesiredAngle" | "MaxVelocity")
+        ("Motor" | "Motor6D", "DesiredAngle" | "MaxVelocity")
             | ("IKControl", _)
             | ("Motor6D", "Transform")
     )
@@ -567,12 +590,12 @@ fn rescan(lua: &Lua) -> mlua::Result<()> {
     let (motors, iks) = {
         let mut w = world(lua)?;
         let d = w.dm();
-        index.update(d, |c| c == "Motor" || c == "IKControl");
+        index.update(d, |c| matches!(c, "Motor" | "Motor6D" | "IKControl"));
         let mut motors = Vec::new();
         let mut iks = Vec::new();
         for r in index.list() {
             match d.dom.get_by_ref(*r).map(|i| i.class.as_str()) {
-                Some("Motor") => motors.push(*r),
+                Some("Motor" | "Motor6D") => motors.push(*r),
                 Some("IKControl") => iks.push(*r),
                 _ => {}
             }
@@ -605,9 +628,11 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
     step_motors(lua, dt as f32)
 }
 
-/// Motor: CurrentAngle moves to DesiredAngle at MaxVelocity per 1/60 s
-/// (Studio 0.746: 0.025 per 1/240 s step at MaxVelocity 0.1), and Part1
-/// follows Part0 · C0 · Rz(CurrentAngle) · C1⁻¹. Motor6D doesn't step.
+/// Motor & Motor6D (Studio 0.744 P6, `Studio`/`Studio`):
+/// CurrentAngle moves to DesiredAngle at `|MaxVelocity| * dt * 60.0` around
+/// local Z of `C0`, and the unanchored side follows
+/// `Part0 · C0 · Rz(CurrentAngle) · C1⁻¹`. For `Motor6D`, a non-identity
+/// `Transform` overrides `CurrentAngle` (P6 6c).
 fn step_motors(lua: &Lua, dt: f32) -> mlua::Result<()> {
     let motors = state(lua).motors.clone();
     if motors.is_empty() {
@@ -616,13 +641,39 @@ fn step_motors(lua: &Lua, dt: f32) -> mlua::Result<()> {
     let mut writes: Vec<(Ref, f32, Option<(Ref, rustudio_core::math::Xform)>)> = Vec::new();
     {
         let w = world(lua)?;
-        if w.side != Side::Server {
+        // Networked clients receive stepped motor angles from the server;
+        // server worlds and standalone client worlds step directly.
+        if w.side != Side::Server && w.has_peer {
             return Ok(());
         }
         let d = w.d();
+        let Some(ws) = d.workspace() else { return Ok(()) };
         let f = |r: Ref, k: &str| rustudio_render::scene::f32_of(d.prop(r, k)).unwrap_or(0.0);
+        let anchored = |p: Ref| {
+            matches!(d.prop(p, "Anchored"), Some(Variant::Bool(true)))
+                || d.class_of(p).is_some_and(|c| c == "Terrain")
+        };
+        let cf = |r: Ref, k: &str| match d.prop(r, k) {
+            Some(Variant::CFrame(c)) => rustudio_core::math::Xform::from_cframe(&c),
+            _ => anim_ik::ident(),
+        };
         for m in motors {
-            if !d.exists(m) {
+            let Some(inst) = d.dom.get_by_ref(m) else { continue };
+            if matches!(d.prop(m, "Enabled"), Some(Variant::Bool(false))) || !d.is_ancestor(ws, m) {
+                continue;
+            }
+            if inst.class == "Motor6D" {
+                let tr = cf(m, "Transform");
+                if tr.pos.length_squared() > 1e-10 || !tr.rot.abs_diff_eq(Mat3::IDENTITY, 1e-5) {
+                    continue;
+                }
+            }
+            let part = |k: &str| match d.prop(m, k) {
+                Some(Variant::Ref(p)) if p.is_some() && d.exists(p) && d.is_ancestor(ws, p) => Some(p),
+                _ => None,
+            };
+            let (Some(p0), Some(p1)) = (part("Part0"), part("Part1")) else { continue };
+            if p0 == p1 || (anchored(p0) && anchored(p1)) {
                 continue;
             }
             let (cur, want, vel) = (f(m, "CurrentAngle"), f(m, "DesiredAngle"), f(m, "MaxVelocity").abs());
@@ -631,24 +682,22 @@ fn step_motors(lua: &Lua, dt: f32) -> mlua::Result<()> {
             }
             let stepv = vel * 60.0 * dt;
             let new = cur + (want - cur).clamp(-stepv, stepv);
-            let part = |k: &str| match d.prop(m, k) {
-                Some(Variant::Ref(p)) if p.is_some() && d.exists(p) => Some(p),
-                _ => None,
-            };
-            let place = match (part("Part0"), part("Part1")) {
-                (Some(p0), Some(p1)) if !matches!(d.prop(p1, "Anchored"), Some(Variant::Bool(true))) => {
-                    let cf = |r: Ref, k: &str| match d.prop(r, k) {
-                        Some(Variant::CFrame(c)) => rustudio_core::math::Xform::from_cframe(&c),
-                        _ => anim_ik::ident(),
-                    };
-                    let rz = rustudio_core::math::Xform { pos: Vec3::ZERO, rot: Mat3::from_rotation_z(new) };
-                    let xf = anim_ik::mul(
-                        &anim_ik::mul(&anim_ik::mul(&cf(p0, "CFrame"), &cf(m, "C0")), &rz),
-                        &cf(m, "C1").inverse(),
-                    );
-                    Some((p1, xf))
-                }
-                _ => None,
+            let place = if !anchored(p1) {
+                let rz = rustudio_core::math::Xform { pos: Vec3::ZERO, rot: Mat3::from_rotation_z(new) };
+                let xf = anim_ik::mul(
+                    &anim_ik::mul(&anim_ik::mul(&cf(p0, "CFrame"), &cf(m, "C0")), &rz),
+                    &cf(m, "C1").inverse(),
+                );
+                Some((p1, xf))
+            } else if !anchored(p0) {
+                let rz = rustudio_core::math::Xform { pos: Vec3::ZERO, rot: Mat3::from_rotation_z(-new) };
+                let xf = anim_ik::mul(
+                    &anim_ik::mul(&anim_ik::mul(&cf(p1, "CFrame"), &cf(m, "C1")), &rz),
+                    &cf(m, "C0").inverse(),
+                );
+                Some((p0, xf))
+            } else {
+                None
             };
             writes.push((m, new, place));
         }

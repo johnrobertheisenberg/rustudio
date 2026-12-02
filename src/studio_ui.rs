@@ -12,7 +12,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-use egui::{Key, KeyboardShortcut, Modifiers};
+use egui::KeyboardShortcut;
 
 use crate::app::Tab;
 
@@ -114,6 +114,8 @@ pub struct UiState {
     pub about: bool,
     /// File > Studio Settings (src/studio_settings.rs).
     pub studio_settings: crate::studio_settings::Dialog,
+    /// File > Customize Shortcuts (src/shortcuts.rs).
+    pub shortcuts: crate::shortcuts::ShortcutBindings,
     pub insert_popup: Option<InsertPopup>,
     pub recent: Vec<PathBuf>,
 }
@@ -139,6 +141,7 @@ impl Default for UiState {
             grid_size: rustudio_core::mech::GRID_SPACING,
             about: false,
             studio_settings: Default::default(),
+            shortcuts: Default::default(),
             insert_popup: None,
             recent: load_recent(),
         }
@@ -287,6 +290,7 @@ pub const VIEW: &[M] = &[
     S,
     I("Show Welds", "Alt+W", "show_welds"),
     I("Show Constraint Details", "Alt+D", "constraint_details"),
+    I("Draw On Top", "", "draw_constraints_on_top"),
     S,
     I("Expand Script Folds", "Ctrl+E", "expand_folds"),
     I("Collapse Script Folds", "Ctrl+Shift+E", "collapse_folds"),
@@ -444,30 +448,7 @@ fn mac_shortcut_label(s: &str) -> String {
 
 /// Shortcut text ("Ctrl+Shift+V", "Alt+P", "F5", "Del") → egui shortcut.
 pub fn parse_shortcut(s: &str) -> Option<KeyboardShortcut> {
-    if s.is_empty() {
-        return None;
-    }
-    let parts: Vec<&str> = s.split('+').collect();
-    let (key, mods) = (parts.last().copied().unwrap_or(""), &parts[..parts.len() - 1]);
-    let mut m = Modifiers::NONE;
-    for p in mods {
-        match *p {
-            "Ctrl" => m = m | Modifiers::COMMAND,
-            "Shift" => m = m | Modifiers::SHIFT,
-            "Alt" => m = m | Modifiers::ALT,
-            _ => return None,
-        }
-    }
-    let k = match key {
-        "Del" => Key::Delete,
-        "=" => Key::Equals,
-        "-" => Key::Minus,
-        "/" => Key::Slash,
-        "]" => Key::CloseBracket,
-        "[" => Key::OpenBracket,
-        other => Key::from_name(other)?,
-    };
-    Some(KeyboardShortcut::new(m, k))
+    crate::shortcuts::parse_shortcut(s)
 }
 
 /// Every (shortcut, action) in the menus, most modifiers first (so

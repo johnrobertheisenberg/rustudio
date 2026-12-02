@@ -10,7 +10,7 @@ use crate::plugin_host::native::{NativeHostCtx, NativePluginRequest, NativeViewp
 use rustudio_render::render::LineVertex;
 
 impl Editor {
-    /// Registers RusTudio's default suite of modular native Rust plugins into
+    /// Registers Rustudio's default suite of modular native Rust plugins into
     /// `self.plugins` and synchronizes which built-in native plugins are loaded
     /// against `self.builtin_tools` (loading persisted Built-in Suite prefs in
     /// interactive runs).
@@ -491,7 +491,7 @@ impl Editor {
     }
 
     /// Unified shell capability query (`(enabled, checked)`): checks bundled
-    /// RusTudio Luau plugins, then Roblox built-in plugins (when configured for
+    /// Rustudio Luau plugins, then Roblox built-in plugins (when configured for
     /// that tool), then modular native Rust plugins in `PluginHost`.
     pub fn capability_state(&self, cap: &str) -> (bool, Option<bool>) {
         if let Some((en, ck)) = self.bundled_capability_state(cap) {

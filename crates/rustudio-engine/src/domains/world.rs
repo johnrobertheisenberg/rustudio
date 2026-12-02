@@ -348,16 +348,12 @@ pub(crate) mod util {
     pub fn v3p(d: &Document, r: Ref, name: &str) -> Option<Vec3> {
         rustudio_render::scene::vec3_of(d.prop(r, name))
     }
-    /// An attachment's world frame (its parent part's CFrame × its CFrame;
-    /// a Bone's too). None when it isn't under a part.
+    /// An attachment's world frame (walking nested Attachment / Bone chains
+    /// up to its hosting BasePart, applying Bone.Transform). None when it
+    /// isn't under a BasePart.
     pub fn attachment_world(d: &Document, a: Ref) -> Option<Xform> {
-        let local = xf(d, a, "CFrame").unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
-        let parent = d.dom.get_by_ref(a)?.parent();
-        let pc = d.class_of(parent)?;
-        if !rustudio_core::doc::is_a(&pc, "BasePart") {
-            return None;
-        }
-        Some(mul(&xf(d, parent, "CFrame")?, &local))
+        rustudio_core::body::attachment_part(d, a)?;
+        rustudio_core::attachment::world(d, a, true)
     }
     /// Whether `r` is under Workspace.
     pub fn in_workspace(d: &Document, r: Ref) -> bool {

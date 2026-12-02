@@ -17,6 +17,14 @@ pub trait TabViewer {
     /// The title to be displayed in the tab bar.
     fn title(&mut self, tab: &mut Self::Tab) -> WidgetText;
 
+    /// rustudio: optional leading icon size (square) painted before the tab title.
+    fn tab_icon(&mut self, _tab: &mut Self::Tab) -> Option<f32> {
+        None
+    }
+
+    /// rustudio: paint the leading tab icon inside `rect`.
+    fn paint_tab_icon(&mut self, _ui: &mut Ui, _tab: &mut Self::Tab, _rect: egui::Rect) {}
+
     /// Actual tab content.
     fn ui(&mut self, ui: &mut Ui, tab: &mut Self::Tab);
 

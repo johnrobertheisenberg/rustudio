@@ -322,6 +322,7 @@ const NEWINDEX_ANY: &[(&str, &str)] = &[
     // marks the IK solve dirty on any write
     ("anim", "IKControl"),
     ("anim", "Motor"),
+    ("anim", "Motor6D"),
     // rs_anim_writes
     ("anim", "RTAnimationTracker"),
     ("anim", "AnimationStreamTrack"),

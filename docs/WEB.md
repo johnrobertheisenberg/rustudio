@@ -43,13 +43,6 @@ The Account popover adapts automatically based on where Rustudio Web is hosted:
 | :--- | :--- |
 | **Local / LAN / Tailscale** (`serve-web.mjs` on same network) | `.ROBLOSECURITY` cookie **and** Quick Sign-in (`Sign in with your browser`). |
 | **Public hosted site** (e.g. `web.rustudio.org` with `/__rbx/` proxy) | `.ROBLOSECURITY` cookie sign-in (Roblox's Quick Sign-in enforces same-network IP matching and cannot be proxied remotely). |
-| **Static hosting** (e.g. GitHub Pages, no `/__rbx_health` endpoint) | Local `.rbxl`/`.rbxlx` editing & Playtest (Studio fonts, rigs, PlayerScripts, and CoreScripts load directly in the browser from Roblox's public CDN `setup.rbxcdn.com` and cache in CacheStorage); sign-in clearly marked unavailable. |
-
-## Static Hosting (GitHub Pages)
-
-[`.github/workflows/web-pages.yml`](../.github/workflows/web-pages.yml) builds the clean static bundle (`trunk build --release --public-url ./`) with zero Roblox assets and deploys `dist/` to GitHub Pages. When `./studio-boot.pack.gz` is not hosted alongside the site, Rustudio Web automatically fetches Roblox Studio's built-in content directly from `setup.rbxcdn.com` in the browser (using HTTP `Range` requests for `ReflectionMetadata.xml` and `DataModelPatch.rbxm`) and caches it in the browser's `CacheStorage` for repeat visits.
-
-To enable it on a repository, go to **Settings → Pages → Build and deployment → Source: GitHub Actions** and push to `main` (or trigger the **Web Pages** workflow manually).
 
 ## Production Architecture (`web.rustudio.org`)
 

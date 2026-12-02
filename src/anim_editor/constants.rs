@@ -1,4 +1,4 @@
-//! Studio-matched constants for RusTudio's native port of Roblox Studio's
+//! Studio-matched constants for Rustudio's native port of Roblox Studio's
 //! `AnimationClipEditor` (derived from `Util/Constants`).
 
 use crate::anim_editor::model::{

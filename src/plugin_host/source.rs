@@ -44,7 +44,7 @@ pub enum PluginSource {
     /// A Roblox Studio built-in plugin from
     /// `<Studio>/BuiltInPlugins/Optimized_Embedded_Signature/<Name>.rbxm`.
     BuiltIn(PathBuf),
-    /// A RusTudio-shipped Luau/Vide built-in plugin from `plugins/` (a single
+    /// A Rustudio-shipped Luau/Vide built-in plugin from `plugins/` (a single
     /// `.luau`/`.lua`/`.rbxm`/`.rbxmx` file or a plugin directory with
     /// `init.server.luau` / `init.luau` + `ModuleScript`s and shared `_packages/`).
     Bundled(PathBuf),
@@ -58,14 +58,14 @@ pub enum PluginSource {
 }
 
 impl PluginSource {
-    /// Whether this is a built-in plugin (Roblox Studio's or RusTudio's own
+    /// Whether this is a built-in plugin (Roblox Studio's or Rustudio's own
     /// bundled suite: higher security identity 6, RobloxPluginGuiService
     /// widgets, not copied into Play DataModels).
     pub fn is_builtin(&self) -> bool {
         matches!(self, PluginSource::BuiltIn(_) | PluginSource::Bundled(_) | PluginSource::Native(_))
     }
 
-    /// Whether this is a RusTudio-bundled Luau plugin.
+    /// Whether this is a Rustudio-bundled Luau plugin.
     pub fn is_bundled(&self) -> bool {
         matches!(self, PluginSource::Bundled(_))
     }
@@ -135,7 +135,7 @@ impl PluginSource {
             }
             PluginSource::Native(id) => Err(format!("Native plugin {id} is hosted directly in Rust")),
             PluginSource::File(p) | PluginSource::Nested { path: p, .. } | PluginSource::Cloud { path: p, .. } => {
-                read_file(p).map(|dom| PluginModel { dom: Arc::new(dom), bytecode: Arc::new(HashMap::new()) })
+                read_file_model(p)
             }
             PluginSource::Tree { dom, .. } => Ok(PluginModel { dom: dom.clone(), bytecode: Arc::new(HashMap::new()) }),
         }
@@ -190,9 +190,19 @@ pub fn builtin_dir_order(dir: &Path, filter: Option<&[String]>) -> Result<Vec<Pl
     Ok(files.into_iter().map(|(_, p)| PluginSource::BuiltIn(p)).collect())
 }
 
-/// A plugin file as a model: a script file becomes one Script named
-/// "Script" (measured), a model file its top-level items.
-pub fn read_file(path: &Path) -> Result<WeakDom, String> {
+/// Decodes a binary or XML plugin model, stripping `HASH`/`SIGN` chunks and
+/// preserving any `ProtectedString` Luau bytecode in binary `.rbxm` files.
+fn decode_model_parts(bytes: &[u8]) -> Result<(WeakDom, HashMap<Ref, Bytecode>), String> {
+    if bytes.starts_with(b"<roblox!") {
+        if let Ok(patch) = rustudio_core::core_scripts::decode(bytes) {
+            return Ok((patch.dom, patch.bytecode));
+        }
+    }
+    let dom = rustudio_core::doc::Document::decode(bytes)?;
+    Ok((dom, HashMap::new()))
+}
+
+fn read_file_parts(path: &Path) -> Result<(WeakDom, HashMap<Ref, Bytecode>), String> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     match ext.as_str() {
@@ -201,11 +211,27 @@ pub fn read_file(path: &Path) -> Result<WeakDom, String> {
             let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
             let root = dom.root_ref();
             dom.insert(root, InstanceBuilder::new("Script").with_name("Script").with_property("Source", src));
-            Ok(dom)
+            Ok((dom, HashMap::new()))
         }
-        "rbxm" | "rbxmx" => rustudio_core::doc::Document::decode(&bytes).map_err(|e| format!("{}: {e}", path.display())),
+        "rbxm" | "rbxmx" => decode_model_parts(&bytes).map_err(|e| format!("{}: {e}", path.display())),
         _ => Err(format!("{}: not a plugin file (.lua, .luau, .rbxm or .rbxmx)", path.display())),
     }
+}
+
+/// Reads a local or cloud plugin file into a [`PluginModel`], preserving any
+/// `ProtectedString` Luau bytecode from binary `.rbxm` files.
+pub fn read_file_model(path: &Path) -> Result<PluginModel, String> {
+    let (dom, bytecode) = read_file_parts(path)?;
+    Ok(PluginModel {
+        dom: Arc::new(dom),
+        bytecode: Arc::new(bytecode),
+    })
+}
+
+/// A plugin file as a model: a script file becomes one Script named
+/// "Script" (measured), a model file its top-level items.
+pub fn read_file(path: &Path) -> Result<WeakDom, String> {
+    read_file_parts(path).map(|(dom, _)| dom)
 }
 
 /// Whether Studio would load this file as a local plugin.
@@ -262,7 +288,7 @@ pub fn dir_order(dir: &Path) -> Result<Vec<PluginSource>, String> {
     Ok(out)
 }
 
-/// Discovers RusTudio's bundled Luau/Vide built-in plugin suite directory, if
+/// Discovers Rustudio's bundled Luau/Vide built-in plugin suite directory, if
 /// present on disk:
 /// 1. `RUSTUDIO_SUITE_PLUGINS_DIR` env override
 /// 2. `<exe_dir>/plugins`, `<exe_dir>/../Resources/plugins` (macOS `.app`),
@@ -301,7 +327,7 @@ pub fn rustudio_suite_plugins_dir() -> Option<PathBuf> {
     None
 }
 
-/// Lists RusTudio bundled Luau plugins in `dir`, sorted case-insensitively.
+/// Lists Rustudio bundled Luau plugins in `dir`, sorted case-insensitively.
 /// Each top-level `.luau` / `.lua` / `.rbxm` / `.rbxmx` file or subdirectory
 /// (ignoring hidden entries and `_packages`) becomes a `PluginSource::Bundled`.
 pub fn bundled_dir_order(dir: &Path) -> Result<Vec<PluginSource>, String> {
@@ -333,7 +359,7 @@ fn has_directory_entry_script(dir: &Path) -> bool {
         .any(|n| dir.join(n).is_file())
 }
 
-/// Decodes a RusTudio bundled Luau plugin from a single file or a directory.
+/// Decodes a Rustudio bundled Luau plugin from a single file or a directory.
 ///
 /// Directory layout:
 /// - `init.server.luau` / `init.luau` / `Main.server.luau` becomes the root

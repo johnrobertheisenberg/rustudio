@@ -997,7 +997,6 @@ fn put_on_r15_head(
     head: Ref,
     look: &AvatarLook,
 ) -> bool {
-    put_on_r15_part(doc, pkg, src, head, look);
     let face_controls: Option<Ref> = pkg.get_by_ref(src).and_then(|i| {
         i.children()
             .iter()
@@ -1005,7 +1004,8 @@ fn put_on_r15_head(
             .find(|c| pkg.get_by_ref(*c).is_some_and(|i| i.class == "FaceControls"))
     });
     // The head's own children that give way: the old FaceControls, and a
-    // face decal when the new head has its own face.
+    // default face decal when the new head has its own face. Cleared before
+    // `put_on_r15_part` so a facial Decal carried by the head package survives.
     let old: Vec<Ref> = doc
         .dom
         .get_by_ref(head)
@@ -1022,6 +1022,7 @@ fn put_on_r15_head(
     for o in old {
         doc.dom.destroy(o);
     }
+    put_on_r15_part(doc, pkg, src, head, look);
     if let Some(fc) = face_controls {
         pkg.transfer(fc, &mut doc.dom, head);
     }
@@ -1267,18 +1268,24 @@ fn put_on_r15_part(
                 .with_property("Value", Variant::String(scale_type.clone())),
         );
     }
-    // The package's part replaces the old one whole, cage included: a part
-    // whose package has no WrapTarget has none (Headless Head's
-    // avatar_meshpart_head form is a MeshPart with attachments only).
-    let old_cages: Vec<Ref> = doc
+    // The package's part replaces the old one whole, cage and PBR material
+    // included: a part whose package has no WrapTarget or SurfaceAppearance
+    // keeps neither (Headless Head's avatar_meshpart_head form is a MeshPart
+    // with attachments only, and a new head without SurfaceAppearance must not
+    // inherit the default head's SurfaceAppearance).
+    let old_replaced: Vec<Ref> = doc
         .dom
         .get_by_ref(dst)
         .map(|i| i.children().to_vec())
         .unwrap_or_default()
         .into_iter()
-        .filter(|c| doc.dom.get_by_ref(*c).is_some_and(|i| i.class == "WrapTarget"))
+        .filter(|c| {
+            doc.dom
+                .get_by_ref(*c)
+                .is_some_and(|i| i.class == "WrapTarget" || i.class == "SurfaceAppearance")
+        })
         .collect();
-    for o in old_cages {
+    for o in old_replaced {
         doc.dom.destroy(o);
     }
     for k in kids {
@@ -1311,17 +1318,13 @@ fn put_on_r15_part(
             // The cage layered clothing fits to.
             "WrapTarget" => pkg.transfer(k, &mut doc.dom, dst),
             // PBR material maps (e.g. dynamic head facial textures).
-            "SurfaceAppearance" => {
-                let old: Vec<Ref> = doc
-                    .dom
-                    .get_by_ref(dst)
-                    .map(|i| i.children().to_vec())
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|c| doc.dom.get_by_ref(*c).is_some_and(|i| i.class == "SurfaceAppearance"))
-                    .collect();
-                for o in old {
-                    doc.dom.destroy(o);
+            "SurfaceAppearance" => pkg.transfer(k, &mut doc.dom, dst),
+            // Facial decals carried by head packages.
+            "Decal" => {
+                if let Some(old) = child_named(doc, dst, &ki.name)
+                    .filter(|c| doc.dom.get_by_ref(*c).is_some_and(|i| i.class == "Decal"))
+                {
+                    doc.dom.destroy(old);
                 }
                 pkg.transfer(k, &mut doc.dom, dst);
             }
@@ -1537,4 +1540,69 @@ mod tests {
         assert_eq!(kids, vec!["Attachment"], "no FaceControls, WrapTarget or SpecialMesh left on the head");
     }
 
+    #[test]
+    fn dynamic_head_transfers_facial_decal_and_clears_old_surface_appearance() {
+        let encode = |dom: &WeakDom| {
+            let mut b = Vec::new();
+            rbx_binary::to_writer(&mut b, dom, dom.root().children()).unwrap();
+            b
+        };
+        let pkg = WeakDom::new(
+            InstanceBuilder::new("DataModel").with_child(
+                InstanceBuilder::new("MeshPart")
+                    .with_name("Head")
+                    .with_property("MeshId", ContentId::from("rbxassetid://9001"))
+                    .with_property("Size", rbx_dom_weak::types::Vector3::new(1.0, 1.0, 1.0))
+                    .with_child(InstanceBuilder::new("FaceControls").with_name("FaceControls"))
+                    .with_child(
+                        InstanceBuilder::new("Decal")
+                            .with_name("face")
+                            .with_property("Texture", ContentId::from("rbxassetid://9002"))
+                            .with_property("Face", Enum::from_u32(5)),
+                    ),
+            ),
+        );
+        let mut d = doc::Document::empty();
+        let root = d.dom.root_ref();
+        let ch = d.dom.insert(root, InstanceBuilder::new("Model").with_name("Player"));
+        d.dom.insert(ch, InstanceBuilder::new("MeshPart").with_name("UpperTorso"));
+        let head = d.dom.insert(
+            ch,
+            InstanceBuilder::new("MeshPart")
+                .with_name("Head")
+                .with_child(
+                    InstanceBuilder::new("SurfaceAppearance")
+                        .with_name("SurfaceAppearance")
+                        .with_property("ColorMap", ContentId::from("rbxassetid://1111")),
+                )
+                .with_child(
+                    InstanceBuilder::new("Decal")
+                        .with_name("face")
+                        .with_property("Texture", ContentId::from("rbxassetid://2222")),
+                ),
+        );
+        let look = AvatarLook {
+            r15: true,
+            head: vec![encode(&pkg)],
+            ..Default::default()
+        };
+        assert!(put_on_body(&mut d, ch, &look));
+        let h = d.dom.get_by_ref(head).unwrap();
+        let classes: Vec<String> = h
+            .children()
+            .iter()
+            .map(|c| d.dom.get_by_ref(*c).unwrap().class.to_string())
+            .collect();
+        assert!(!classes.contains(&"SurfaceAppearance".to_string()), "old SurfaceAppearance must be removed");
+        assert!(classes.contains(&"FaceControls".to_string()));
+        let decal_ref = h
+            .children()
+            .iter()
+            .copied()
+            .find(|c| d.dom.get_by_ref(*c).is_some_and(|i| i.class == "Decal"))
+            .expect("package facial Decal must be transferred");
+        let decal_tex = doc::content_string(d.prop(decal_ref, "Texture"))
+            .or_else(|| doc::content_string(d.prop(decal_ref, "TextureContent")));
+        assert_eq!(decal_tex.as_deref(), Some("rbxassetid://9002"));
+    }
 }

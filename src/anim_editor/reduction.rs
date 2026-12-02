@@ -1,4 +1,4 @@
-//! 1:1 N-dimensional Visvalingam-Whyatt keyframe reduction for RusTudio's native
+//! 1:1 N-dimensional Visvalingam-Whyatt keyframe reduction for Rustudio's native
 //! `AnimationClipEditor` (derived from `Util/KeyframeReduction/MinHeap`,
 //! `Util/KeyframeReduction/Triangle`,
 //! `Util/KeyframeReduction/VisvalingamWhyatt`, and

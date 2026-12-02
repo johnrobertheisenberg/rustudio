@@ -1,6 +1,6 @@
 --!strict
 --[[
-    RusTudio Built-in Suite: Object Browser (Luau / Vide)
+    Rustudio Built-in Suite: Object Browser (Luau / Vide)
     1:1 recreation of Roblox Studio's 3-pane Object Browser document tab:
     - Left full-height class/enum list with real StudioService:GetClassIcon icons
     - Top-right Members list (Functions, Properties, Events) with color-coded icons
@@ -30,7 +30,7 @@ local widget = plugin:CreateDockWidgetPluginGui(
 	DockWidgetPluginGuiInfo.new(Enum.InitialDockState.Right, false, false, 640, 480, 320, 240)
 )
 widget.Title = "Object Browser"
-widget.Name = "RusTudioObjectBrowser"
+widget.Name = "RustudioObjectBrowser"
 
 local C_BG = StudioTheme.color(Enum.StudioStyleGuideColor.MainBackground)
 local C_BORDER = StudioTheme.color(Enum.StudioStyleGuideColor.Border)

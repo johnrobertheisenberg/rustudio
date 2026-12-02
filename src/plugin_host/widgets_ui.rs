@@ -247,7 +247,7 @@ pub fn float_size(tab: &Tab) -> Option<[f32; 2]> {
         })
 }
 
-/// Maps a RusTudio bundled Studio plugin (`rustudio_<Name>`) to its exact row
+/// Maps a Rustudio bundled Studio plugin (`rustudio_<Name>`) to its exact row
 /// in `crate::panels::PLACEMENTS` (from `STUDIO-PANELS.md`) so it docks in the
 /// same slot/side as real Roblox Studio rather than the generic third-party
 /// plugin strip. Returns `None` for plugins that should float via their own

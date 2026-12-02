@@ -17,18 +17,24 @@
 use super::*;
 use rp::{GenericJointBuilder, JointAxesMask as Mask, JointAxis as Axis, MotorModel};
 
-const JOINT_CLASSES: [&str; 10] = [
+const JOINT_CLASSES: [&str; 15] = [
     "HingeConstraint",
     "BallSocketConstraint",
     "PrismaticConstraint",
     "CylindricalConstraint",
     "UniversalConstraint",
     "PlaneConstraint",
+    "Plane",
     "NoCollisionConstraint",
     "SpringConstraint",
     "TorsionSpringConstraint",
     // (no rapier joint; tracked for the Studio solver's force items, JOINT I.14)
     "LineForce",
+    // Non-kinematic AnimationConstraint & legacy 5-DOF hinges (Studio solver)
+    "AnimationConstraint",
+    "Rotate",
+    "RotateV",
+    "RotateP",
 ];
 
 pub(super) fn is_joint_constraint(class: &str) -> bool {
@@ -266,14 +272,14 @@ impl Physics {
                 Mask::LIN_Y | Mask::LIN_Z | Mask::ANG_Y | Mask::ANG_Z,
             ),
             "UniversalConstraint" => GenericJointBuilder::new(Mask::LIN_AXES | Mask::ANG_X),
-            "PlaneConstraint" => GenericJointBuilder::new(Mask::LIN_X),
+            "PlaneConstraint" | "Plane" => GenericJointBuilder::new(Mask::LIN_X),
             "NoCollisionConstraint" => GenericJointBuilder::new(Mask::empty()).contacts_enabled(false),
             _ => return None,
         }
         .local_frame1(e0.frame)
         .local_frame2(e1.frame);
         // ActuatorType: None 0, Motor 1, Servo 2.
-        let mut actuate = |j: GenericJointBuilder,
+        let actuate = |j: GenericJointBuilder,
                            axis: Axis,
                            kind: Option<u32>,
                            vel: f32,
@@ -629,7 +635,7 @@ impl Physics {
                 let mut rebound = false;
                 for mark in ms {
                     let doc::Mark::Prop(r, key) = mark else { continue };
-                    if matches!(key.as_str(), "Attachment0" | "Attachment1") && c.known.contains(r) {
+                    if matches!(key.as_str(), "Attachment0" | "Attachment1" | "Part0" | "Part1") && c.known.contains(r) {
                         // Rebinding changes reverse dependencies as well as the frame.
                         rebound = true;
                         wake_joints.insert(*r);
@@ -689,7 +695,8 @@ impl Physics {
                 for (i, &r) in refs.iter().enumerate() {
                     c.descs.push(self.studio_desc_of(doc, ws, r));
                     let mut dep = vec![r];
-                    let mut live = self.hums.owned_movers.contains(&r);
+                    let mut live = self.hums.owned_movers.contains(&r)
+                        || doc.class_of(r).is_some_and(|cl| matches!(cl.as_str(), "RocketPropulsion" | "RotateV" | "RotateP"));
                     let parent = doc.dom.get_by_ref(r).map(|x| x.parent());
                     for a in [ref_prop(doc, r, "Attachment0"), ref_prop(doc, r, "Attachment1")].into_iter().flatten() {
                         dep.push(a);
@@ -697,6 +704,10 @@ impl Physics {
                             dep.push(p);
                             live |= self.hums.desc_remap.contains_key(&p) || self.humanoid_body_of(p).is_some();
                         }
+                    }
+                    for p in [ref_prop(doc, r, "Part0"), ref_prop(doc, r, "Part1"), ref_prop(doc, r, "Target")].into_iter().flatten() {
+                        dep.push(p);
+                        live |= self.hums.desc_remap.contains_key(&p) || self.humanoid_body_of(p).is_some();
                     }
                     if let Some(p) = parent {
                         dep.push(p);
@@ -793,6 +804,12 @@ impl Physics {
             }
             named += 1;
         }
+        for p in [ref_prop(doc, r, "Part0"), ref_prop(doc, r, "Part1")].into_iter().flatten() {
+            if simulated(p) {
+                return true;
+            }
+            named += 1;
+        }
         if inst.class.starts_with("Body") || inst.class == "RocketPropulsion" {
             if simulated(inst.parent()) {
                 return true;
@@ -832,6 +849,7 @@ impl Physics {
         let v = |name: &str| vec3_of(doc.prop(r, name)).filter(|v| !v.is_nan()).unwrap_or(Vec3::ZERO);
         let inf = f32::INFINITY;
         let legacy = class.starts_with("Body") || class == "RocketPropulsion";
+        let legacy_joint = matches!(class.as_str(), "Rotate" | "RotateV" | "RotateP");
         let mut enabled = legacy || bool_prop(doc, r, "Enabled", true);
         let a0 = ref_prop(doc, r, "Attachment0");
         let a1 = ref_prop(doc, r, "Attachment1");
@@ -881,8 +899,29 @@ impl Physics {
             };
             Some(solver_joints::End { body: Some(body), pos, rot, mass: 0.0 })
         };
-        let ea = if legacy { Some(mover_end().unwrap_or(solver_joints::End::WORLD)) } else { end(self, a0) };
-        let eb = if legacy || one { Some(solver_joints::End::WORLD) } else { end(self, a1) };
+        let (ea, eb) = if legacy_joint {
+            let p0 = ref_prop(doc, r, "Part0");
+            let p1 = ref_prop(doc, r, "Part1");
+            let cf_or_id = |name: &str| match doc.prop(r, name) {
+                Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
+                _ => Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
+            };
+            (
+                p0.and_then(|p| self.part_frame_end(doc, p, cf_or_id("C0"))),
+                p1.and_then(|p| self.part_frame_end(doc, p, cf_or_id("C1"))),
+            )
+        } else if legacy {
+            let b_end = if class == "RocketPropulsion" {
+                ref_prop(doc, r, "Target")
+                    .and_then(|t| self.part_frame_end(doc, t, Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY }))
+                    .unwrap_or(solver_joints::End::WORLD)
+            } else {
+                solver_joints::End::WORLD
+            };
+            (Some(mover_end().unwrap_or(solver_joints::End::WORLD)), Some(b_end))
+        } else {
+            (end(self, a0), if one { Some(solver_joints::End::WORLD) } else { end(self, a1) })
+        };
         if ea.is_none() || eb.is_none() {
             enabled = false;
         }
@@ -950,7 +989,7 @@ impl Physics {
                 }),
             },
             "UniversalConstraint" => SClass::Universal { max_angle: n("MaxAngle", 45.0), restitution: n("Restitution", 0.0), limits: on("LimitsEnabled") },
-            "PlaneConstraint" => SClass::Plane,
+            "PlaneConstraint" | "Plane" => SClass::Plane,
             "RodConstraint" => SClass::Rod { length: n("Length", 5.0), limit0: n("LimitAngle0", 90.0), limit1: n("LimitAngle1", 90.0), limits: on("LimitsEnabled") },
             "RopeConstraint" => SClass::Rope {
                 length: n("Length", 5.0),
@@ -1001,9 +1040,17 @@ impl Physics {
                     }
                     _ => Mat3::from_quat(rot_prop(doc, r, "CFrame")),
                 };
+                let look_at = vec3_of(doc.prop(r, "LookAtPosition"))
+                    .filter(|v| !v.is_nan())
+                    .or_else(|| match doc.prop(r, "CFrame") {
+                        Some(Variant::CFrame(cf)) => Some(Xform::from_cframe(&cf).pos).filter(|v| !v.is_nan()),
+                        _ => None,
+                    })
+                    .unwrap_or(Vec3::ZERO);
                 SClass::AlignOrientation {
                     one_attachment: one,
                     target,
+                    look_at,
                     align_type: e("AlignType", 5),
                     primary_only: on("PrimaryAxisOnly"),
                     max_ang_vel: n("MaxAngularVelocity", inf),
@@ -1073,17 +1120,90 @@ impl Physics {
                 p: n("P", 10000.0),
                 d: n("D", 1250.0),
             },
-            c if c.starts_with("Body") || c == "RocketPropulsion" => {
-                if c == "RocketPropulsion" {
-                    uncovered_once(&UNCOVERED_ROCKET, "RocketPropulsion");
+            "RocketPropulsion" => SClass::RocketPropulsion {
+                target_offset: v("TargetOffset"),
+                target_radius: n("TargetRadius", 4.0).max(0.0),
+                cartoon_factor: n("CartoonFactor", 0.7),
+                max_speed: n("MaxSpeed", 30.0),
+                max_thrust: n("MaxThrust", 4000.0).abs(),
+                max_torque: vec3_of(doc.prop(r, "MaxTorque"))
+                    .filter(|v| !v.is_nan())
+                    .unwrap_or(Vec3::new(400000.0, 400000.0, 0.0))
+                    .abs(),
+                turn_p: n("TurnP", 3000.0),
+                turn_d: n("TurnD", 500.0),
+                firing: matches!(live::rocket(r), Some(None)),
+            },
+            "AnimationConstraint" => {
+                if on("IsKinematic") {
+                    enabled = false;
                 }
-                SClass::LegacyMover
+                let tf = match doc.prop(r, "Transform") {
+                    Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
+                    _ => Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
+                };
+                SClass::AnimationConstraint {
+                    transform_pos: tf.pos,
+                    transform_rot: tf.rot,
+                    linear_strength: n("LinearStrength", 1.0).max(0.0),
+                    linear_damping: n("LinearDamping", 1.0).max(0.0),
+                    max_force: n("MaxForce", 10000.0).abs(),
+                    angular_strength: n("AngularStrength", 1.0).max(0.0),
+                    angular_damping: n("AngularDamping", 1.0).max(0.0),
+                    max_torque: n("MaxTorque", 10000.0).abs(),
+                }
+            }
+            "Rotate" => SClass::Rotate,
+            "RotateV" => {
+                let p0 = ref_prop(doc, r, "Part0");
+                let p1 = ref_prop(doc, r, "Part1");
+                let c0_rot = match doc.prop(r, "C0") {
+                    Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf).rot,
+                    _ => Mat3::IDENTITY,
+                };
+                let c1_rot = match doc.prop(r, "C1") {
+                    Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf).rot,
+                    _ => Mat3::IDENTITY,
+                };
+                let t = self.steps as f32 / step_rate().0;
+                let input = p0.map_or(0.0, |p| surface_input(doc, p, c0_rot.z_axis, t));
+                let mass_of = |p: Ref| {
+                    self.body_of(p)
+                        .and_then(|b| self.world.bodies.get(b))
+                        .map(|b| b.mass())
+                        .unwrap_or_else(|| part_mass(doc, p).mass)
+                };
+                let (m0, m1) = (p0.map_or(0.0, mass_of), p1.map_or(0.0, mass_of));
+                let (r0, r1) = (
+                    p0.map_or(1.0, |p| face_perp_radius(doc, p, c0_rot.z_axis)),
+                    p1.map_or(1.0, |p| face_perp_radius(doc, p, c1_rot.z_axis)),
+                );
+                // RotateV::step (Studio): targetAngVel = input * (-31.0),
+                // maxTorque = (|input| * 10 + 1) * min(m0, m1) * (min(r0, r1) / 0.1)^2
+                // (verified against P5 oracle: 5b_RotateV_Manual holds 2197 N·m, 5b_RotateV_Surface hits 54.46 rad/s tick 1).
+                let min_r = r0.min(r1);
+                let scaled_r = min_r / 0.1;
+                let max_torque = (input.abs() * 10.0 + 1.0) * m0.min(m1) * (scaled_r * scaled_r);
+                SClass::RotateV {
+                    target_ang_vel: input * (-31.0),
+                    max_torque,
+                }
+            }
+            "RotateP" => {
+                let p0 = ref_prop(doc, r, "Part0");
+                let c0_rot = match doc.prop(r, "C0") {
+                    Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf).rot,
+                    _ => Mat3::IDENTITY,
+                };
+                let t = self.steps as f32 / step_rate().0;
+                let input = p0.map_or(0.0, |p| surface_input(doc, p, c0_rot.z_axis, t));
+                let base_angle = n("BaseAngle", 0.0);
+                SClass::RotateP {
+                    target_angle: base_angle + input,
+                }
             }
             _ => return None,
         };
-        if let SClass::AlignOrientation { align_type: 4, .. } = &class {
-            uncovered_once(&UNCOVERED_LOOKAT, "AlignOrientation with AlignType PrimaryAxisLookAt");
-        }
         // VectorForce / Torque with RelativeTo Attachment1 read B's frame
         let b = match &class {
             SClass::VectorForce { relative_to: 1, .. } | SClass::Torque { relative_to: 1, .. } => end(self, a1).unwrap_or(b),
@@ -1093,20 +1213,81 @@ impl Physics {
         };
         Some(solver_joints::Desc { class, a, b, in_world: enabled })
     }
+
+    /// A part + local CFrame end (for Part0/Part1 legacy joints and RocketPropulsion Target).
+    fn part_frame_end(&self, doc: &Document, part_d: Ref, local_cf: Xform) -> Option<solver_joints::End> {
+        let part_doc = xform_of(doc, part_d)?;
+        let part = self.hums.desc_remap.get(&part_d).copied().unwrap_or(part_d);
+        let local = pose(&local_cf);
+        let world = pose(&self.part_xform(doc, part).unwrap_or(part_doc)) * local;
+        let e = match self.parts.get(&part) {
+            Some(pb) if pb.asm.is_some() => End {
+                body: self.body_of(part),
+                frame: pb.local * local,
+                world,
+            },
+            _ if self.studio.is_some() && self.humanoid_body_of(part).is_some() => {
+                let hb = self.humanoid_body_of(part)?;
+                let bp = *self.world.bodies.get(hb)?.position();
+                End { body: Some(hb), frame: bp.inverse() * world, world }
+            }
+            _ => End { body: None, frame: world, world },
+        };
+        let mut s = studio_end(&e);
+        s.mass = self
+            .body_of(part)
+            .and_then(|b| self.world.bodies.get(b))
+            .map(|b| b.mass())
+            .unwrap_or_else(|| part_mass(doc, part).mass);
+        Some(s)
+    }
 }
 
-static UNCOVERED_ROCKET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static UNCOVERED_LOOKAT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// What the Studio solver (the default) does not simulate yet but rapier does: said
-/// once per process, so a place that relies on it can be run with the old physics.
-fn uncovered_once(flag: &std::sync::atomic::AtomicBool, what: &str) {
-    if !flag.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        eprintln!(
-            "rustudio: {what} is not simulated by the Studio solver yet (it exerts nothing); \
-             run with RUSTUDIO_SOLVER=rapier for the old physics, which does"
-        );
+/// Face of a part aligned with `dir` in part space -> (SurfaceInput, ParamA, ParamB, axis index).
+fn closest_face(dir: Vec3) -> (&'static str, &'static str, &'static str, usize) {
+    let (ax, ay, az) = (dir.x.abs(), dir.y.abs(), dir.z.abs());
+    if ax >= ay && ax >= az {
+        if dir.x >= 0.0 {
+            ("RightSurfaceInput", "RightParamA", "RightParamB", 0)
+        } else {
+            ("LeftSurfaceInput", "LeftParamA", "LeftParamB", 0)
+        }
+    } else if ay >= az {
+        if dir.y >= 0.0 {
+            ("TopSurfaceInput", "TopParamA", "TopParamB", 1)
+        } else {
+            ("BottomSurfaceInput", "BottomParamA", "BottomParamB", 1)
+        }
+    } else if dir.z >= 0.0 {
+        ("BackSurfaceInput", "BackParamA", "BackParamB", 2)
+    } else {
+        ("FrontSurfaceInput", "FrontParamA", "FrontParamB", 2)
     }
+}
+
+/// Surface input read from `part0`'s face aligned with `c0_z` (`Constant`=12 -> paramB, `Sin`=13 -> sin(paramB * t) * paramA).
+fn surface_input(doc: &Document, part0: Ref, c0_z: Vec3, time: f32) -> f32 {
+    let (inp_k, a_k, b_k, _) = closest_face(c0_z);
+    let input_type = enum_u32(doc.prop(part0, inp_k)).unwrap_or(0);
+    let param_a = num(doc, part0, a_k, -0.5);
+    let param_b = num(doc, part0, b_k, 0.5);
+    match input_type {
+        12 => param_b,
+        13 => (param_b * time).sin() * param_a,
+        _ => 0.0,
+    }
+}
+
+/// Max of the two face-perpendicular dimensions of `part` (min 1.0) for `RotateV::step`.
+fn face_perp_radius(doc: &Document, part: Ref, dir: Vec3) -> f32 {
+    let (_, _, _, axis) = closest_face(dir);
+    let s = part_size(doc, part).unwrap_or(Vec3::ONE);
+    let r = match axis {
+        0 => s.y.max(s.z),
+        1 => s.x.max(s.z),
+        _ => s.x.max(s.y),
+    };
+    r.max(1.0)
 }
 
 impl Physics {

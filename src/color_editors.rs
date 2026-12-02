@@ -243,6 +243,8 @@ pub struct ColorDialog {
     pick_at: Option<Pos2>,
     texture: Option<egui::TextureHandle>,
     pub opened_frame: u64,
+    /// Content-area origin (dragged by the title bar); initialized on first frame.
+    pub pos: Option<Pos2>,
 }
 
 pub enum DialogOut {
@@ -264,7 +266,12 @@ impl ColorDialog {
             pick_at: None,
             texture: None,
             opened_frame: frame,
+            pos: None,
         }
+    }
+
+    pub fn origin(&self, ctx: &egui::Context) -> Pos2 {
+        clamp_dialog_origin(ctx, self.pos.unwrap_or_else(|| dialog_origin(ctx)))
     }
 
     fn set_rgb(&mut self, c: [u8; 3]) {
@@ -320,10 +327,23 @@ pub fn dialog_origin(ctx: &egui::Context) -> Pos2 {
     Pos2::new((s.center().x - DIALOG_SIZE.x * 0.5).round(), (s.center().y - (DIALOG_SIZE.y + TITLE_H) * 0.5).round() + TITLE_H)
 }
 
+/// Clamps the dialog's content origin so the entire dialog (including its title
+/// bar) stays inside `ctx.content_rect()`.
+pub fn clamp_dialog_origin(ctx: &egui::Context, pos: Pos2) -> Pos2 {
+    let s = ctx.content_rect();
+    let min_x = s.min.x;
+    let max_x = (s.max.x - DIALOG_SIZE.x).max(min_x);
+    let min_y = s.min.y + TITLE_H;
+    let max_y = (s.max.y - DIALOG_SIZE.y).max(min_y);
+    Pos2::new(pos.x.clamp(min_x, max_x).round(), pos.y.clamp(min_y, max_y).round())
+}
+
 /// Draws the Select Color dialog (modal); what changed.
 pub fn color_dialog_ui(ctx: &egui::Context, d: &mut ColorDialog, custom: &mut [Option<[u8; 3]>; 16], frame: u64) -> DialogOut {
     let mut out = DialogOut::None;
-    let o = dialog_origin(ctx);
+    let initial = *d.pos.get_or_insert_with(|| dialog_origin(ctx));
+    let o = clamp_dialog_origin(ctx, initial);
+    d.pos = Some(o);
     let tex = d.field_texture(ctx);
     // A screen pick in flight: the screenshot arrives a frame later.
     if let Some(at) = d.pick_at {
@@ -368,6 +388,14 @@ pub fn color_dialog_ui(ctx: &egui::Context, d: &mut ColorDialog, custom: &mut [O
             p.rect_filled(title, 0.0, Color32::from_rgb(32, 34, 39));
             p.text(title.center(), egui::Align2::CENTER_CENTER, "Select Color", FontId::proportional(UI_FONT), TEXT);
             let close = Rect::from_center_size(Pos2::new(title.max.x - 14.0, title.center().y), Vec2::splat(16.0));
+            let title_drag_rect = Rect::from_min_max(title.min, Pos2::new(close.min.x - 4.0, title.max.y));
+            let title_resp = ui.interact(title_drag_rect, ui.id().with("title_drag"), Sense::drag());
+            if title_resp.dragged() {
+                d.pos = Some(clamp_dialog_origin(ctx, o + title_resp.drag_delta()));
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            } else if title_resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+            }
             rustudio_engine::ti::paint(&p, close, "x", TEXT);
             if ui.interact(close, ui.id().with("close"), Sense::click()).clicked() {
                 out = DialogOut::Cancel;
@@ -595,5 +623,29 @@ mod tests {
         assert_eq!(rgb_to_hsv([163, 162, 165]), (260, 5, 165));
         assert_eq!(hsv_to_rgb(0, 255, 255), [255, 0, 0]);
         assert_eq!(parse_hex("#a3a2a5"), Some([163, 162, 165]));
+    }
+
+    #[test]
+    fn dialog_origin_clamps_inside_viewport() {
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            ..Default::default()
+        };
+        let mut clamped_tl = Pos2::ZERO;
+        let mut clamped_br = Pos2::ZERO;
+        let mut dialog_pos = Pos2::ZERO;
+        ctx.run_ui(raw, |_| {
+            clamped_tl = clamp_dialog_origin(&ctx, Pos2::new(-100.0, -50.0));
+            clamped_br = clamp_dialog_origin(&ctx, Pos2::new(5000.0, 5000.0));
+            let mut d = ColorDialog::new("Color", Vec::new(), [10, 20, 30], 1);
+            d.pos = Some(Pos2::new(120.0, 150.0));
+            dialog_pos = d.origin(&ctx);
+        })
+        .textures_delta
+        .clear();
+        assert_eq!(clamped_tl, Pos2::new(0.0, TITLE_H));
+        assert_eq!(clamped_br, Pos2::new(1280.0 - DIALOG_SIZE.x, 800.0 - DIALOG_SIZE.y));
+        assert_eq!(dialog_pos, Pos2::new(120.0, 150.0));
     }
 }

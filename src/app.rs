@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use rustudio_core::time::Instant;
 
-use egui::{Key, KeyboardShortcut, Modifiers, RichText};
+use egui::RichText;
 use egui_dock::{DockArea, DockState, TabViewer};
 use glam::Vec3;
 use rbx_dom_weak::types::Ref;
@@ -55,6 +55,8 @@ pub enum Tab {
     Explorer,
     Properties,
     Output,
+    /// Native Team Create Script Drafts panel (Window > Script > Drafts).
+    Drafts,
     /// Studio's Avatar Settings (File > Avatar Settings).
     AvatarSettings,
     /// Studio's Terrain Editor (Home / View > Terrain Editor).
@@ -85,6 +87,7 @@ impl Tab {
             Tab::Explorer => "Explorer",
             Tab::Properties => "Properties",
             Tab::Output => "Output",
+            Tab::Drafts => "Drafts",
             Tab::AvatarSettings => "Avatar Settings",
             Tab::TerrainEditor => "Terrain Editor",
             Tab::Toolbox => "Toolbox",
@@ -225,6 +228,14 @@ pub struct Editor {
     /// selections turn to the nearest axis alignment of the target surface.
     pub align_dragged: bool,
     pub show_grid: bool,
+    /// View > Show Welds (`Alt+W`): draws weld links between rigidly joined parts.
+    pub show_welds: bool,
+    /// View > Show Constraint Details (`Alt+D`): draws all constraints, limits,
+    /// and attachment axes in the 3D viewport.
+    pub show_constraint_details: bool,
+    /// View > Draw On Top: renders constraint/attachment/weld adornments over
+    /// scene geometry (depth test skipped when true).
+    pub draw_constraints_on_top: bool,
     /// The scene alone in the 3D view, without the editor's own drawing (the
     /// ground grid, selection and hover boxes, handles, the drag box, the
     /// tool readout and axis compass): comparison captures (src/control.rs).
@@ -237,9 +248,10 @@ pub struct Editor {
     /// The selection when the box started (Shift / Ctrl add to it).
     pub marquee_base: Vec<Ref>,
     pub(crate) marquee_centres: crate::viewport::MarqueeCentres,
-    /// Attachments with Visible on, cached by document revision (the green
-    /// spheres Studio draws in the viewport).
+    /// Workspace attachments, bones, constraints, and welds cached by document revision.
     pub(crate) visible_attachments: crate::viewport::VisibleAttachments,
+    /// Currently drawn pickable 3D adornment targets (Attachment, Bone, Constraint, Weld).
+    pub(crate) adorn_picks: Vec<crate::viewport::AdornPick>,
     /// The Output panel's toolbar choices (src/output_panel.rs).
     pub output_view: crate::output_panel::OutputState,
     /// Dragging parts with the Select / Move tool (src/part_drag.rs).
@@ -339,6 +351,8 @@ pub struct Editor {
     pub game_settings: crate::game_settings_ui::GameSettingsState,
     /// Full Studio Collaborate window (src/collaborate_ui.rs).
     pub collaborate: crate::collaborate_ui::CollaborateState,
+    /// Native Team Create Drafts panel state (src/drafts_panel.rs).
+    pub drafts_panel: crate::drafts_panel::DraftsPanelState,
     /// Requests switching to the main viewport tab.
     pub switch_to_viewport: bool,
     /// Opt-in customizable touch-first Mobile Studio UI & Edit fly pad.
@@ -346,6 +360,17 @@ pub struct Editor {
     /// In-flight yielding Command Bar evaluations `(play_side, eval_id)`.
     pub(crate) command_evals: Vec<(Option<rustudio_engine::runtime::Side>, u64)>,
     pub(crate) command_eval_seq: u64,
+    /// Background `.rbxm`/`.rbxmx` decode completions for `insert_model_file`.
+    model_imports_tx: std::sync::mpsc::Sender<PendingModelImport>,
+    model_imports_rx: std::sync::mpsc::Receiver<PendingModelImport>,
+    pending_model_imports: usize,
+}
+
+struct PendingModelImport {
+    path: PathBuf,
+    parent: Ref,
+    doc_id: u64,
+    result: Result<rbx_dom_weak::WeakDom, String>,
 }
 
 #[derive(Debug, Clone)]
@@ -402,18 +427,25 @@ pub fn default_dock_for(choices: rustudio_core::rustudio_settings::BuiltinToolCh
     dock
 }
 
-/// An allocated tree may contain empty slots, but a split needs two live
-/// children and each live non-root node must belong to a split.
+/// An allocated tree may contain empty slots, but a non-empty tree must have
+/// a live root, every leaf must hold at least one tab, every split needs two
+/// live children, and each live non-root node must belong to a split.
 fn valid_dock_tree<T>(dock: &DockState<T>) -> bool {
-    use egui_dock::{NodeIndex, Surface};
+    use egui_dock::{Node, NodeIndex, Surface};
 
     if !matches!(dock.iter_surfaces().next(), Some(Surface::Main(_))) {
         return false;
     }
     dock.iter_surfaces().filter_map(Surface::node_tree).all(|tree| {
+        if tree.root_node().is_some_and(Node::is_empty) {
+            return false;
+        }
         tree.iter().enumerate().all(|(i, node)| {
             if node.is_empty() {
                 return true;
+            }
+            if matches!(node, Node::Leaf(leaf) if leaf.tabs.is_empty()) {
+                return false;
             }
             let index = NodeIndex(i);
             if index.parent().is_some_and(|p| !tree[p].is_parent()) {
@@ -471,6 +503,49 @@ mod saved_dock_tests {
         assert!(layout.dock.is_none());
         assert!(!layout.homes.contains_key("__topology"));
         assert_eq!(layout.zoom, Some(1.25));
+    }
+
+    #[test]
+    fn rejects_empty_leaf_and_empty_root_on_non_empty_tree() {
+        let empty_leaf = DockState::<SavedTab>::new(vec![]);
+        assert!(!valid_dock_tree(&empty_leaf));
+
+        let mut empty_root = DockState::new(vec![SavedTab::Viewport]);
+        empty_root.main_surface_mut()[NodeIndex::root()] = Node::Empty;
+        assert!(!valid_dock_tree(&empty_root));
+    }
+
+    #[test]
+    fn dock_tree_balance_promotes_subtree_trims_trailing_empty_and_clears_empty_root() {
+        use egui_dock::{Split, Tree};
+
+        for side in [Split::Left, Split::Right] {
+            let root = NodeIndex::root();
+            let mut initial = Tree::new(vec!["viewport"]);
+            let [viewport, _] = initial.split_tabs(root, side, 0.4, vec!["temporary"]);
+            initial.split_below(viewport, 0.6, vec!["output"]);
+            let (output_before, _) = initial.find_tab(&"output").unwrap();
+            initial.set_focused_node(output_before);
+
+            let mapped = initial.filter_map_tabs(|tab| (*tab != "temporary").then_some(*tab));
+            let mut retained = initial;
+            retained.retain_tabs(|tab| *tab != "temporary");
+
+            for mut tree in [mapped, retained] {
+                assert!(!tree.iter().last().is_some_and(Node::is_empty));
+                let (output, _) = tree.find_tab(&"output").unwrap();
+                assert_eq!(tree.focused_leaf(), Some(output));
+                tree.split_right(output, 0.5, vec!["properties"]);
+                assert_eq!(tree.find_tab(&"viewport").unwrap().0, root.left());
+                assert_eq!(tree.find_tab(&"properties").unwrap().0, root.right().right());
+            }
+        }
+
+        let mut clear_me = Tree::new(vec!["a"]);
+        clear_me.split_right(NodeIndex::root(), 0.5, vec!["b"]);
+        clear_me.retain_tabs(|_| false);
+        assert!(clear_me.is_empty());
+        assert_eq!(clear_me.focused_leaf(), None);
     }
 }
 
@@ -563,6 +638,7 @@ impl RustudioApp {
         } else {
             Tool::Select
         };
+        let (model_imports_tx, model_imports_rx) = std::sync::mpsc::channel();
         let mut ed = Editor {
             game: Game::new(render_state),
             dialogs: crate::file_dialog::Dialogs::new(egui_ctx.clone()),
@@ -573,7 +649,10 @@ impl RustudioApp {
             part_snap: mech::PART_SNAP_ON_BY_DEFAULT,
             use_bounding_boxes: mech::USE_BOUNDING_BOXES_BY_DEFAULT,
             align_dragged: mech::ALIGN_DRAGGED_BY_DEFAULT,
-            show_grid: true,
+            show_grid: false,
+            show_welds: false,
+            show_constraint_details: false,
+            draw_constraints_on_top: true,
             clean_view: false,
             clipboard: None,
             hover: None,
@@ -583,6 +662,7 @@ impl RustudioApp {
             marquee_base: Vec::new(),
             marquee_centres: Default::default(),
             visible_attachments: Default::default(),
+            adorn_picks: Vec::new(),
             output_view: Default::default(),
             part_drag: None,
             explorer: ExplorerState::default(),
@@ -639,10 +719,14 @@ impl RustudioApp {
             start: Default::default(),
             game_settings: Default::default(),
             collaborate: Default::default(),
+            drafts_panel: Default::default(),
             switch_to_viewport: false,
             mobile_ui: crate::mobile_ui::MobileUiState::default(),
             command_evals: Vec::new(),
             command_eval_seq: 0,
+            model_imports_tx,
+            model_imports_rx,
+            pending_model_imports: 0,
         };
         ed.init_native_plugin_suite();
         ed.info(format!(
@@ -656,7 +740,8 @@ impl RustudioApp {
         if ed.game.renderer.is_none() && !ed.harness.run.no_render {
             ed.error("No wgpu renderer available; the 3D viewport is disabled.");
         }
-        let open_none = open.is_none();
+        let open_none =
+            open.is_none() && ed.harness.open_roblox.is_none() && ed.harness.team_create.is_none();
         if let Some(path) = open {
             ed.open_path(path);
         } else if demo {
@@ -921,9 +1006,11 @@ impl Editor {
         }
     }
 
-    /// Manage Plugins, permission prompts, Publish as Plugin.
+    /// Manage Plugins, permission prompts, Publish as Plugin (and Customize Shortcuts).
     #[cfg(target_arch = "wasm32")]
-    pub fn plugins_ui(&mut self, _ctx: &egui::Context) {}
+    pub fn plugins_ui(&mut self, ctx: &egui::Context) {
+        self.customize_shortcuts_window(ctx);
+    }
 
     /// Manage Plugins, permission prompts, Publish as Plugin.
     #[cfg(not(target_arch = "wasm32"))]
@@ -988,8 +1075,11 @@ impl Editor {
         self.project = None;
         crate::project_config::set_active(None);
         self.document_tabs_reset = true;
+        self.switch_to_viewport = true;
         self.ui.insert_popup = None;
         self.props.number_seq_editor = None;
+        self.props.color_seq_editor = None;
+        self.props.ref_pick = None;
         self.last_selection.clear();
         self.marquee_base.clear();
         self.ui.dock_moves.clear();
@@ -1234,35 +1324,51 @@ impl Editor {
                 Err(e) => self.error(format!("Save failed: {e}")),
             },
             Purpose::ExportObj { selection, document } => {
-                use crate::mesh_export::{MeshExporter, ObjExporter};
-                if self.game.doc.id != document {
-                    self.error("OBJ export cancelled: document changed");
-                } else {
-                    let scale = std::env::var("RUSTUDIO_OBJ_METERS_PER_STUD").ok()
-                        .map(|s| s.parse::<f32>().unwrap_or(f32::NAN)).unwrap_or(0.28);
-                    match (ObjExporter { meters_per_stud: scale }).export(&self.game.doc, &selection, &path) {
-                        Ok(report) => {
-                            self.system(format!("Exported {} objects to {}", report.count, report.path.display()));
-                            if report.skipped > 0 { self.warn(format!("{} objects skipped; see export diagnostics", report.skipped)); }
-                        },
-                        Err(e) => self.error(format!("OBJ export failed: {e}")),
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    use crate::mesh_export::{MeshExporter, ObjExporter};
+                    if self.game.doc.id != document {
+                        self.error("OBJ export cancelled: document changed");
+                    } else {
+                        let scale = std::env::var("RUSTUDIO_OBJ_METERS_PER_STUD").ok()
+                            .map(|s| s.parse::<f32>().unwrap_or(f32::NAN)).unwrap_or(0.28);
+                        match (ObjExporter { meters_per_stud: scale }).export(&self.game.doc, &selection, &path) {
+                            Ok(report) => {
+                                self.system(format!("Exported {} objects to {}", report.count, report.path.display()));
+                                if report.skipped > 0 { self.warn(format!("{} objects skipped; see export diagnostics", report.skipped)); }
+                            },
+                            Err(e) => self.error(format!("OBJ export failed: {e}")),
+                        }
                     }
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = (selection, document, path);
+                    self.warn("OBJ export is only available on native builds");
                 }
             }
             Purpose::ExportGltf { selection, document } => {
-                use crate::mesh_export::{MeshExporter, GltfExporter};
-                if self.game.doc.id != document {
-                    self.error("glTF export cancelled: document changed");
-                } else {
-                    let scale = std::env::var("RUSTUDIO_GLTF_METERS_PER_STUD").ok()
-                        .map(|s| s.parse::<f32>().unwrap_or(f32::NAN)).unwrap_or(0.28);
-                    match (GltfExporter { meters_per_stud: scale }).export(&self.game.doc, &selection, &path) {
-                        Ok(report) => {
-                            self.system(format!("Exported {} objects to {}", report.count, report.path.display()));
-                            if report.skipped > 0 { self.warn(format!("{} objects skipped; see export diagnostics", report.skipped)); }
-                        },
-                        Err(e) => self.error(format!("glTF export failed: {e}")),
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    use crate::mesh_export::{MeshExporter, GltfExporter};
+                    if self.game.doc.id != document {
+                        self.error("glTF export cancelled: document changed");
+                    } else {
+                        let scale = std::env::var("RUSTUDIO_GLTF_METERS_PER_STUD").ok()
+                            .map(|s| s.parse::<f32>().unwrap_or(f32::NAN)).unwrap_or(0.28);
+                        match (GltfExporter { meters_per_stud: scale }).export(&self.game.doc, &selection, &path) {
+                            Ok(report) => {
+                                self.system(format!("Exported {} objects to {}", report.count, report.path.display()));
+                                if report.skipped > 0 { self.warn(format!("{} objects skipped; see export diagnostics", report.skipped)); }
+                            },
+                            Err(e) => self.error(format!("glTF export failed: {e}")),
+                        }
                     }
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = (selection, document, path);
+                    self.warn("glTF export is only available on native builds");
                 }
             }
             Purpose::SaveLocalPlugin(sel) => {
@@ -1401,18 +1507,46 @@ impl Editor {
     }
 
     pub(crate) fn insert_model_file(&mut self, path: PathBuf) {
-        match std::fs::read(&path) {
-            Ok(bytes) => {
-                let parent = self.paste_target(false);
-                let refs = self.game.doc.paste(&bytes, parent, "Insert from file");
-                self.info(format!(
-                    "Inserted {} object(s) from {}",
-                    refs.len(),
-                    path.display()
-                ));
-                self.select(refs);
+        let parent = self.paste_target(false);
+        let doc_id = self.game.doc.id;
+        let tx = self.model_imports_tx.clone();
+        self.info(format!("Importing {}…", path.display()));
+        match std::thread::Builder::new()
+            .name("model-import".into())
+            .spawn(move || {
+                let result = std::fs::read(&path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|bytes| rustudio_core::doc::Document::decode(&bytes));
+                let _ = tx.send(PendingModelImport { path, parent, doc_id, result });
+            })
+        {
+            Ok(_) => self.pending_model_imports += 1,
+            Err(e) => self.error(format!("Could not start model import: {e}")),
+        }
+    }
+
+    pub(crate) fn poll_model_imports(&mut self) {
+        while let Ok(done) = self.model_imports_rx.try_recv() {
+            self.pending_model_imports = self.pending_model_imports.saturating_sub(1);
+            if done.doc_id != self.game.doc.id {
+                continue;
             }
-            Err(e) => self.error(format!("{}: {e}", path.display())),
+            match done.result {
+                Ok(dom) => {
+                    let refs = self.game.doc.try_paste_dom(dom, done.parent, "Insert from file");
+                    if refs.is_empty() {
+                        self.warn(format!("{}: model file contained no objects", done.path.display()));
+                    } else {
+                        self.info(format!(
+                            "Inserted {} object(s) from {}",
+                            refs.len(),
+                            done.path.display()
+                        ));
+                        self.select(refs);
+                    }
+                }
+                Err(e) => self.error(format!("Failed to insert {}: {e}", done.path.display())),
+            }
         }
     }
 
@@ -1426,6 +1560,7 @@ impl Editor {
         self.dialogs.start(Purpose::SaveSelection(self.game.doc.selection.clone()), d, Kind::SaveFile);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn export_obj_selection(&mut self) {
         if self.game.doc.selection.is_empty() {
             self.warn("Select objects to export as OBJ");
@@ -1436,6 +1571,7 @@ impl Editor {
         self.dialogs.start(Purpose::ExportObj { selection: self.game.doc.selection.clone(), document: self.game.doc.id }, d, Kind::SaveFile);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn export_gltf_selection(&mut self) {
         if self.game.doc.selection.is_empty() {
             self.warn("Select objects to export as glTF");
@@ -1447,6 +1583,16 @@ impl Editor {
             .add_filter("Binary glTF", &["glb"])
             .set_file_name("model.gltf");
         self.dialogs.start(Purpose::ExportGltf { selection: self.game.doc.selection.clone(), document: self.game.doc.id }, d, Kind::SaveFile);
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn export_obj_selection(&mut self) {
+        self.warn("OBJ export is only available on native builds");
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn export_gltf_selection(&mut self) {
+        self.warn("glTF export is only available on native builds");
     }
 
     pub fn save_selection_to_roblox(&mut self) {
@@ -1558,8 +1704,10 @@ impl Editor {
             return;
         };
         let parent = self.paste_target(into);
-        let refs = self.game.doc.paste(&bytes, parent, "Paste");
-        self.select(refs);
+        match self.game.doc.try_paste(&bytes, parent, "Paste") {
+            Ok(refs) => self.select(refs),
+            Err(e) => self.error(format!("Paste failed: {e}")),
+        }
     }
 
     pub fn duplicate(&mut self) {
@@ -1654,13 +1802,15 @@ impl Editor {
         };
         let ray = self.game.cam.ray(rect, rect.center());
         let mut best: Option<f32> = None;
-        for p in &self.game.scene.parts {
+        self.game.scene.raycast_candidates(ray.origin, ray.dir, 500.0, |_idx, p, max_t| {
             if let Some(t) = ray.hit_obb(&p.xf, p.size) {
-                if best.is_none_or(|b| t < b) {
+                if t < max_t {
                     best = Some(t);
+                    return t;
                 }
             }
-        }
+            max_t
+        });
         let hit = match best {
             Some(t) if t < 500.0 => ray.at(t),
             _ => ray
@@ -1802,6 +1952,9 @@ impl Editor {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
         for &r in &self.game.doc.selection {
+            if self.game.doc.dom.get_by_ref(r).is_none() {
+                continue;
+            }
             if self.game.scene.get(r).is_some() && seen.insert(r) {
                 out.push(r);
             }
@@ -1820,7 +1973,8 @@ impl Editor {
     pub fn selection_bounds(&self) -> Option<(Vec3, Vec3)> {
         let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
         let mut found = false;
-        for p in self.selected_parts().iter().filter_map(|r| self.game.scene.get(*r)) {
+        let parts = self.selected_parts_shared();
+        for p in parts.iter().filter_map(|r| self.game.scene.get(*r)) {
             let (mn, mx) = crate::viewport::part_aabb(p);
             lo = lo.min(mn);
             hi = hi.max(mx);
@@ -1873,19 +2027,29 @@ impl Editor {
 
 impl Editor {
     fn shortcuts(&mut self, ctx: &egui::Context) {
+        // Don't fire editor/play shortcuts while the Customize Shortcuts dialog is open.
+        if self.plugin_bar.shortcuts.open {
+            return;
+        }
         // Test controls work even while typing in a script.
-        let (stop, play, run) = ctx.input_mut(|i| {
-            let stop = i.consume_shortcut(&KeyboardShortcut::new(Modifiers::SHIFT, Key::F5));
-            let play = i.consume_shortcut(&KeyboardShortcut::new(Modifiers::NONE, Key::F5));
-            let run = i.consume_shortcut(&KeyboardShortcut::new(Modifiers::NONE, Key::F8));
-            (stop, play, run)
+        let global_bindings = self.ui.shortcuts.global_bindings().to_vec();
+        let mut fired_global: Option<&'static str> = None;
+        ctx.input_mut(|i| {
+            if !i.events.iter().any(|e| matches!(e, egui::Event::Key { .. })) {
+                return;
+            }
+            for &(ks, action) in &global_bindings {
+                if i.consume_shortcut(&ks) {
+                    fired_global = Some(action);
+                    break;
+                }
+            }
         });
-        if stop {
-            self.stop_play();
-        } else if play {
-            self.start_run(crate::studio_ui::RunType::Test);
-        } else if run {
-            self.start_run(crate::studio_ui::RunType::Run);
+        match fired_global {
+            Some("stop") => self.stop_play(),
+            Some("test") => self.start_run(crate::studio_ui::RunType::Test),
+            Some("run") => self.start_run(crate::studio_ui::RunType::Run),
+            _ => {}
         }
         if ctx.egui_wants_keyboard_input() {
             return;
@@ -1897,75 +2061,84 @@ impl Editor {
         if self.game.play_game_input() && self.game.gui.focus.is_some() {
             return;
         }
-        // Studio's menu accelerators (Ctrl+Shift+V, Ctrl+Alt+G, Alt+A, F11…).
-        for a in self.menu_shortcut_actions(ctx) {
-            self.ui_action(ctx, a);
-        }
         for a in std::mem::take(&mut self.harness.ui_due) {
             self.ui_action(ctx, &a);
         }
-        let sc = |m: Modifiers, k: Key| KeyboardShortcut::new(m, k);
-        let cs = Modifiers::COMMAND | Modifiers::SHIFT;
-        let mut actions: Vec<&str> = Vec::new();
-        ctx.input_mut(|i| {
-            let mut check = |s: KeyboardShortcut, name: &'static str| {
-                if i.consume_shortcut(&s) {
-                    actions.push(name);
-                }
+
+        // Unified built-in shortcut pass (menus + viewport/editor/tools), ordered
+        // most-modifiers-first so custom multi-modifier bindings always win.
+        let non_global = self.ui.shortcuts.non_global_bindings().to_vec();
+        let os_copy = self.ui.shortcuts.uses_os_clipboard_event("copy");
+        let os_cut = self.ui.shortcuts.uses_os_clipboard_event("cut");
+        let os_paste = self.ui.shortcuts.uses_os_clipboard_event("paste");
+        let os_paste_into = self.ui.shortcuts.uses_os_clipboard_event("paste_into");
+        let block_delete = self.props.number_seq_editor.is_some() || self.props.color_seq_editor.is_some();
+
+        let mut dispatch_info: Vec<(bool, bool)> = Vec::with_capacity(non_global.len());
+        for &(_, action) in &non_global {
+            let is_editor = crate::shortcuts::lookup_builtin(action).is_some_and(|a| a.editor_action);
+            let enabled = if is_editor {
+                !(action == "delete" && block_delete)
+            } else {
+                self.action_state(action).0
             };
-            check(sc(cs, Key::P), "focus_props_filter");
-            check(sc(cs, Key::Z), "redo");
-            check(sc(cs, Key::S), "save_as");
-            check(sc(cs, Key::V), "paste_into");
-            check(sc(Modifiers::COMMAND, Key::Z), "undo");
-            check(sc(Modifiers::COMMAND, Key::Y), "redo");
-            check(sc(Modifiers::COMMAND, Key::D), "duplicate");
-            check(sc(Modifiers::COMMAND, Key::G), "group");
-            check(sc(Modifiers::COMMAND, Key::U), "ungroup");
-            check(sc(Modifiers::COMMAND, Key::S), "save");
-            check(sc(Modifiers::COMMAND, Key::O), "open");
-            check(sc(Modifiers::COMMAND, Key::N), "new");
-            check(sc(Modifiers::COMMAND, Key::I), "insert_object");
-            check(sc(Modifiers::COMMAND, Key::L), "toggle_space");
-            check(sc(Modifiers::COMMAND, Key::R), "rotate_selection");
-            check(sc(Modifiers::COMMAND, Key::T), "tilt_selection");
-            check(sc(Modifiers::NONE, Key::Num1), "tool_select");
-            check(sc(Modifiers::NONE, Key::Num2), "tool_move");
-            check(sc(Modifiers::NONE, Key::Num3), "tool_scale");
-            check(sc(Modifiers::NONE, Key::Num4), "tool_rotate");
-            check(sc(Modifiers::COMMAND, Key::Num1), "tool_select");
-            check(sc(Modifiers::COMMAND, Key::Num2), "tool_move");
-            check(sc(Modifiers::COMMAND, Key::Num3), "tool_scale");
-            check(sc(Modifiers::COMMAND, Key::Num4), "tool_rotate");
-            if self.props.number_seq_editor.is_none() {
-                check(sc(Modifiers::NONE, Key::Delete), "delete");
-                // A Mac keyboard's delete key is Backspace (Studio for Mac
-                // deletes with it too).
-                if cfg!(target_os = "macos") {
-                    check(sc(Modifiers::NONE, Key::Backspace), "delete");
+            dispatch_info.push((is_editor, enabled));
+        }
+
+        let mut triggered_menu: Vec<&'static str> = Vec::new();
+        let mut triggered_editor: Vec<&'static str> = Vec::new();
+        ctx.input_mut(|i| {
+            let has_key = i.events.iter().any(|e| matches!(e, egui::Event::Key { .. }));
+            if has_key {
+                for (&(ks, action), &(is_editor, enabled)) in non_global.iter().zip(dispatch_info.iter()) {
+                    if !enabled {
+                        continue;
+                    }
+                    // When copy/cut/paste use their default OS shortcut, let egui's
+                    // clipboard events handle them so they never fire twice.
+                    if (action == "copy" && os_copy)
+                        || (action == "cut" && os_cut)
+                        || (action == "paste" && os_paste)
+                    {
+                        continue;
+                    }
+                    if i.consume_shortcut(&ks) {
+                        if is_editor {
+                            triggered_editor.push(action);
+                        } else {
+                            triggered_menu.push(action);
+                        }
+                    }
                 }
             }
-            check(sc(Modifiers::NONE, Key::F2), "rename");
-            check(sc(Modifiers::NONE, Key::F), "focus");
-            // egui turns Ctrl+C/X/V into clipboard events.
+            // egui turns default Ctrl+C/X/V into clipboard events.
             for ev in &i.events {
                 match ev {
-                    egui::Event::Copy => actions.push("copy"),
-                    egui::Event::Cut => actions.push("cut"),
+                    egui::Event::Copy if os_copy => triggered_editor.push("copy"),
+                    egui::Event::Cut if os_cut => triggered_editor.push("cut"),
                     // egui-winit sends Ctrl+V and Ctrl+Shift+V as Paste (only
                     // when the system clipboard holds text: copy puts a note
                     // there); Shift held means Paste Into.
-                    egui::Event::Paste(_) if i.modifiers.shift => actions.push("paste_into"),
-                    egui::Event::Paste(_) => actions.push("paste"),
+                    egui::Event::Paste(_) if i.modifiers.shift && os_paste_into => {
+                        if !triggered_editor.contains(&"paste_into") {
+                            triggered_editor.push("paste_into");
+                        }
+                    }
+                    egui::Event::Paste(_) if !i.modifiers.shift && os_paste => {
+                        triggered_editor.push("paste");
+                    }
                     _ => {}
                 }
             }
         });
-        if actions.contains(&"focus_props_filter") {
+        for a in triggered_menu {
+            self.ui_action(ctx, a);
+        }
+        if triggered_editor.contains(&"focus_props_filter") {
             ctx.memory_mut(|m| m.request_focus(egui::Id::new(crate::properties::PROPS_FILTER_ID)));
         }
-        let copied = actions.iter().any(|a| matches!(*a, "copy" | "cut"));
-        for a in actions {
+        let copied = triggered_editor.iter().any(|a| matches!(*a, "copy" | "cut"));
+        for a in triggered_editor {
             self.run_action(a);
         }
         if copied {
@@ -2082,6 +2255,9 @@ impl Editor {
                 self.show_start_page();
             }
             PendingAction::Quit => {
+                // Cleanly close any live Team Create session (sends QUIC
+                // CONNECTION_CLOSE and flushes pending DraftStore files) before exit.
+                self.disconnect_live_session();
                 crate::studio_settings::flush();
                 rustudio_core::rustudio_settings::flush();
                 std::process::exit(0)
@@ -2157,10 +2333,14 @@ impl Editor {
     fn open_script_tabs(&mut self, dock: &mut DockState<Tab>, panels: &mut crate::panels::Panels) {
         // Open In Editor: File Sync's scripts go to the OS editor instead.
         self.file_sync_open_external();
+        if let Some(r) = self.scripts.close_requested.take() {
+            self.close_script.push(r);
+        }
         // Tabs plugins closed, then the open script tabs as
         // ScriptEditorService documents (a tab the person closed closes its
         // document; the front one is StudioService.ActiveScript).
         for r in std::mem::take(&mut self.close_script) {
+            self.live_script_closed(r);
             let tab = Tab::Script(r);
             if let Some(at) = dock.find_tab(&tab) {
                 dock.remove_tab(at);
@@ -2168,6 +2348,33 @@ impl Editor {
             for w in panels.popped.iter_mut() {
                 if let Some(at) = w.dock.find_tab(&tab) {
                     w.dock.remove_tab(at);
+                }
+            }
+        }
+        if std::mem::take(&mut self.scripts.next_tab_requested) {
+            let script_tabs: Vec<Tab> = dock
+                .iter_all_tabs()
+                .filter_map(|(_, t)| matches!(t, Tab::Script(_)).then_some(*t))
+                .collect();
+            if script_tabs.len() > 1 {
+                let cur = dock.find_active_focused().map(|(_, t)| *t);
+                let idx = cur
+                    .and_then(|c| script_tabs.iter().position(|t| *t == c))
+                    .map_or(0, |i| (i + 1) % script_tabs.len());
+                if let Some(at) = dock.find_tab(&script_tabs[idx]) {
+                    let _ = dock.set_active_tab(at);
+                }
+            }
+        }
+        if let Some(split_ref) = self.scripts.split_requested.take() {
+            let tab = Tab::Script(split_ref);
+            let tree = dock.main_surface_mut();
+            if let Some((node, tab_idx)) = tree.find_tab(&tab) {
+                let leaf_len = tree[node].tabs().map_or(0, |t| t.len());
+                if leaf_len > 1 {
+                    if let Some(removed) = tree.remove_tab((node, tab_idx)) {
+                        tree.split_right(node, 0.5, vec![removed]);
+                    }
                 }
             }
         }
@@ -2181,6 +2388,7 @@ impl Editor {
             crate::plugin_host::script_docs::set_active(Some(*r));
         }
         for r in std::mem::take(&mut self.open_script) {
+            self.live_script_opened(r);
             let tab = Tab::Script(r);
             if let Some(w) = panels.popped.iter_mut().find(|w| w.dock.find_tab(&tab).is_some()) {
                 if let Some(at) = w.dock.find_tab(&tab) {
@@ -2269,7 +2477,15 @@ impl TabViewer for Viewer<'_> {
 
     fn title(&mut self, tab: &mut Tab) -> egui::WidgetText {
         match tab {
-            Tab::Script(r) => format!("📜 {}", self.ed.script_title(*r)).into(),
+            Tab::Script(r) => {
+                let draft = self.ed.live_script_has_draft(*r) == Some(true);
+                let title = self.ed.script_title(*r);
+                if draft {
+                    RichText::new(format!("● {title}")).color(theme::ACCENT).into()
+                } else {
+                    title.into()
+                }
+            }
             // Studio's document tab: the place's name.
             Tab::Viewport => match self.ed.game.play_status() {
                 Some(s) => RichText::new(format!("{} — {s}", self.ed.game.doc.title))
@@ -2291,6 +2507,27 @@ impl TabViewer for Viewer<'_> {
         }
     }
 
+    fn tab_icon(&mut self, tab: &mut Tab) -> Option<f32> {
+        match tab {
+            Tab::Script(_) => Some(14.0),
+            _ => None,
+        }
+    }
+
+    fn paint_tab_icon(&mut self, ui: &mut egui::Ui, tab: &mut Tab, rect: egui::Rect) {
+        if let Tab::Script(r) = tab {
+            let class = self
+                .ed
+                .game
+                .doc
+                .dom
+                .get_by_ref(*r)
+                .map(|i| i.class.as_str())
+                .unwrap_or("Script");
+            crate::icons::paint_class_icon(ui.painter(), rect, class);
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Tab) {
         let _p = rustudio_core::bench::scope(match tab {
             Tab::Viewport => "viewport",
@@ -2308,6 +2545,7 @@ impl TabViewer for Viewer<'_> {
             Tab::Properties => self.ed.properties_ui(ui),
             Tab::Output if self.window.is_none() => self.ed.docked_panel(ui, *tab, Editor::output_ui),
             Tab::Output => self.ed.output_ui(ui),
+            Tab::Drafts => self.ed.drafts_panel_ui(ui),
             Tab::AvatarSettings => self.ed.avatar_settings_ui(ui),
             Tab::TerrainEditor => self.ed.terrain_editor_ui(ui),
             Tab::Plugin(n) => self.ed.plugin_widget_ui(ui, *n),
@@ -2421,6 +2659,9 @@ impl TabViewer for Viewer<'_> {
             // the panel goes when the widget is disabled.
             self.ed.plugin_widget_close(n);
             return egui_dock::tab_viewer::OnCloseResponse::Ignore;
+        }
+        if let Tab::Script(r) = *tab {
+            self.ed.live_script_closed(r);
         }
         egui_dock::tab_viewer::OnCloseResponse::Close
     }
@@ -2848,10 +3089,37 @@ impl RustudioApp {
             ed.request(PendingAction::Open(Some(p)));
         }
         ed.poll_file_dialogs();
+        ed.poll_model_imports();
+        if ed.pending_model_imports > 0 {
+            ctx.request_repaint_after(std::time::Duration::from_millis(33));
+        }
         #[cfg(target_arch = "wasm32")]
         {
             if let Some(file) = ctx.input(|i| i.raw.dropped_files.first().cloned()) {
                 ed.dialogs.start_dropped(file);
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let dropped: Vec<PathBuf> = ctx.input(|i| {
+                i.raw
+                    .dropped_files
+                    .iter()
+                    .map(|f| f.path().to_path_buf())
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .collect()
+            });
+            for path in dropped {
+                match path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase())
+                    .as_deref()
+                {
+                    Some("rbxm" | "rbxmx") if !ed.start.visible => ed.insert_model_file(path),
+                    Some("rbxl" | "rbxlx") => ed.request(PendingAction::Open(Some(path))),
+                    _ => {}
+                }
             }
         }
         if let crate::update::Action::Restart = self.updater.show(&ctx) {
@@ -3187,6 +3455,7 @@ impl RustudioApp {
             (Tab::Explorer, "Explorer"),
             (Tab::Properties, "Properties"),
             (Tab::Output, "Output"),
+            (Tab::Drafts, "Drafts"),
             (Tab::AvatarSettings, "Avatar Settings"),
             (Tab::TerrainEditor, "Terrain Editor"),
             (Tab::Toolbox, "Toolbox"),
@@ -3226,7 +3495,9 @@ impl RustudioApp {
         }
         let ed = &mut self.ed;
         ed.number_sequence_editor_ui(&ctx);
+        ed.color_sequence_editor_ui(&ctx);
         ed.insert_popup_ui(&ctx);
+        ed.script_global_find_ui(&ctx);
         ed.about_ui(&ctx);
         ed.plugins_ui(&ctx);
         ed.studio_settings_ui(&ctx);

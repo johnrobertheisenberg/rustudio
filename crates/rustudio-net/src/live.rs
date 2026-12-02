@@ -142,6 +142,12 @@ pub(crate) enum LiveEdit {
         props: Vec<(String, PropValue)>,
     },
     Delete(u64),
+    DestroyInstances(Vec<u64>),
+    ChangeAttribute {
+        id: u64,
+        name: String,
+        value_bytes: Vec<u8>,
+    },
     Reparent {
         id: u64,
         parent: u64,
@@ -159,6 +165,8 @@ impl LiveEdit {
                 props.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ")
             ),
             LiveEdit::Delete(id) => format!("delete {id:#x}"),
+            LiveEdit::DestroyInstances(ids) => format!("destroy {} instance(s)", ids.len()),
+            LiveEdit::ChangeAttribute { id, name, .. } => format!("set attribute {name} on {id:#x}"),
             LiveEdit::Reparent { id, parent } => format!("move {id:#x} under {parent:#x}"),
         }
     }
@@ -169,6 +177,7 @@ pub struct LiveSession {
     pub(crate) cancel: Arc<AtomicBool>,
     pub(crate) commands: mpsc::Sender<LiveEdit>,
     pub(crate) next_id: Arc<AtomicU64>,
+    pub(crate) rtt_ms: Arc<std::sync::atomic::AtomicU32>,
 }
 
 impl LiveSession {
@@ -183,9 +192,9 @@ impl LiveSession {
         if universe == 0 || place == 0 {
             return Err(NetError::Other("A universe and place are required".into()));
         }
-        // Bound pending model work: a large place cannot enqueue its entire
-        // DataModel while the editor is applying a previous batch.
-        let (tx, events) = mpsc::sync_channel(8);
+        // Generous event queue capacity prevents Play Solo pauses from stalling
+        // incoming QUIC replication streams while still bounding memory.
+        let (tx, events) = mpsc::sync_channel(256);
         // Unbounded: every queued edit must reach the worker in order (a
         // dropped one leaves the server half-edited); the worker paces them.
         let (commands, command_rx) = mpsc::channel();
@@ -193,6 +202,8 @@ impl LiveSession {
         let worker_cancel = cancel.clone();
         let next_id = Arc::new(AtomicU64::new(0));
         let worker_id = next_id.clone();
+        let rtt_ms = Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX));
+        let worker_rtt = rtt_ms.clone();
         std::thread::Builder::new()
             .name("rustudio-team-create".into())
             .spawn(move || {
@@ -205,6 +216,7 @@ impl LiveSession {
                     worker_cancel.clone(),
                     command_rx,
                     worker_id,
+                    worker_rtt,
                 );
                 if let Err(error) = result {
                     if !worker_cancel.load(Ordering::Acquire) {
@@ -221,12 +233,18 @@ impl LiveSession {
             cancel,
             commands,
             next_id,
+            rtt_ms,
         })
     }
-
     #[cfg(target_arch = "wasm32")]
     pub fn connect_as(universe: u64, place: u64, account: Option<u64>) -> Result<Self> {
         crate::live_web::connect_web(universe, place, account)
+    }
+
+    /// Last measured round-trip ping time in milliseconds, if known.
+    pub fn rtt_ms(&self) -> Option<u32> {
+        let v = self.rtt_ms.load(Ordering::Relaxed);
+        (v != u32::MAX).then_some(v)
     }
     pub fn send_property(
         &self,
@@ -274,6 +292,16 @@ impl LiveSession {
     pub fn send_delete(&self, id: u64) -> Result<()> {
         self.send_edit(LiveEdit::Delete(id))
     }
+    pub fn send_destroy_instances(&self, ids: Vec<u64>) -> Result<()> {
+        self.send_edit(LiveEdit::DestroyInstances(ids))
+    }
+    pub fn send_change_attribute(&self, id: u64, name: String, value_bytes: Vec<u8>) -> Result<()> {
+        self.send_edit(LiveEdit::ChangeAttribute {
+            id,
+            name,
+            value_bytes,
+        })
+    }
     pub fn send_reparent(&self, id: u64, parent: u64) -> Result<()> {
         self.send_edit(LiveEdit::Reparent { id, parent })
     }
@@ -307,6 +335,7 @@ fn prepare_and_run(
     cancel: Arc<AtomicBool>,
     commands: mpsc::Receiver<LiveEdit>,
     next_id: Arc<AtomicU64>,
+    rtt_ms: Arc<std::sync::atomic::AtomicU32>,
 ) -> Result<()> {
     if cancel.load(Ordering::Acquire) {
         return Ok(());
@@ -348,9 +377,7 @@ fn prepare_and_run(
             NetError::Http { status, .. } => {
                 NetError::Other(format!("Team Create request returned HTTP {status}"))
             }
-            NetError::CannotCollaborate(_) => {
-                NetError::Other("This account cannot collaborate on this universe".into())
-            }
+            NetError::CannotCollaborate(reason) => NetError::Other(reason),
             NetError::MatchmakerTimeout => NetError::MatchmakerTimeout,
             _ => NetError::Other("Roblox could not prepare this Team Create session".into()),
         })?;
@@ -384,7 +411,7 @@ fn prepare_and_run(
         .build()
         .map_err(|_| NetError::Other("Could not start Team Create network runtime".into()))?;
     runtime
-        .block_on(run(place, targets, opening, tx.clone(), cancel, commands, next_id, session.profile.id))
+        .block_on(run(place, targets, opening, tx.clone(), cancel, commands, next_id, rtt_ms, session.profile.id))
         .map_err(|_| NetError::Other("The Team Create network session failed".into()))
 }
 
@@ -397,6 +424,7 @@ pub(crate) struct InitialState {
     pub(crate) marker: bool,
     pub(crate) instances: bool,
     pub(crate) initial_data_complete: bool,
+    pub(crate) streamed_since_quota: usize,
     pub(crate) last_batch: Option<Instant>,
     pub(crate) delivering: bool,
 }
@@ -718,6 +746,9 @@ async fn receive_lane(
         if instances || (decoder.initial_data_complete && !state.initial_data_complete) {
             state.last_batch = Some(Instant::now());
         }
+        if instances && state.streaming && state.initial_data_complete {
+            state.streamed_since_quota += 1;
+        }
         state.instances |= instances;
         state.initial_data_complete = decoder.initial_data_complete;
         state.delivering = false;
@@ -766,6 +797,7 @@ async fn run(
     cancel: Arc<AtomicBool>,
     commands: mpsc::Receiver<LiveEdit>,
     next_id: Arc<AtomicU64>,
+    rtt_ms: Arc<std::sync::atomic::AtomicU32>,
     local_user: u64,
 ) -> Result<()> {
     emit(&tx, &cancel, LiveEvent::Stage(JoinStage::Connecting)).await;
@@ -901,6 +933,25 @@ async fn run(
                     }
                     sent_stream_request = true;
                 }
+                // Dynamically replenish 0x1c StreamQuotaItem as streamed batches arrive
+                // so places with >10,000 streamed instances never stall.
+                let need_quota = {
+                    let mut state = initial.lock().unwrap();
+                    if sent_stream_request && state.streaming && state.streamed_since_quota >= 64 {
+                        state.streamed_since_quota = 0;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if need_quota {
+                    let _ = rtcio::send(&mut replication, &crate::writer::stream_quota(4_000, i16::MAX)).await;
+                }
+                // Publish QUIC's measured RTT for the UI status indicator.
+                rtt_ms.store(
+                    connection.rtt().as_millis().min(u32::MAX as u128 - 1) as u32,
+                    Ordering::Relaxed,
+                );
                 let mut written = 0;
                 for _ in 0..EDITS_PER_TICK {
                     if written >= BYTES_PER_TICK { break; }
@@ -991,9 +1042,20 @@ impl EditGate {
             return vec![match edit {
                 LiveEdit::Event { .. } => Outcome::Notice(error),
                 LiveEdit::Property { class, .. } if class == "Player" => Outcome::Notice(error),
-                LiveEdit::Property { id, .. } | LiveEdit::Create { id, .. } | LiveEdit::Reparent { id, .. } | LiveEdit::Delete(id) => {
+                LiveEdit::Property { id, .. }
+                | LiveEdit::Create { id, .. }
+                | LiveEdit::Reparent { id, .. }
+                | LiveEdit::Delete(id)
+                | LiveEdit::ChangeAttribute { id, .. } => {
                     self.failed.insert(id);
                     Outcome::Failed { id, error }
+                }
+                LiveEdit::DestroyInstances(ids) => {
+                    let first = ids.first().copied().unwrap_or(0);
+                    for id in ids {
+                        self.failed.insert(id);
+                    }
+                    Outcome::Failed { id: first, error }
                 }
             }];
         };
@@ -1044,6 +1106,31 @@ impl EditGate {
             // Never created there: nothing to delete.
             LiveEdit::Delete(id) if self.failed.contains(&id) => Vec::new(),
             LiveEdit::Delete(id) => vec![Outcome::Frame(crate::writer::delete(id))],
+            LiveEdit::DestroyInstances(ids) => {
+                let valid: Vec<u64> = ids
+                    .into_iter()
+                    .filter(|id| !self.failed.contains(id))
+                    .collect();
+                if valid.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![Outcome::Frame(crate::writer::destroy_instances(&valid))]
+                }
+            }
+            LiveEdit::ChangeAttribute { id, name, value_bytes } => {
+                if self.failed.contains(&id) {
+                    return vec![Outcome::Failed {
+                        id,
+                        error: format!("Attribute {name} refers to an instance that was not created on the server"),
+                    }];
+                }
+                vec![Outcome::Frame(crate::writer::change_attribute(
+                    id,
+                    &name,
+                    &value_bytes,
+                    true,
+                ))]
+            }
             LiveEdit::Reparent { id, parent } => {
                 if self.failed.contains(&id) || self.failed.contains(&parent) {
                     return vec![Outcome::Failed { id, error: "The move was not sent because the instance or its new parent was not created on the server".into() }];

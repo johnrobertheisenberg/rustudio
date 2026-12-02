@@ -677,6 +677,10 @@ fn edges_intersect(a: &[Vec3], b: &[Vec3]) -> bool {
 /// None when no face pair touches or the shapes can't be joined (cylinders
 /// only on their flat ends).
 pub(crate) fn joint_between(moved: &Solid, other: &Solid) -> Option<(Xform, Xform)> {
+    joint_between_faces(moved, other).map(|(c0, c1, _, _)| (c0, c1))
+}
+
+fn joint_between_faces(moved: &Solid, other: &Solid) -> Option<(Xform, Xform, u8, u8)> {
     let (ga, gb) = (moved.geometry(), other.geometry());
     for fa in &ga.faces {
         for fb in &gb.faces {
@@ -697,7 +701,7 @@ pub(crate) fn joint_between(moved: &Solid, other: &Solid) -> Option<(Xform, Xfor
             let frame = Xform { pos: c, rot: Mat3::from_cols(fa.dir, fa.normal.cross(fa.dir), fa.normal) };
             let c0 = moved.xf.inverse().mul(&frame);
             let c1 = other.xf.inverse().mul(&frame);
-            return Some((c0, c1));
+            return Some((c0, c1, fa.id, fb.id));
         }
     }
     None
@@ -965,25 +969,21 @@ impl Editor {
         terrain_cache: &mut HashMap<[i32; 3], Vec<[Vec3; 3]>>,
     ) -> Option<DragHit> {
         let mut best: Option<(f32, DragHit)> = None;
-        for (sp, b) in self.game.scene.parts.iter().zip(&self.game.scene.bounds) {
-            let oc = b.truncate() - ray.origin;
-            let along = oc.dot(ray.dir);
-            if oc.length_squared() - along * along > b.w * b.w || along < -b.w {
-                continue;
-            }
+        self.game.scene.raycast_candidates(ray.origin, ray.dir, f32::INFINITY, |_idx, sp, max_t| {
             if carried.contains(&sp.r) {
-                continue;
+                return max_t;
             }
             let solid = self.solid_of(sp);
-            let Some((t, n)) = solid.raycast(ray) else { continue };
-            if best.as_ref().is_some_and(|(bt, _)| t >= *bt) {
-                continue;
+            let Some((t, n)) = solid.raycast(ray) else { return max_t };
+            if t >= max_t {
+                return max_t;
             }
             if matches!(self.game.doc.prop(sp.r, "CanQuery"), Some(Variant::Bool(false))) {
-                continue;
+                return max_t;
             }
             best = Some((t, DragHit::Solid(ray.at(t), n, solid)));
-        }
+            t
+        });
         if let Some((_, tr, vox)) = self.game.terrain_drawn.as_ref() {
             if !matches!(self.game.doc.prop(*tr, "CanQuery"), Some(Variant::Bool(false))) {
                 let max_t = best.as_ref().map_or(2000.0, |(bt, _)| *bt);
@@ -1285,11 +1285,35 @@ impl Editor {
         self.game.doc.record_drag("Drag", changes, joints);
     }
 
-    /// JointPairs.new + createJoints: a `Weld` from each moved part to every
-    /// part it touches face to face (not carried, not already joined to it,
-    /// centres within the two half-diagonals + 0.05). The welds are
-    /// inserted (parent = the moved part) and returned for the undo step.
+    /// JointPairs.new + createJoints: creates the matching surface joint from
+    /// each moved part to every part it touches face to face (not carried, not
+    /// already joined to it, centres within the two half-diagonals + 0.05).
+    /// Respects rotating/Glue/Snap `SurfaceType` pairs and falls back to `Weld`
+    /// for Smooth/Smooth (matching `JoinToOutsiders(Surface)` and `drag_parity`).
     pub(crate) fn surface_joints(&mut self, moved: &[Ref]) -> Vec<(Ref, Ref)> {
+        const FACE_PROPS: [&str; 6] = [
+            "RightSurface",
+            "TopSurface",
+            "BackSurface",
+            "LeftSurface",
+            "BottomSurface",
+            "FrontSurface",
+        ];
+        let surface_of = |doc: &rustudio_core::doc::Document, part: Ref, face_id: u8| -> u32 {
+            FACE_PROPS
+                .get(face_id as usize)
+                .and_then(|prop| rustudio_core::doc::enum_u32(doc.prop(part, prop)))
+                .unwrap_or(0)
+        };
+        let rotating_class = |s: u32| -> Option<&'static str> {
+            match s {
+                6 => Some("Rotate"),  // Hinge
+                7 => Some("RotateV"), // Motor
+                8 => Some("RotateP"), // SteppingMotor
+                _ => None,
+            }
+        };
+
         let carried: HashSet<Ref> = moved.iter().copied().collect();
         self.game.scene.sync(&mut self.game.doc);
         let mut made = Vec::new();
@@ -1308,17 +1332,33 @@ impl Editor {
                 if joined(&self.game.doc, a, b) || in_humanoid_model(&self.game.doc, a) || in_humanoid_model(&self.game.doc, b) {
                     continue;
                 }
-                let Some((c0, c1)) = joint_between(&sa, &sb) else { continue };
+                let Some((c0, c1, fa_id, fb_id)) = joint_between_faces(&sa, &sb) else { continue };
+                let s_a = surface_of(&self.game.doc, a, fa_id);
+                let s_b = surface_of(&self.game.doc, b, fb_id);
+                let (class, parent, p0, p1, j_c0, j_c1) = if let Some(cls) = rotating_class(s_a) {
+                    (cls, a, a, b, c0, c1)
+                } else if let Some(cls) = rotating_class(s_b) {
+                    (cls, b, b, a, c1, c0)
+                } else if s_a == 1 || s_b == 1 {
+                    ("Glue", a, a, b, c0, c1)
+                } else if matches!(
+                    (s_a, s_b),
+                    (3, 4) | (4, 3) | (3, 5) | (5, 3) | (4, 5) | (5, 4) | (5, 5)
+                ) {
+                    ("Snap", a, a, b, c0, c1)
+                } else {
+                    ("Weld", a, a, b, c0, c1)
+                };
                 let w = self.game.doc.dom.insert(
-                    a,
-                    rbx_dom_weak::InstanceBuilder::new("Weld")
-                        .with_name("Weld")
-                        .with_property("Part0", Variant::Ref(a))
-                        .with_property("Part1", Variant::Ref(b))
-                        .with_property("C0", Variant::CFrame(c0.to_cframe()))
-                        .with_property("C1", Variant::CFrame(c1.to_cframe())),
+                    parent,
+                    rbx_dom_weak::InstanceBuilder::new(class)
+                        .with_name(class)
+                        .with_property("Part0", Variant::Ref(p0))
+                        .with_property("Part1", Variant::Ref(p1))
+                        .with_property("C0", Variant::CFrame(j_c0.to_cframe()))
+                        .with_property("C1", Variant::CFrame(j_c1.to_cframe())),
                 );
-                made.push((w, a));
+                made.push((w, parent));
             }
         }
         made
@@ -1327,25 +1367,30 @@ impl Editor {
 
 // ------------------------------------------------------------ physical
 
-/// Parts joined rigidly (JointInstances: Weld, Motor6D, Snap…, and enabled
-/// WeldConstraints) to any of `start`: the assembly Studio's IK dragger
-/// carries along.
+/// Parts joined rigidly (`Weld`, `ManualWeld`, `Snap`, `Glue`, `ManualGlue`,
+/// `Motor`, `Motor6D`, `WeldConstraint`, `RigidConstraint`, and kinematic
+/// `AnimationConstraint`) to any of `start`: the assembly Studio's IK dragger
+/// carries along and Properties uses for Edit-mode assembly facts.
 pub(crate) fn rigid_assembly(doc: &rustudio_core::doc::Document, start: &[Ref]) -> Vec<Ref> {
     let mut links: std::collections::HashMap<Ref, Vec<Ref>> = std::collections::HashMap::new();
     for i in doc.dom.descendants() {
-        if !(rustudio_core::doc::is_a(&i.class, "JointInstance") || i.class == "WeldConstraint") {
+        let r = i.referent();
+        if !rustudio_core::body::is_rigid_joint(&i.class) {
             continue;
         }
-        if matches!(i.properties.get(&ustr("Enabled")), Some(Variant::Bool(false))) {
+        if i.class == "AnimationConstraint"
+            && matches!(doc.prop(r, "IsKinematic"), Some(Variant::Bool(false)))
+        {
             continue;
         }
-        let get = |k: &str| match i.properties.get(&ustr(k)) {
-            Some(Variant::Ref(r)) if r.is_some() => Some(*r),
-            _ => None,
-        };
-        if let (Some(a), Some(b)) = (get("Part0"), get("Part1")) {
-            links.entry(a).or_default().push(b);
-            links.entry(b).or_default().push(a);
+        if !rustudio_core::body::joint_enabled(doc, r) {
+            continue;
+        }
+        if let Some((a, b)) = rustudio_core::body::joint_parts(doc, r) {
+            if a != b {
+                links.entry(a).or_default().push(b);
+                links.entry(b).or_default().push(a);
+            }
         }
     }
     let mut seen: Vec<Ref> = start.to_vec();
@@ -1619,20 +1664,18 @@ impl Editor {
     }
 }
 
-/// Whether a joint or weld already connects `a` and `b`.
+/// Whether an enabled joint or rigid constraint already connects `a` and `b`.
 fn joined(doc: &rustudio_core::doc::Document, a: Ref, b: Ref) -> bool {
+    let matches_pair = |r: Ref, class: &str| {
+        (rustudio_core::doc::is_a(class, "JointInstance") || rustudio_core::body::is_rigid_joint(class))
+            && rustudio_core::body::joint_enabled(doc, r)
+            && rustudio_core::body::joint_parts(doc, r)
+                .is_some_and(|(p0, p1)| (p0 == a && p1 == b) || (p0 == b && p1 == a))
+    };
     [a, b].iter().any(|&p| {
-        doc.dom.descendants_of(p).any(|i| {
-            (rustudio_core::doc::is_a(&i.class, "JointInstance") || i.class == "WeldConstraint")
-                && {
-                    let get = |k: &str| match i.properties.get(&ustr(k)) {
-                        Some(Variant::Ref(r)) => Some(*r),
-                        _ => None,
-                    };
-                    let (p0, p1) = (get("Part0"), get("Part1"));
-                    (p0 == Some(a) && p1 == Some(b)) || (p0 == Some(b) && p1 == Some(a))
-                }
-        })
+        doc.dom
+            .descendants_of(p)
+            .any(|i| matches_pair(i.referent(), &i.class))
     })
 }
 

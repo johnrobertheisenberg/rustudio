@@ -1,6 +1,6 @@
-# RusTudio Built-in Plugins Roadmap & Inventory
+# Rustudio Built-in Plugins Roadmap & Inventory
 
-Status of RusTudio's modular built-in plugin suite (**Luau / Vide** in [`plugins/`](../plugins/) and **Native Rust** in [`src/plugin_host/builtin_suite.rs`](../src/plugin_host/builtin_suite.rs)) compared against Roblox Studio's built-in plugins cataloged in [`src/plugin_host/builtin_lazy.rs`](../src/plugin_host/builtin_lazy.rs).
+Status of Rustudio's modular built-in plugin suite (**Luau / Vide** in [`plugins/`](../plugins/) and **Native Rust** in [`src/plugin_host/builtin_suite.rs`](../src/plugin_host/builtin_suite.rs)) compared against Roblox Studio's built-in plugins cataloged in [`src/plugin_host/builtin_lazy.rs`](../src/plugin_host/builtin_lazy.rs).
 
 ---
 

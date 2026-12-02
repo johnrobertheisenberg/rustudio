@@ -77,6 +77,22 @@ impl Xform {
         Xform { pos, rot }
     }
 
+    /// Rotation in degrees, Roblox XYZ Euler order (`BasePart.Rotation`, `Attachment.Rotation`).
+    pub fn rotation_deg(&self) -> Vec3 {
+        let (x, y, z) = self.rot.to_euler(EulerRot::XYZ);
+        Vec3::new(x.to_degrees(), y.to_degrees(), z.to_degrees())
+    }
+
+    pub fn from_rotation_deg(pos: Vec3, deg: Vec3) -> Self {
+        let rot = Mat3::from_euler(
+            EulerRot::XYZ,
+            deg.x.to_radians(),
+            deg.y.to_radians(),
+            deg.z.to_radians(),
+        );
+        Xform { pos, rot }
+    }
+
     /// Re-orthonormalises the rotation (drag accumulation drifts slightly).
     pub fn orthonormalized(mut self) -> Self {
         let x = self.rot.x_axis.normalize_or(Vec3::X);

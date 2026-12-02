@@ -20,6 +20,11 @@ impl Editor {
                 }
             }
         }
+        let group_label = if self.game.doc.should_group_as_frame(&self.game.doc.selection) {
+            "Group as Frame"
+        } else {
+            "Group as Model"
+        };
         let mut action = None;
         response.context_menu(|ui| {
             ui.set_min_width(254.0);
@@ -33,7 +38,8 @@ impl Editor {
                 };
                 // Checkable items (Align Dragged Objects) show their tick.
                 let checked = if command == "align_dragged" { self.action_state(command).1 } else { None };
-                if crate::studio_actions::menu_item_at(ui, label, shortcut, enabled, checked, 182.0, 254.0).clicked() {
+                let eff_sc = self.ui.shortcuts.menu_display_shortcut(command, shortcut);
+                if crate::studio_actions::menu_item_at(ui, label, &eff_sc, enabled, checked, 182.0, 254.0).clicked() {
                     action = Some(command);
                     ui.close();
                 }
@@ -48,11 +54,6 @@ impl Editor {
             item(ui,"Duplicate","Ctrl+D","duplicate");
             item(ui,"Delete","Del","delete");
             ui.separator();
-            let group_label = if self.game.doc.should_group_as_frame(&self.game.doc.selection) {
-                "Group as Frame"
-            } else {
-                "Group as Model"
-            };
             item(ui,group_label,"Ctrl+G","group");
             item(ui,"Group as Folder","Ctrl+Alt+G","group_folder");
             item(ui,"Ungroup","Ctrl+U","ungroup");

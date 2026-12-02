@@ -54,33 +54,116 @@ fn rope_points(a: Vec3, b: Vec3, length: f32) -> Vec<Vec3> {
     points
 }
 
-pub(super) fn draw(d: &Document, r: Ref, view: &View) -> Option<Draw> {
-    // Visible is independent of Enabled: disabling physics retains geometry.
-    if !flag(d, r, "Visible", false) { return None; }
-    let a = attachment_world(d, reference(d, r, "Attachment0")?)?.pos;
-    let b = attachment_world(d, reference(d, r, "Attachment1")?)?.pos;
-    let class = d.class_of(r)?;
-    let points = match class.as_str() {
-        "RopeConstraint" => rope_points(a, b, num(d, r, "Length", 5.0)),
-        "SpringConstraint" => {
-            let axis = (b - a).normalize_or_zero();
-            if axis == Vec3::ZERO { return None; }
-            let u = axis.any_orthonormal_vector();
-            let v = axis.cross(u);
-            let coils = num(d, r, "Coils", 8.0).clamp(0.0, 100.0);
-            let radius = num(d, r, "Radius", 0.4).max(0.0);
-            let n = (coils * 16.0).ceil().max(16.0) as usize;
-            (0..=n).map(|i| {
+/// Effective visual rope length: when `WinchEnabled` is true, follow
+/// `WinchTarget` (clamped at live endpoint distance while reeling in).
+fn rope_effective_length(dist: f32, length: f32, winch_enabled: bool, winch_target: f32) -> f32 {
+    if winch_enabled && winch_target.is_finite() {
+        winch_target.max(0.0).max(dist)
+    } else {
+        length
+    }
+}
+
+/// Stable orthonormal basis perpendicular to the spring `axis`, anchored to
+/// `Attachment0`'s rotation so swinging springs do not suffer discontinuous
+/// twist jumps from `Vec3::any_orthonormal_vector()`.
+fn spring_basis(xf0: Xform, axis: Vec3) -> (Vec3, Vec3) {
+    let project = |v: Vec3| {
+        let p = v - axis * v.dot(axis);
+        (p.length_squared() > 1e-6).then(|| p.normalize())
+    };
+    let u = project(xf0.rot.y_axis)
+        .or_else(|| project(xf0.rot.z_axis))
+        .or_else(|| project(xf0.rot.x_axis))
+        .unwrap_or_else(|| axis.any_orthonormal_vector());
+    let v = axis.cross(u).normalize_or_zero();
+    (u, v)
+}
+
+fn spring_points(xf0: Xform, b: Vec3, coils: f32, radius: f32) -> Option<Vec<Vec3>> {
+    let a = xf0.pos;
+    let axis = (b - a).normalize_or_zero();
+    if axis == Vec3::ZERO {
+        return None;
+    }
+    let (u, v) = spring_basis(xf0, axis);
+    let coils = coils.clamp(0.0, 100.0);
+    let radius = radius.max(0.0);
+    let n = (coils * 16.0).ceil().max(16.0) as usize;
+    Some(
+        (0..=n)
+            .map(|i| {
                 let t = i as f32 / n as f32;
-                if i == 0 { a } else if i == n { b } else {
+                if i == 0 {
+                    a
+                } else if i == n {
+                    b
+                } else {
                     let angle = t * coils * std::f32::consts::TAU;
                     a.lerp(b, t) + radius * (u * angle.cos() + v * angle.sin())
                 }
-            }).collect()
+            })
+            .collect(),
+    )
+}
+
+/// Planar Archimedean spiral for `TorsionSpringConstraint` around `xf0.rot.y_axis`.
+fn torsion_spring_points(xf0: Xform, coils: f32, radius: f32) -> Option<Vec<Vec3>> {
+    let radius = radius.max(0.0);
+    if radius <= 1e-5 {
+        return None;
+    }
+    let axis = xf0.rot.y_axis.normalize_or(Vec3::Y);
+    let proj = xf0.rot.x_axis - axis * xf0.rot.x_axis.dot(axis);
+    let u = if proj.length_squared() > 1e-6 {
+        proj.normalize()
+    } else {
+        axis.any_orthonormal_vector()
+    };
+    let v = axis.cross(u).normalize_or_zero();
+    let coils = coils.clamp(0.5, 100.0);
+    let r_inner = radius * 0.2;
+    let n = (coils * 24.0).ceil().clamp(24.0, 1200.0) as usize;
+    Some(
+        (0..=n)
+            .map(|i| {
+                let t = i as f32 / n as f32;
+                let angle = t * coils * std::f32::consts::TAU;
+                let r = r_inner + (radius - r_inner) * t;
+                xf0.pos + (u * angle.cos() + v * angle.sin()) * r
+            })
+            .collect(),
+    )
+}
+
+pub(super) fn draw(d: &Document, r: Ref, view: &View) -> Option<Draw> {
+    // Visible is independent of Enabled: disabling physics retains geometry.
+    if !flag(d, r, "Visible", false) { return None; }
+    let xf0 = attachment_world(d, reference(d, r, "Attachment0")?)?;
+    let xf1 = attachment_world(d, reference(d, r, "Attachment1")?)?;
+    let (a, b) = (xf0.pos, xf1.pos);
+    let class = d.class_of(r)?;
+    let points = match class.as_str() {
+        "RopeConstraint" => {
+            let eff_len = rope_effective_length(
+                a.distance(b),
+                num(d, r, "Length", 5.0),
+                flag(d, r, "WinchEnabled", false),
+                num(d, r, "WinchTarget", 5.0),
+            );
+            rope_points(a, b, eff_len)
         }
+        "SpringConstraint" => spring_points(xf0, b, num(d, r, "Coils", 8.0), num(d, r, "Radius", 0.4))?,
+        "TorsionSpringConstraint" => torsion_spring_points(xf0, num(d, r, "Coils", 8.0), num(d, r, "Radius", 0.4))?,
         _ => vec![a, b],
     };
-    let half = num(d, r, "Thickness", 0.1).max(0.0) * 0.5;
+    let half = match class.as_str() {
+        "TorsionSpringConstraint" => {
+            let r_coil = num(d, r, "Radius", 0.4).max(0.0);
+            num(d, r, "Thickness", (r_coil * 0.14).clamp(0.03, 0.16)).max(0.0) * 0.5
+        }
+        _ => num(d, r, "Thickness", 0.1).max(0.0) * 0.5,
+    };
     if half == 0.0 { return None; }
     let rows: Vec<_> = points.iter().enumerate().map(|(i, &p)| {
         let prev = points[i.saturating_sub(1)];
@@ -112,5 +195,49 @@ mod tests {
             assert!((arc - 15.0).abs() < 0.01, "{arc}");
         }
         assert_eq!(rope_points(Vec3::ZERO, Vec3::X * 10.0, 5.0).len(), 2);
+    }
+
+    #[test]
+    fn rope_winch_uses_live_winch_target_or_distance() {
+        // Winch disabled keeps static Length.
+        assert_eq!(rope_effective_length(6.0, 12.0, false, 3.0), 12.0);
+        // Winch target shorter than current distance pulls taut at live distance.
+        assert_eq!(rope_effective_length(6.0, 12.0, true, 3.0), 6.0);
+        assert_eq!(rope_points(Vec3::ZERO, Vec3::X * 6.0, rope_effective_length(6.0, 12.0, true, 3.0)).len(), 2);
+        // Winch target longer than current distance uses WinchTarget instead of static Length.
+        assert_eq!(rope_effective_length(6.0, 12.0, true, 8.0), 8.0);
+    }
+
+    #[test]
+    fn spring_basis_tracks_attachment0_without_flip() {
+        let xf0 = Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY };
+        let mut prev_u = None;
+        for step in 0..=36 {
+            let angle = (step as f32 / 36.0) * std::f32::consts::TAU;
+            let axis = Vec3::new(angle.cos(), 0.25, angle.sin()).normalize();
+            let (u, v) = spring_basis(xf0, axis);
+            assert!(u.dot(axis).abs() < 1e-5);
+            assert!(v.dot(axis).abs() < 1e-5);
+            assert!(u.dot(v).abs() < 1e-5);
+            if let Some(pu) = prev_u {
+                assert!(u.dot(pu) > 0.9, "discontinuous flip at step {step}: {pu:?} -> {u:?}");
+            }
+            prev_u = Some(u);
+        }
+    }
+
+    #[test]
+    fn torsion_spring_spiral_lies_in_secondary_axis_plane() {
+        let rot = glam::Mat3::from_rotation_z(0.6);
+        let xf0 = Xform { pos: Vec3::new(1.0, 2.0, 3.0), rot };
+        let pts = torsion_spring_points(xf0, 3.0, 1.0).expect("spiral");
+        assert!(pts.len() >= 73);
+        let axis = rot.y_axis;
+        for p in &pts {
+            let rel = *p - xf0.pos;
+            assert!(rel.dot(axis).abs() < 1e-5, "point left torsion plane: {rel:?}");
+        }
+        assert!(((pts[0] - xf0.pos).length() - 0.2).abs() < 1e-4);
+        assert!(((pts.last().unwrap() - xf0.pos).length() - 1.0).abs() < 1e-4);
     }
 }

@@ -8,7 +8,7 @@ use rbx_dom_weak::types::{Ref, Variant};
 
 use crate::app::{Editor, PendingAction, Tab, Tool};
 use rustudio_render::render::MeshKind;
-use crate::studio_ui::{menu_rect_key, menu_shortcuts, RunType, MENUS, M};
+use crate::studio_ui::{menu_rect_key, RunType, MENUS, M};
 use rustudio_engine::theme;
 
 /// Studio's File menu is 233 px wide (checks/ui/studio/menu-File.png);
@@ -42,16 +42,21 @@ pub(crate) fn menu_item_at(ui: &mut egui::Ui, label: &str, shortcut: &str, enabl
     resp
 }
 
-/// A menu's shortcut column and width, from its longest label and shortcut.
-fn menu_metrics(ui: &egui::Ui, items: &[M]) -> (f32, f32) {
+/// A menu's shortcut column and width, from its longest label and effective shortcut.
+fn menu_metrics(
+    ui: &egui::Ui,
+    items: &[M],
+    shortcuts: &mut crate::shortcuts::ShortcutBindings,
+) -> (f32, f32) {
     let font = egui::FontId::proportional(13.0);
     let width = |t: &str| ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), font.clone(), theme::TEXT).size().x);
     let (mut label, mut sc) = (0.0f32, 0.0f32);
     for m in items {
         match m {
-            M::I(l, k, _) => {
+            M::I(l, k, a) => {
                 label = label.max(width(l));
-                sc = sc.max(width(&crate::studio_ui::shortcut_label(k)));
+                let eff = shortcuts.menu_display_shortcut(a, k);
+                sc = sc.max(width(&crate::studio_ui::shortcut_label(&eff)));
             }
             M::Sub(l, _) => label = label.max(width(l) + 16.0),
             M::S => {}
@@ -83,6 +88,21 @@ impl Editor {
         }
         let parts = self.selected_parts();
         (parts.len() >= 2).then(|| (parts[0], parts[1]))
+    }
+
+    /// Single target for 1-attachment constraints (`VectorForce`, `Torque`,
+    /// `AngularVelocity`, `LinearVelocity`): first selected Attachment/Bone,
+    /// else first selected BasePart.
+    pub fn constraint_single_target(&self) -> Option<Ref> {
+        if let Some(att) = self.game.doc.selection.iter().copied().find(|r| {
+            self.game
+                .doc
+                .class_of(*r)
+                .is_some_and(|c| rustudio_core::doc::is_a(&c, "Attachment"))
+        }) {
+            return Some(att);
+        }
+        self.selected_parts().first().copied()
     }
 
     /// (enabled, checked) of a menu / ribbon action.
@@ -219,13 +239,7 @@ impl Editor {
             "path_editor" => self.capability_state("path_editor"),
             "texture_viewer" => self.capability_state("texture_viewer"),
             "localization_tools" => self.capability_state("localization_tools"),
-            "drafts" => {
-                if self.builtin_tools.plugins_enabled {
-                    self.builtin_button_state("DraftsWidget", Some("draftsToolbar"), Some("draftsButton"))
-                } else {
-                    (false, None)
-                }
-            }
+            "drafts" => (true, Some(self.ui.panels_open.contains("Drafts"))),
             "tag_editor" => self.capability_state("tag_editor"),
             "audio_discovery" => self.capability_state("audio_discovery"),
             "find_in_place" => self.capability_state("find_in_place"),
@@ -267,6 +281,9 @@ impl Editor {
             }
             "show_grid" => (true, Some(self.show_grid)),
             "mobile_ui" => (true, Some(rustudio_core::rustudio_settings::mobile_ui())),
+            "show_welds" => (true, Some(self.show_welds)),
+            "constraint_details" => (true, Some(self.show_constraint_details)),
+            "draw_constraints_on_top" => (true, Some(self.draw_constraints_on_top)),
             "align_dragged" => (true, Some(self.align_dragged)),
             "dragger_menu" | "dragger_physical" | "dragger_geometric" => (true, None),
             "grid_2" => (self.show_grid, Some(self.ui.grid_size == 2.0)),
@@ -637,9 +654,7 @@ impl Editor {
             "localization_tools" => {
                 self.trigger_capability("localization_tools");
             }
-            "drafts" => {
-                self.trigger_builtin_plugin_button("DraftsWidget", Some("draftsToolbar"), Some("draftsButton"));
-            }
+            "drafts" => self.ui.panel_requests.push((Tab::Drafts, None)),
             "tag_editor" => {
                 self.trigger_capability("tag_editor");
             }
@@ -663,9 +678,63 @@ impl Editor {
                 let tb = &a["constraint:".len()..];
                 if self.builtin_tools.plugins_enabled {
                     self.trigger_builtin_plugin_button("ConstraintTool", Some(tb), Some("Place"));
+                } else if tb == "NoCollisionConstraint" {
+                    let parts = self.selected_parts();
+                    if parts.len() >= 2 {
+                        if let Some(c) = rustudio_core::constraint::insert_between(
+                            &mut self.game.doc,
+                            "NoCollisionConstraint",
+                            parts[0],
+                            parts[1],
+                        ) {
+                            self.select(vec![c]);
+                        }
+                    } else {
+                        let parent = self.insert_parent();
+                        self.insert_class(tb, parent);
+                    }
+                } else if tb == "WeldConstraint" {
+                    let sel = self.game.doc.selection.clone();
+                    let parts = self.selected_parts();
+                    if parts.len() >= 2 || sel.len() >= 2 {
+                        let made = rustudio_core::constraint::insert_constraint_for_selection(
+                            &mut self.game.doc,
+                            "WeldConstraint",
+                            if sel.is_empty() { &parts } else { &sel },
+                        );
+                        if !made.is_empty() {
+                            self.select(made);
+                        } else {
+                            self.warn("No touching parts found within 0.001 studs to weld");
+                        }
+                    } else {
+                        let parent = self.insert_parent();
+                        self.insert_class(tb, parent);
+                    }
+                } else if rustudio_core::constraint::is_one_attachment_constraint(tb) {
+                    if let Some(target) = self.constraint_single_target() {
+                        if let Some(c) = rustudio_core::constraint::insert_one_attachment(&mut self.game.doc, tb, target) {
+                            self.select(vec![c]);
+                        }
+                    } else {
+                        let parent = self.insert_parent();
+                        self.insert_class(tb, parent);
+                    }
+                } else if matches!(tb, "Attachment" | "Bone") {
+                    let parent = self.insert_parent();
+                    self.insert_class(tb, parent);
                 } else if let Some((a, b)) = self.constraint_targets() {
                     if let Some(c) = rustudio_core::constraint::insert_between(&mut self.game.doc, tb, a, b) {
                         self.select(vec![c]);
+                    }
+                } else if rustudio_core::constraint::allows_same_part(tb) {
+                    let sel = self.game.doc.selection.clone();
+                    let made = rustudio_core::constraint::insert_constraint_for_selection(&mut self.game.doc, tb, &sel);
+                    if !made.is_empty() {
+                        self.select(made);
+                    } else {
+                        let parent = self.insert_parent();
+                        self.insert_class(tb, parent);
                     }
                 } else {
                     // One object selected: the constraint goes into it; with
@@ -679,6 +748,9 @@ impl Editor {
                 let on = !rustudio_core::rustudio_settings::mobile_ui();
                 rustudio_core::rustudio_settings::set_mobile_ui(on);
             }
+            "show_welds" => self.show_welds = !self.show_welds,
+            "constraint_details" => self.show_constraint_details = !self.show_constraint_details,
+            "draw_constraints_on_top" => self.draw_constraints_on_top = !self.draw_constraints_on_top,
             "align_dragged" => self.align_dragged = !self.align_dragged,
             "dragger_menu" => egui::Popup::open_id(ctx, egui::Id::new(crate::studio_ribbon::DRAGGER_MENU_ID)),
             "dragger_physical" => self.physical_drag = true,
@@ -804,16 +876,20 @@ impl Editor {
                     && self.trigger_builtin_plugin_button("ConstraintTool", Some("WeldConstraint"), Some("Place"))
                 {
                 } else {
+                    let sel = self.game.doc.selection.clone();
                     let parts = self.selected_parts();
-                    let (p0, p1) = (parts[0], parts[1]);
-                    let builder = rbx_dom_weak::InstanceBuilder::new("WeldConstraint")
-                        .with_name("WeldConstraint")
-                        .with_property("Part0", Variant::Ref(p0))
-                        .with_property("Part1", Variant::Ref(p1))
-                        .with_property("Enabled", Variant::Bool(true))
-                        .with_property("State", Variant::Int32(3));
-                    let w = self.game.doc.insert(p0, builder);
-                    self.select(vec![w]);
+                    if parts.len() >= 2 || sel.len() >= 2 {
+                        let made = rustudio_core::constraint::insert_constraint_for_selection(
+                            &mut self.game.doc,
+                            "WeldConstraint",
+                            if sel.is_empty() { &parts } else { &sel },
+                        );
+                        if !made.is_empty() {
+                            self.select(made);
+                        } else {
+                            self.warn("No touching parts found within 0.001 studs to weld");
+                        }
+                    }
                 }
             }
             other => {
@@ -977,7 +1053,7 @@ impl Editor {
     }
 
     fn menu_items(&mut self, ui: &mut egui::Ui, items: &'static [M], chosen: &mut Option<String>) {
-        let (col, w) = menu_metrics(ui, items);
+        let (col, w) = menu_metrics(ui, items, &mut self.ui.shortcuts);
         ui.set_width(w);
         for m in items {
             match m {
@@ -991,7 +1067,8 @@ impl Editor {
                         *label
                     };
                     let (en, ck) = self.action_state(a);
-                    if menu_item_at(ui, label, sc, en, ck, col, w).clicked() {
+                    let eff_sc = self.ui.shortcuts.menu_display_shortcut(a, sc);
+                    if menu_item_at(ui, label, &eff_sc, en, ck, col, w).clicked() {
                         *chosen = Some(a.to_string());
                         ui.close();
                     }
@@ -1020,16 +1097,15 @@ impl Editor {
 
     /// The menus' own accelerators (Ctrl+Shift+V, Alt+A, F11…), as actions.
     pub fn menu_shortcut_actions(&mut self, ctx: &egui::Context) -> Vec<&'static str> {
+        let bindings = self.ui.shortcuts.non_global_bindings().to_vec();
         let mut out = Vec::new();
         ctx.input_mut(|i| {
             // (only a key press can match a shortcut)
             if !i.events.iter().any(|e| matches!(e, egui::Event::Key { .. })) {
                 return;
             }
-            for &(k, a) in menu_shortcuts() {
-                // Clipboard keys come as egui events; Del, F5, F8 and
-                // Shift+F5 go through the editor's own paths.
-                if matches!(a, "cut" | "copy" | "paste" | "test" | "run" | "stop" | "delete") {
+            for &(k, a) in &bindings {
+                if crate::shortcuts::lookup_builtin(a).is_some_and(|b| b.editor_action) {
                     continue;
                 }
                 if i.consume_shortcut(&k) {

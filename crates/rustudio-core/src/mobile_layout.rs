@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 pub const SHARE_PREFIX: &str = "RSTUI1:";
 
 /// Current schema version.
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// Safety caps enforced during import & sanitization.
 pub const MAX_SHARE_INPUT_BYTES: usize = 64 * 1024;
@@ -725,7 +725,7 @@ impl MobileLayoutConfig {
                         button_size: 46.0,
                         horizontal: false,
                     },
-                    landscape: WidgetPlacement::new(AnchorH::Right, AnchorV::Bottom, 56.0, 62.0),
+                    landscape: WidgetPlacement::new(AnchorH::Right, AnchorV::Bottom, 80.0, 62.0),
                     portrait: WidgetPlacement::new(AnchorH::Right, AnchorV::Bottom, 22.0, 96.0),
                     opacity: 0.88,
                     removable: false,
@@ -1058,6 +1058,41 @@ impl MobileLayoutConfig {
         crate::paths::config().join("rustudio").join("mobile_layout.json")
     }
 
+    /// Applies one-time schema migrations for persisted layouts loaded from disk/localStorage.
+    /// Returns `true` if the layout was modified and should be re-saved.
+    pub fn migrate_saved(&mut self, saved_version: u32) -> bool {
+        let mut changed = false;
+        // v1 -> v2 upgrade: add Plugins drawer to the Panels Dock on native builds
+        // if the user's saved v1 layout doesn't already place it anywhere.
+        #[cfg(not(target_arch = "wasm32"))]
+        if saved_version < 2
+            && !self.widgets.iter().any(|w| bar_contains_action(w, MobileAction::DrawerPlugins))
+        {
+            if let Some(drawers) = self.widget_mut("drawers") {
+                if let WidgetKind::Bar { items, .. } = &mut drawers.kind {
+                    if items.len() < MAX_ITEMS_PER_BAR {
+                        items.push(MenuItem::Action { action: MobileAction::DrawerPlugins });
+                        changed = true;
+                    }
+                }
+            }
+        }
+        // v2 -> v3 upgrade: move default right-anchored landscape altitude buttons
+        // further left away from the Panels Dock (56 -> 80) so they don't crowd Scripts.
+        if saved_version < 3 {
+            if let Some(alt) = self.widget_mut("altitude") {
+                if alt.landscape.anchor_h == AnchorH::Right
+                    && alt.landscape.anchor_v == AnchorV::Bottom
+                    && (alt.landscape.offset_x - 56.0).abs() < 0.5
+                {
+                    alt.landscape.offset_x = 80.0;
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
     pub fn load_or_default() -> Self {
         let path = Self::config_path();
         let Ok(raw) = std::fs::read_to_string(&path) else {
@@ -1067,27 +1102,12 @@ impl MobileLayoutConfig {
             .ok()
             .and_then(|v| v.get("version")?.as_u64())
             .unwrap_or(1) as u32;
-        #[allow(unused_mut)]
         let mut layout = Self::decode_import(&raw)
             .map(|p| p.layout)
             .unwrap_or_else(|_| Self::default_ergonomic());
-        // v1 -> v2 upgrade: add Plugins drawer to the Panels Dock on native builds
-        // if the user's saved v1 layout doesn't already place it anywhere.
-        #[cfg(not(target_arch = "wasm32"))]
-        if saved_version < 2
-            && !layout.widgets.iter().any(|w| bar_contains_action(w, MobileAction::DrawerPlugins))
-        {
-            if let Some(drawers) = layout.widget_mut("drawers") {
-                if let WidgetKind::Bar { items, .. } = &mut drawers.kind {
-                    if items.len() < MAX_ITEMS_PER_BAR {
-                        items.push(MenuItem::Action { action: MobileAction::DrawerPlugins });
-                    }
-                }
-            }
+        if layout.migrate_saved(saved_version) {
             layout.save_to_disk();
         }
-        #[cfg(target_arch = "wasm32")]
-        let _ = saved_version;
         layout
     }
 
@@ -1295,7 +1315,7 @@ mod tests {
     fn share_code_round_trip_preserves_custom_dropdowns() {
         let mut cfg = LayoutPreset::MinimalDropdowns.build();
         cfg.name = "My Builder HUD".into();
-        cfg.author = "beebit".into();
+        cfg.author = "tester".into();
         let code = cfg.encode_share_code().expect("encode");
         assert!(code.starts_with(SHARE_PREFIX));
         let imported = MobileLayoutConfig::decode_import(&code).expect("decode");

@@ -584,6 +584,42 @@ pub fn delete(id: u64) -> Vec<u8> {
     out
 }
 
+/// `0x1b DestroyInstanceItem` (batch destroy matching server decode format).
+pub fn destroy_instances(ids: &[u64]) -> Vec<u8> {
+    let mut out = vec![0x83, 0x1b];
+    out.extend_from_slice(&(ids.len() as u32).to_le_bytes());
+    for &id in ids {
+        put_reference(&mut out, id);
+    }
+    out.push(0);
+    out
+}
+
+/// `0x15 ChangeAttributeItem` incremental attribute update (`value_bytes` empty
+/// or `[0x01]` removes the attribute; `cloud_edit` appends the version byte).
+pub fn change_attribute(id: u64, name: &str, value_bytes: &[u8], cloud_edit: bool) -> Vec<u8> {
+    let mut out = vec![0x83, 0x15];
+    put_reference(&mut out, id);
+    put_varint(&mut out, name.len() as u64);
+    out.extend_from_slice(name.as_bytes());
+    put_varint(&mut out, value_bytes.len() as u64);
+    out.extend_from_slice(value_bytes);
+    if cloud_edit {
+        out.push(1);
+    }
+    out.push(0);
+    out
+}
+
+/// `0x1c StreamQuotaItem` dynamic streaming instance-allowance replenishment.
+pub fn stream_quota(allowance_delta: i32, max_radius: i16) -> Vec<u8> {
+    let mut out = vec![0x83, 0x1c, 0];
+    out.extend_from_slice(&allowance_delta.to_le_bytes());
+    out.extend_from_slice(&max_radius.to_le_bytes());
+    out.push(0);
+    out
+}
+
 /// Parent uses the reserved global descriptor after all ordinary properties.
 /// Verified against a cross-account Studio reparent message.
 pub fn reparent(schema: &Schema, id: u64, parent: u64) -> Result<Vec<u8>, String> {
@@ -812,7 +848,7 @@ mod tests {
         assert_eq!(&frame[frame.len() - 2..], &[0, 0], "nil reference, then the end of the item list");
         let mut dec = Decoder::new();
         dec.schema = Some(schema);
-        let ops = dec.decode_frame(frame[0], &frame[1..]);
+        let _ops = dec.decode_frame(frame[0], &frame[1..]);
         assert!(dec.errors.is_empty(), "{:?}", dec.errors);
     }
 
@@ -1671,5 +1707,23 @@ mod tests {
         assert!(dec.errors.is_empty(), "{:?}", dec.errors);
         let RepOp::NewInstance { props: got, .. } = &ops[0] else { panic!() };
         assert_eq!(got[0], ("MeshContent".into(), PropValue::String("rbxassetid://333".into())));
+    }
+
+    #[test]
+    fn destroy_instances_and_stream_quota_wire_format() {
+        let frame = destroy_instances(&[42, 99]);
+        assert_eq!(frame[0], 0x83);
+        assert_eq!(frame[1], 0x1b);
+        assert_eq!(*frame.last().unwrap(), 0x00);
+
+        let quota = stream_quota(4_000, i16::MAX);
+        assert_eq!(quota[0], 0x83);
+        assert_eq!(quota[1], 0x1c);
+        assert_eq!(*quota.last().unwrap(), 0x00);
+
+        let attr = change_attribute(7, "TeamTag", &[0x01, 0x02], true);
+        assert_eq!(attr[0], 0x83);
+        assert_eq!(attr[1], 0x15);
+        assert_eq!(*attr.last().unwrap(), 0x00);
     }
 }

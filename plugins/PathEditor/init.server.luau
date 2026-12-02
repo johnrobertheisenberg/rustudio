@@ -1,6 +1,6 @@
 --!strict
 --[[
-    RusTudio Built-in Suite: Path2D Editor (Luau / Vide)
+    Rustudio Built-in Suite: Path2D Editor (Luau / Vide)
 
     1:1 recreation of Roblox Studio's PathEditor built-in plugin:
       - Registers Studio's 4 PluginActions:
@@ -68,7 +68,7 @@ local widget = plugin:CreateDockWidgetPluginGui(
 	DockWidgetPluginGuiInfo.new(Enum.InitialDockState.Right, false, false, 310, 480, 240, 320)
 )
 widget.Title = "Path2D Editor"
-widget.Name = "RusTudioPathEditor"
+widget.Name = "RustudioPathEditor"
 
 local C_BG = StudioTheme.color(Enum.StudioStyleGuideColor.MainBackground)
 local C_HEADER = StudioTheme.color(Enum.StudioStyleGuideColor.Titlebar)
@@ -341,12 +341,12 @@ local function ensureHud()
 	if hudGui then
 		return
 	end
-	local existing = CoreGui:FindFirstChild("RusTudioPathToolbar")
+	local existing = CoreGui:FindFirstChild("RustudioPathToolbar")
 	if existing then
 		existing:Destroy()
 	end
 	local sg = Instance.new("ScreenGui")
-	sg.Name = "RusTudioPathToolbar"
+	sg.Name = "RustudioPathToolbar"
 	sg.DisplayOrder = 12
 	sg.ResetOnSpawn = false
 	sg.Parent = CoreGui

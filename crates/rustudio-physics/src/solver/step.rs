@@ -364,7 +364,7 @@ impl StudioSolver {
             self.islands.set_due(phase);
             // JOINTS: force items (JOINT I.14) on body A's own solve tick, and the
             // spring arbiter's slot-2 requests (JOINT §5).
-            self.joints.apply_forces(&mut self.bodies, &self.islands);
+            self.joints.apply_forces(&mut self.bodies, &self.islands, gravity);
             self.joints.winch_callbacks(&self.bodies, &self.islands, h);
             self.joints.apply_level_requests(&mut self.bodies);
             if self.cfg.max_level > 1 {

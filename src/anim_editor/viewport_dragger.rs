@@ -1,5 +1,5 @@
 //! 1:1 3D Viewport Draggers, Joint/Bone Picking, and TransformHandles math
-//! for RusTudio's native `AnimationClipEditor`.
+//! for Rustudio's native `AnimationClipEditor`.
 //!
 //! Derived from:
 //! - `Components/InstanceSelector`

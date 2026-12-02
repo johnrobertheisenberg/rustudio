@@ -297,7 +297,7 @@ mod elide_tests {
 }
 
 /// True when a plugin ribbon group belongs to a built-in plugin (Roblox
-/// Studio's `builtin_*.rbxm` or RusTudio's own bundled `rustudio_*` suite).
+/// Studio's `builtin_*.rbxm` or Rustudio's own bundled `rustudio_*` suite).
 /// Real Studio 0.748 routes all built-in toolbars into Home, Model, Avatar,
 /// UI, Script, or top menus (File/View/Test/Window) via `Ribbon.rbxm` and
 /// `PluginUIRelayGuard`; only user/third-party plugins belong on the Plugins
@@ -359,7 +359,7 @@ impl Editor {
         }
     }
 
-    /// Looks up a ribbon button belonging to a RusTudio bundled Luau plugin
+    /// Looks up a ribbon button belonging to a Rustudio bundled Luau plugin
     /// (`rustudio_<stem>`) matching capability `cap` (by button id or toolbar name).
     pub fn bundled_capability_button(&self, cap: &str) -> Option<&RibbonButton> {
         let want_plugin = match cap {
@@ -510,16 +510,15 @@ impl Editor {
             Some(p) => Where::Play(p.showing),
             None => Where::Edit,
         };
-        let rebuilt = true;
         let model = match at {
             Where::Edit => {
                 let doc = match self.game.play_saved_doc() {
                     Some(d) => d,
                     None => &self.game.doc,
                 };
-                // Do not cache the Edit snapshot.  A place switch destroys the
+                // Do not cache the Edit snapshot. A place switch destroys the
                 // old VM and creates a new one; during that transition the old
-                // and new VMs can have the same `ui_rev`.  Rebuilding here is
+                // and new VMs can have the same `ui_rev`. Rebuilding here is
                 // cheap and guarantees that every toolbar/button created by
                 // the current VM reaches the ribbon.
                 self.plugins.ui_model_for_edit(doc)
@@ -539,31 +538,34 @@ impl Editor {
                     .unwrap_or_default()
             }
         };
-        if rebuilt {
-            if std::env::var_os("RUSTUDIO_PLUGIN_TRACE").is_some() && self.plugin_bar.model.groups != model.groups {
-                for g in &model.groups {
-                    eprintln!("[plugin-trace] ribbon plugin={} toolbar={} buttons={} hidden={}",
-                        g.plugin_name, g.name, g.buttons.len(), self.is_hidden_from_plugins_tab(g));
-                }
+        if std::env::var_os("RUSTUDIO_PLUGIN_TRACE").is_some() && self.plugin_bar.model.groups != model.groups {
+            for g in &model.groups {
+                eprintln!(
+                    "[plugin-trace] ribbon plugin={} toolbar={} buttons={} hidden={}",
+                    g.plugin_name,
+                    g.name,
+                    g.buttons.len(),
+                    self.is_hidden_from_plugins_tab(g)
+                );
             }
-            self.plugin_bar.model = UiModel { at: Some(at), ..model };
-            // Icons load as soon as a button or action exists (Studio reports a
-            // bad one in Output whether or not the tab is shown).
-            let mut want: Vec<(String, bool)> = Vec::new();
-            for g in &self.plugin_bar.model.groups {
-                for b in &g.buttons {
-                    want.push((b.icon.clone(), true));
-                }
+        }
+        self.plugin_bar.model = UiModel { at: Some(at), ..model };
+        // Icons load as soon as a button or action exists (Studio reports a
+        // bad one in Output whether or not the tab is shown).
+        let mut want: Vec<(String, bool)> = Vec::new();
+        for g in &self.plugin_bar.model.groups {
+            for b in &g.buttons {
+                want.push((b.icon.clone(), true));
             }
-            for u in self.plugins.ui_items() {
-                match &u.kind {
-                    UiKind::Action { icon, .. } | UiKind::Menu { icon, .. } => want.push((icon.clone(), false)),
-                    _ => {}
-                }
+        }
+        for u in self.plugins.ui_items() {
+            match &u.kind {
+                UiKind::Action { icon, .. } | UiKind::Menu { icon, .. } => want.push((icon.clone(), false)),
+                _ => {}
             }
-            for (id, button) in want {
-                self.plugin_bar.icons.request(&id, button);
-            }
+        }
+        for (id, button) in want {
+            self.plugin_bar.icons.request(&id, button);
         }
         for line in self.plugin_bar.icons.poll() {
             self.push_log(Level::Error, line);

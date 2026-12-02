@@ -464,6 +464,7 @@ impl Editor {
             || self.mobile_ui.insert_open
             || self.mobile_ui.open_dropdown.is_some()
             || self.ui.studio_settings.open
+            || self.plugin_bar.shortcuts.open
             || self.cloud.settings_open
             || self.plugin_store.ui.open
             || self.game.account.open
@@ -529,7 +530,7 @@ impl Editor {
                 };
                 (pl.visible, pl, s, hz, w.opacity)
             })
-            .unwrap_or((true, WidgetPlacement::new(rustudio_core::mobile_layout::AnchorH::Right, rustudio_core::mobile_layout::AnchorV::Bottom, 56.0, 62.0), 46.0, false, 0.88));
+            .unwrap_or((true, WidgetPlacement::new(rustudio_core::mobile_layout::AnchorH::Right, rustudio_core::mobile_layout::AnchorV::Bottom, 80.0, 62.0), 46.0, false, 0.88));
 
         let pad_r = (j_rad * j_pl.scale * if compact { 0.86 } else { 1.0 }).clamp(34.0, 88.0);
         let knob_r = (pad_r * 0.41).clamp(14.0, 34.0);
@@ -1095,7 +1096,7 @@ impl Editor {
         // camera cutout on the exact same row as Roblox's top-left Unibar so
         // it never overlaps SettingsHub's tabs below.
         let top_y = screen.min.y + if portrait { 10.0 } else { insets[1].max(6.0) };
-        let right_pad = insets[2].max(8.0);
+        let right_pad = insets[2].max(if portrait { 8.0 } else { 16.0 });
         let mode = self.game.play.as_ref().map(|p| p.mode);
         let showing = self
             .game
@@ -2972,7 +2973,19 @@ impl Editor {
                                 ui.set_max_height(inner.y.max(80.0));
 
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(drawer.title()).size(13.5).strong().color(theme::TEXT));
+                            if drawer == MobileDrawer::Explorer
+                                && self.explorer.multi_select
+                                && !self.game.doc.selection.is_empty()
+                            {
+                                ui.label(
+                                    RichText::new(format!("{} ({})", drawer.title(), self.game.doc.selection.len()))
+                                        .size(13.5)
+                                        .strong()
+                                        .color(theme::TEXT),
+                                );
+                            } else {
+                                ui.label(RichText::new(drawer.title()).size(13.5).strong().color(theme::TEXT));
+                            }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if icon_pill(ui, "x", 26.0, false, theme::TEXT, "Close").clicked() {
                                     self.mobile_ui.open_drawer = None;
@@ -3035,6 +3048,26 @@ impl Editor {
                                 ) {
                                     if icon_pill(ui, "keyboard", 26.0, false, theme::TEXT, "Show Keyboard").clicked() {
                                         android_bridge::show_keyboard_now();
+                                    }
+                                }
+                                if drawer == MobileDrawer::Explorer {
+                                    let multi_tip = if self.explorer.multi_select {
+                                        "Multi-Select (On — tap rows or drag left third)"
+                                    } else {
+                                        "Multi-Select (Off)"
+                                    };
+                                    if icon_pill(
+                                        ui,
+                                        "list-check",
+                                        26.0,
+                                        self.explorer.multi_select,
+                                        theme::TEXT,
+                                        multi_tip,
+                                    )
+                                    .clicked()
+                                    {
+                                        android_bridge::haptic(HapticKind::Tick);
+                                        self.explorer.multi_select = !self.explorer.multi_select;
                                     }
                                 }
                                 if drawer == MobileDrawer::Plugins {
@@ -3860,6 +3893,18 @@ impl Editor {
                                             }
                                             if menu_tile(ui, col_w, th, "settings", "Studio Settings") {
                                                 action = Some("studio_settings");
+                                                close = true;
+                                            }
+                                        });
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = gap;
+                                            let mcp_label = if self.mcp.wanted() { "MCP Server (On)" } else { "MCP Server" };
+                                            if menu_tile(ui, col_w, th, "terminal", mcp_label) {
+                                                self.mcp.panel_open = true;
+                                                close = true;
+                                            }
+                                            if menu_tile(ui, col_w, th, "users", "Collaborate") {
+                                                self.cloud.live_collaborators_open = true;
                                                 close = true;
                                             }
                                         });

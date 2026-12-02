@@ -54,6 +54,15 @@ enum Msg {
     Done,
 }
 
+struct OpeningTemplate {
+    name: String,
+    universe_id: u64,
+    started: Instant,
+    /// True once the centered loading modal has painted at least one frame, so
+    /// synchronous place parsing never appears frozen before the modal shows.
+    painted: bool,
+}
+
 pub struct StartPage {
     pub visible: bool,
     /// The document that was open when the page came up: another one means
@@ -86,11 +95,13 @@ pub struct StartPage {
     templates_asked: bool,
     /// The Templates tab: None is All.
     template_tab: Option<Kind>,
-    /// The template whose place is being fetched.
-    opening: Option<String>,
+    /// The template whose place is being fetched / parsed.
+    opening: Option<OpeningTemplate>,
     /// A fetched template place, for the editor to open.
     opened: Option<(TemplateInfo, Result<(Vec<u8>, Source), String>)>,
     opened_custom: Option<(String, String, Result<Vec<u8>, String>)>,
+    /// Place IDs of Roblox templates already cached on disk (checked once).
+    cached_templates: Option<HashSet<u64>>,
     /// A template just opened: its preview is taken from the 3D view once
     /// the place has loaded (key, document, when it opened).
     tpl_capture: Option<(String, u64, Instant)>,
@@ -148,6 +159,7 @@ impl Default for StartPage {
             opening: None,
             opened: None,
             opened_custom: None,
+            cached_templates: None,
             tpl_capture: None,
             tpl_preview_rx: None,
             tpl: TemplatePrefs::load(),
@@ -249,14 +261,15 @@ impl StartPage {
                     let t = ctx.load_texture(format!("start_icon_{u}"), img, egui::TextureOptions::LINEAR);
                     self.icons.insert(u, t);
                 }
-                Msg::Templates(Ok(list)) => self.templates = list,
+                Msg::Templates(Ok(list)) => {
+                    self.templates = list;
+                    self.cached_templates = None;
+                }
                 Msg::Templates(Err(_)) => {}
                 Msg::TemplatePlace(t, r) => {
-                    self.opening = None;
                     self.opened = Some((t, r));
                 }
                 Msg::CustomPlace(key, name, r) => {
-                    self.opening = None;
                     self.opened_custom = Some((key, name, r));
                 }
                 Msg::Done => self.jobs = self.jobs.saturating_sub(1),
@@ -297,7 +310,23 @@ impl StartPage {
     }
 
     fn busy(&self) -> bool {
-        self.jobs > 0
+        self.jobs > 0 || self.opening.is_some() || self.opened.is_some() || self.opened_custom.is_some()
+    }
+
+    /// True when this Roblox template can be opened without signing in
+    /// (built-in blank template, bundled web Castle, or cached on disk).
+    fn template_available_signed_out(&mut self, place_id: u64) -> bool {
+        if templates::has_builtin(place_id) {
+            return true;
+        }
+        let cached = self.cached_templates.get_or_insert_with(|| {
+            self.templates
+                .iter()
+                .filter(|t| !templates::has_builtin(t.place_id) && templates::has_cached(t.place_id))
+                .map(|t| t.place_id)
+                .collect()
+        });
+        cached.contains(&place_id)
     }
 
     /// What New Experience opens: Studio's default template
@@ -522,7 +551,13 @@ impl Editor {
         if self.start.opening.is_some() {
             return;
         }
-        self.start.opening = Some(t.name.clone());
+        self.start.tpl_note = None;
+        self.start.opening = Some(OpeningTemplate {
+            name: t.name.clone(),
+            universe_id: t.universe_id,
+            started: Instant::now(),
+            painted: false,
+        });
         let (client, ep) = self.start_client();
         #[cfg(not(target_arch = "wasm32"))]
         self.start.spawn(client, ep, move |a, tx| {
@@ -543,6 +578,7 @@ impl Editor {
     /// A fetched template becomes the document.
     fn start_finish_template(&mut self) {
         let Some((t, r)) = self.start.opened.take() else { return };
+        self.start.opening = None;
         let (doc, how) = match r {
             Ok((bytes, src)) => match templates::new_place(&t, Some(&bytes)) {
                 Ok(d) => (Ok(d), match src {
@@ -561,7 +597,11 @@ impl Editor {
                 self.set_document(doc);
                 self.info(format!("New place from the {} template ({how})", t.name));
             }
-            Err(e) => self.error(format!("Couldn't open the {} template: {e} ({how})", t.name)),
+            Err(e) => {
+                let msg = format!("Couldn't open the {} template: {e} ({how})", t.name);
+                self.start.tpl_note = Some((msg.clone(), true));
+                self.error(msg);
+            }
         }
     }
 
@@ -569,7 +609,13 @@ impl Editor {
         if self.start.opening.is_some() {
             return;
         }
-        self.start.opening = Some(c.name.clone());
+        self.start.tpl_note = None;
+        self.start.opening = Some(OpeningTemplate {
+            name: c.name.clone(),
+            universe_id: 0,
+            started: Instant::now(),
+            painted: false,
+        });
         #[cfg(not(target_arch = "wasm32"))]
         {
             let (client, ep) = self.start_client();
@@ -590,6 +636,7 @@ impl Editor {
 
     fn start_finish_custom(&mut self) {
         let Some((key, name, r)) = self.start.opened_custom.take() else { return };
+        self.start.opening = None;
         match r.and_then(|b| rustudio_core::doc::Document::from_place_bytes(&b, name.clone())) {
             Ok(doc) => {
                 self.set_document(doc);
@@ -726,10 +773,13 @@ impl Editor {
         if !self.start.templates_asked {
             self.start_templates();
         }
-        if self.start.opened_custom.is_some() {
+        // Let the centered loading modal paint at least one frame before
+        // synchronous place parsing / scene building runs.
+        let ready_to_finish = self.start.opening.as_ref().is_none_or(|o| o.painted);
+        if ready_to_finish && self.start.opened_custom.is_some() {
             self.start_finish_custom();
         }
-        if self.start.opened.is_some() {
+        if ready_to_finish && self.start.opened.is_some() {
             self.start_finish_template();
             if self.game.doc.id != self.start.doc_id {
                 self.start.visible = false;
@@ -888,10 +938,82 @@ impl Editor {
                 Do::Copy(s) => ctx.copy_text(s),
             }
         }
-        if self.start.busy() || self.cloud.busy() || self.game.account.busy() {
+        if self.game.doc.id != self.start.doc_id {
+            self.start.visible = false;
+            ctx.request_repaint();
+        }
+        self.start_opening_modal(&ctx);
+        if self.start.opening.is_some() {
+            ctx.request_repaint();
+        } else if self.start.busy() || self.cloud.busy() || self.game.account.busy() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
         true
+    }
+
+    /// Centred loading dialog while a template or local place is opening
+    /// (matches `join_ui.rs`'s `join_modal` so opening a heavy template like
+    /// Castle gives clear progress instead of looking frozen).
+    fn start_opening_modal(&mut self, ctx: &egui::Context) {
+        let Some(ref mut o) = self.start.opening else { return };
+        let name = o.name.clone();
+        let universe_id = o.universe_id;
+        let elapsed = o.started.elapsed().as_secs_f32();
+        let parsing = self.start.opened.is_some() || self.start.opened_custom.is_some();
+        o.painted = true;
+        let icon = (universe_id != 0).then(|| self.start.icons.get(&universe_id)).flatten().cloned();
+        let modal_w = (ctx.content_rect().width() - 48.0).clamp(240.0, 360.0);
+        egui::Modal::new(egui::Id::new("start_opening_modal"))
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::PANEL_DARK)
+                    .stroke(Stroke::new(1.0, theme::DIVIDER))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(22.0),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(modal_w);
+                ui.vertical_centered(|ui| {
+                    let size = Vec2::splat(88.0);
+                    match &icon {
+                        Some(t) => {
+                            ui.add(egui::Image::new(t).fit_to_exact_size(size).corner_radius(10.0));
+                        }
+                        None => {
+                            let (r, _) = ui.allocate_exact_size(size, Sense::hover());
+                            ui.painter().rect_filled(r, CornerRadius::same(10), theme::PANEL_ALT);
+                            rustudio_engine::ti::paint(ui.painter(), r.shrink(24.0), "world", theme::TEXT_DIM);
+                        }
+                    }
+                    ui.add_space(14.0);
+                    ui.label(RichText::new(&name).size(17.0).strong().color(theme::TEXT));
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        let status = if parsing {
+                            format!("Loading {name}…")
+                        } else {
+                            format!("Opening {name}…")
+                        };
+                        let text_w = ui.fonts_mut(|f| {
+                            f.layout_no_wrap(status.clone(), egui::FontId::proportional(14.0), theme::TEXT).size().x
+                        });
+                        let pad = ((modal_w - text_w - 26.0) * 0.5).max(0.0);
+                        ui.add_space(pad);
+                        ui.spinner();
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(status).size(14.0).color(theme::TEXT));
+                    });
+                    if elapsed >= 1.0 {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(format!("{elapsed:.1}s"))
+                                .monospace()
+                                .size(12.0)
+                                .color(theme::TEXT_DIM),
+                        );
+                    }
+                });
+            });
     }
 
     fn start_top(&mut self, ui: &mut egui::Ui, touch: bool, narrow: bool, todo: &mut Vec<Do>) {
@@ -1313,11 +1435,30 @@ impl Editor {
                 let shown = self.capped(ui, "recent", recent.len());
                 grid(ui, shown, |ui, i, cs| {
                     let o = &recent[i].origin;
-                    let sub = format!("Opened {}", ago(now, recent[i].opened_at));
+                    let is_sub_place = o.root_place_id > 0 && o.place_id != o.root_place_id;
+                    let sub = if is_sub_place && !o.experience.is_empty() {
+                        format!("{} · Opened {}", o.experience, ago(now, recent[i].opened_at))
+                    } else {
+                        format!("Opened {}", ago(now, recent[i].opened_at))
+                    };
                     let icon = self.start.icons.get(&o.universe_id).map(|t| t.id());
-                    let r = card(ui, cs, &o.name, &sub, |p, rect| icon_thumb(p, rect, icon, &o.name));
+                    let r = card(ui, cs, &o.name, &sub, |p, rect| {
+                        icon_thumb(p, rect, icon, &o.name);
+                        if is_sub_place {
+                            let b = Rect::from_min_size(rect.min + Vec2::new(6.0, 6.0), Vec2::new(72.0, 18.0));
+                            p.rect_filled(b, CornerRadius::same(3), Color32::from_black_alpha(190));
+                            p.text(
+                                b.center(),
+                                egui::Align2::CENTER_CENTER,
+                                "Sub-place",
+                                egui::FontId::proportional(11.0),
+                                Color32::WHITE,
+                            );
+                        }
+                    });
                     let r = r.on_hover_text(format!(
-                        "{} by {}\nplace {} · universe {}",
+                        "{}{} by {}\nplace {} · universe {}",
+                        if is_sub_place { "Sub-place of " } else { "" },
                         o.experience,
                         o.creator_label(),
                         o.place_id,
@@ -1329,6 +1470,10 @@ impl Editor {
                     r.context_menu(|ui| {
                         if ui.button("Open").clicked() {
                             todo.push(Do::Cloud(o.place_id, false));
+                            ui.close();
+                        }
+                        if is_sub_place && ui.button("Open start place").clicked() {
+                            todo.push(Do::Cloud(o.root_place_id, false));
                             ui.close();
                         }
                         if ui.button("Open a local copy").clicked() {
@@ -1410,17 +1555,50 @@ impl Editor {
     /// them into another order, and add the person's own from place files
     /// ("My Templates"; template_prefs.rs).
     fn start_templates_section(&mut self, ui: &mut egui::Ui, searching: bool, touch: bool, todo: &mut Vec<Do>) {
+        let signed_in = self.game.account.signed_in();
         let tab = self.start.template_tab;
         let mine = self.start.tpl_mine;
         let entries = self.start.tpl.entries(&self.start.templates);
         let hidden_n = entries.iter().filter(|e| self.start.tpl.is_hidden(e)).count();
         let has_custom = !self.start.tpl.custom.is_empty();
-        let list: Vec<Entry> = entries
+        // When signed out, hide Roblox templates that require downloading from
+        // a signed-in Roblox account so every visible card actually opens.
+        let mut available: Vec<Entry> = Vec::with_capacity(entries.len());
+        let mut signed_out_hidden = 0usize;
+        for e in entries {
+            let ok = match &e {
+                Entry::Roblox(t) => signed_in || self.start.template_available_signed_out(t.place_id),
+                Entry::Custom(_) => true,
+            };
+            if ok {
+                available.push(e);
+            } else if !self.start.tpl.is_hidden(&e) {
+                signed_out_hidden += 1;
+            }
+        }
+        let has_kind = |k: Kind| {
+            signed_in
+                || available.iter().any(|e| {
+                    matches!(e, Entry::Roblox(t) if t.kind == k) && !self.start.tpl.is_hidden(e)
+                })
+        };
+        let (has_generic, has_gameplay, has_theme) = (
+            has_kind(Kind::Generic),
+            has_kind(Kind::Gameplay),
+            has_kind(Kind::Theme),
+        );
+        let kind_available = |k: Kind| match k {
+            Kind::Generic => has_generic,
+            Kind::Gameplay => has_gameplay,
+            Kind::Theme => has_theme,
+        };
+        let effective_tab = tab.filter(|&k| kind_available(k));
+        let list: Vec<Entry> = available
             .into_iter()
             .filter(|e| {
                 let in_tab = match e {
-                    Entry::Roblox(t) => !mine && tab.is_none_or(|k| t.kind == k),
-                    Entry::Custom(_) => tab.is_none(),
+                    Entry::Roblox(t) => !mine && effective_tab.is_none_or(|k| t.kind == k),
+                    Entry::Custom(_) => effective_tab.is_none(),
                 };
                 in_tab && !self.start.tpl.is_hidden(e) && self.matches(e.name())
             })
@@ -1467,17 +1645,15 @@ impl Editor {
                 ui.spacing_mut().button_padding = Vec2::new(10.0, 6.0);
             }
             for (k, label) in [(None, "All"), (Some(Kind::Generic), Kind::Generic.label()), (Some(Kind::Gameplay), Kind::Gameplay.label()), (Some(Kind::Theme), Kind::Theme.label())] {
-                if ui.selectable_label(!mine && tab == k, label).clicked() {
+                if k.is_some_and(|kind| !kind_available(kind)) {
+                    continue;
+                }
+                if ui.selectable_label(!mine && effective_tab == k, label).clicked() {
                     todo.push(Do::TemplateTab(k));
                 }
             }
             if has_custom && ui.selectable_label(mine, "My Templates").clicked() {
                 todo.push(Do::TemplateMine);
-            }
-            if let Some(name) = &self.start.opening {
-                ui.add_space(12.0);
-                ui.spinner();
-                ui.label(RichText::new(format!("Opening {name}…")).color(theme::TEXT_DIM));
             }
         });
         if let Some((note, err)) = &self.start.tpl_note {
@@ -1485,11 +1661,11 @@ impl Editor {
             ui.label(RichText::new(note).color(if *err { theme::WARN } else { theme::TEXT_DIM }));
         }
         ui.add_space(8.0);
-        let all = self.start.expanded.contains("templates") || searching || tab.is_some() || mine;
+        let all = self.start.expanded.contains("templates") || searching || effective_tab.is_some() || mine;
         let shown = if all { list.len() } else { list.len().min(templates::HOME_MAX) };
         // The Add card ends the list (not in Blank / Gameplay / Themed, nor
         // while searching).
-        let add = !searching && tab.is_none();
+        let add = !searching && effective_tab.is_none();
         if list.is_empty() && !add {
             ui.label(RichText::new("No Templates to display.").color(theme::TEXT_DIM));
             ui.add_space(14.0);
@@ -1504,11 +1680,25 @@ impl Editor {
             }
             self.template_card(ui, &list[i], cs, touch, todo);
         });
-        if !searching && tab.is_none() && !mine && list.len() > templates::HOME_MAX {
+        if !searching && effective_tab.is_none() && !mine && list.len() > templates::HOME_MAX {
             let label = if all { "Show less".to_string() } else { "See All".to_string() };
             if pill_button(ui, &label, true) {
                 todo.push(Do::ShowAll("templates".into()));
             }
+        }
+        if !signed_in && signed_out_hidden > 0 && !searching {
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Sign in to Roblox to access {signed_out_hidden} more templates."
+                    ))
+                    .color(theme::TEXT_DIM),
+                );
+                if ui.small_button("Sign in").clicked() {
+                    todo.push(Do::Account);
+                }
+            });
         }
         ui.add_space(14.0);
     }

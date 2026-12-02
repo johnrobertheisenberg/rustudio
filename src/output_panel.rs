@@ -83,6 +83,47 @@ fn short_loc(loc: &str) -> String {
     }
 }
 
+/// Extracts the full script DataModel path and optional 1-based line number
+/// from a stored Output log line (for clickable jump-to-script).
+pub fn parse_script_location(l: &LogLine) -> Option<(String, Option<u32>)> {
+    let mut t = l.text.as_str();
+    if let Some(rest) = t.strip_prefix("[Server] ").or_else(|| t.strip_prefix("[Client] ")) {
+        t = rest;
+    }
+    if let Some(rest) = t.strip_prefix(STACK_MARK) {
+        t = rest;
+    }
+    if let Some((_, loc)) = t.rsplit_once("  —  ") {
+        let loc = loc.trim();
+        if let Some((path, num)) = loc.rsplit_once(':') {
+            if let Ok(line) = num.parse::<u32>() {
+                if !path.is_empty() {
+                    return Some((path.to_string(), Some(line)));
+                }
+            }
+        }
+        if !loc.is_empty() {
+            return Some((loc.to_string(), None));
+        }
+    }
+    if let Some((path, line)) = error_origin(t) {
+        return Some((path.to_string(), Some(line as u32)));
+    }
+    if let Some(rest) = t.strip_prefix("Script '") {
+        if let Some((path, tail)) = rest.split_once('\'') {
+            let line = tail
+                .split("Line ")
+                .nth(1)
+                .and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next())
+                .and_then(|n| n.parse::<u32>().ok());
+            if !path.is_empty() {
+                return Some((path.to_string(), line));
+            }
+        }
+    }
+    None
+}
+
 pub fn parse(l: &LogLine) -> Shown<'_> {
     let mut t = l.text.as_str();
     let context = if let Some(rest) = t.strip_prefix("[Server] ") {
@@ -232,6 +273,8 @@ pub struct OutputState {
     pub sel: OutputSelection,
     rows: OutputRows,
     pub(crate) log_generation: u64,
+    /// Pending jump-to-script triggered by clicking an error/source line.
+    pub pending_open_script: Option<(String, Option<u32>)>,
 }
 
 #[derive(Default)]
@@ -326,6 +369,7 @@ impl Default for OutputState {
             sel: OutputSelection::default(),
             rows: OutputRows::default(),
             log_generation: 0,
+            pending_open_script: None,
         }
     }
 }
@@ -446,6 +490,9 @@ impl Editor {
             });
         });
         self.hud.output_lines = log_view(ui, &mut self.output_view, &self.game.log);
+        if let Some((path, line)) = self.output_view.pending_open_script.take() {
+            self.open_script_named(&path, line);
+        }
         let _ = RichText::new("");
     }
 }
@@ -602,15 +649,34 @@ pub fn log_view(ui: &mut egui::Ui, st: &mut OutputState, log: &[LogLine]) -> usi
             let c = row.4.cursor_from_pos(p - row.3).index.0;
             Some((row.0, c))
         };
-        let (pressed, down, ptr, now, shift) = ui.input(|i| {
-            (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.interact_pos(), i.time, i.modifiers.shift)
+        let (pressed, down, ptr, now, shift, cmd) = ui.input(|i| {
+            (
+                i.pointer.primary_pressed(),
+                i.pointer.primary_down(),
+                i.pointer.interact_pos(),
+                i.time,
+                i.modifiers.shift,
+                i.modifiers.command || i.modifiers.ctrl,
+            )
         });
         let text_on = |line: usize| rows.iter().find(|r| r.0 == line).map(|r| r.4.text().to_string());
         let sel = &mut st.sel;
         let hit = ptr.and_then(|p| at(p).map(|c| (p, c)));
         let in_view = resp.hovered() || (mobile && resp.contains_pointer());
         let tap_tol = if mobile { 16.0 } else { 6.0 };
+        if resp.hovered() && cmd {
+            if let Some((_, c)) = hit {
+                if log.get(c.0).and_then(parse_script_location).is_some() {
+                    ui.set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+            }
+        }
         if let (true, Some((p, c))) = (pressed && in_view, hit) {
+            if cmd {
+                if let Some(loc) = log.get(c.0).and_then(parse_script_location) {
+                    st.pending_open_script = Some(loc);
+                }
+            }
             ui.memory_mut(|m| m.request_focus(id));
             let count = match sel.press {
                 Some((t, q, n)) if now - t < 0.45 && q.distance(p) < tap_tol => n % 3 + 1,
@@ -1043,5 +1109,21 @@ mod tests {
         v.frame(vec![]);
         assert_eq!(v.st.rows.tops[1] - v.st.rows.tops[0], row_h);
         assert!(v.st.rows.width > 220.0);
+    }
+
+    #[test]
+    fn extracts_clickable_script_locations() {
+        let a = line(Level::Info, "[Server] hello  —  ServerScriptService.RefScript:12");
+        assert_eq!(
+            parse_script_location(&a),
+            Some(("ServerScriptService.RefScript".into(), Some(12)))
+        );
+        let b = line(Level::Error, "[Server] ServerScriptService.RefScript:3: boom");
+        assert_eq!(
+            parse_script_location(&b),
+            Some(("ServerScriptService.RefScript".into(), Some(3)))
+        );
+        let c = line(Level::Info, "Opened place.rbxl (39 instances)");
+        assert_eq!(parse_script_location(&c), None);
     }
 }

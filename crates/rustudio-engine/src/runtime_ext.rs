@@ -3354,7 +3354,9 @@ fn joint_class(class: &str) -> bool {
     )
 }
 
-/// BreakJoints: destroys rigid joints inside `r` and those touching its parts.
+/// BreakJoints: destroys joints connected to parts at or under `r` (even if
+/// parented outside `r`), without destroying unrelated joints merely parented
+/// inside `r` (verified Studio Section 2 oracle).
 fn break_joints(lua: &Lua, r: Ref) -> mlua::Result<()> {
     let joints: Vec<Ref> = {
         let w = world(lua)?;
@@ -3365,15 +3367,13 @@ fn break_joints(lua: &Lua, r: Ref) -> mlua::Result<()> {
             .filter(|i| doc::is_a(&i.class, "BasePart"))
             .map(|i| i.referent())
             .collect();
-        let mut js: Vec<Ref> = d
-            .dom
-            .descendants_of(r)
-            .filter(|i| joint_class(&i.class))
-            .map(|i| i.referent())
-            .collect();
-        // Joints elsewhere in Workspace that hold one of these parts (via joint graph).
-        if !parts.is_empty() && d.workspace().is_some() {
-            let mut seen: rustc_hash::FxHashSet<Ref> = js.iter().copied().collect();
+        if parts.is_empty() {
+            return Ok(());
+        }
+        let mut seen: rustc_hash::FxHashSet<Ref> = Default::default();
+        let mut js: Vec<Ref> = Vec::new();
+        // Joints anywhere in Workspace that hold one of these parts (via joint graph).
+        if d.workspace().is_some() {
             domains::world::part::with_graph(d, |g| {
                 for &p in &parts {
                     for j in g.joints_of(p) {
@@ -3383,6 +3383,21 @@ fn break_joints(lua: &Lua, r: Ref) -> mlua::Result<()> {
                     }
                 }
             });
+        }
+        // Also destroy joints under `r` (e.g. outside Workspace) ONLY if connected to a part in `parts`.
+        let touches_part = |j: Ref| -> bool {
+            if let Some((a, b)) = rustudio_core::body::joint_parts(d, j) {
+                return parts.contains(&a) || parts.contains(&b);
+            }
+            ["Part0", "Part1"].iter().any(|k| {
+                matches!(d.prop(j, k), Some(Variant::Ref(p)) if parts.contains(&p))
+            })
+        };
+        for i in d.dom.descendants_of(r) {
+            let j = i.referent();
+            if joint_class(&i.class) && touches_part(j) && seen.insert(j) {
+                js.push(j);
+            }
         }
         js
     };
@@ -5836,10 +5851,18 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
         let xf = model_pivot(&*world(lua)?, r);
         return Ok(Some(cframe_value(lua, xf)?));
     }
-    if class == "Attachment" && matches!(key, "Rotation" | "WorldRotation") {
-        // Older names of Orientation / WorldOrientation.
-        let canon = if key == "Rotation" { "Orientation" } else { "WorldOrientation" };
-        return index_alias(lua, r, canon);
+    if doc::is_a(class, "Attachment") && matches!(key, "Rotation" | "WorldRotation") {
+        // Rotation / WorldRotation use XYZ Euler order (unlike Orientation's YXZ)
+        // and apply to Attachment subclasses including Bone.
+        let w = world(lua)?;
+        let d = w.d();
+        let xf = if key == "WorldRotation" {
+            rustudio_core::attachment::world(d, r, false)
+                .unwrap_or_else(|| rustudio_core::attachment::local(d, r, false))
+        } else {
+            rustudio_core::attachment::local(d, r, false)
+        };
+        return Ok(Some(vec3_value(lua, xf.rotation_deg())?));
     }
     if doc::is_a(class, "BasePart")
         && matches!(
@@ -6089,8 +6112,11 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             world(lua)?.shutdown_requested = true;
             none()
         }
-        "MakeJoints"
-        | "SetNetworkOwner"
+        "MakeJoints" => {
+            domains::world::part::make_surface_joints(lua, this)?;
+            none()
+        }
+        "SetNetworkOwner"
         | "SetNetworkOwnershipAuto"
         | "ApplyAngularImpulse"
         | "ApplyDescription"

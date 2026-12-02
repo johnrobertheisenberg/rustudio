@@ -68,10 +68,29 @@ impl TextCursorState {
         // double/triple press extends by whole words/lines.
         let text = galley.text();
         let drag_id = click_mode_id(response.id);
+        // rustudio patch: also inspect the PointerButton press event's own
+        // modifiers so releasing Shift in the same frame as the click never
+        // drops the selection.
+        let shift = ui.input(|i| {
+            i.modifiers.shift
+                || i.events.iter().any(|e| {
+                    matches!(
+                        e,
+                        crate::Event::PointerButton {
+                            button: crate::PointerButton::Primary,
+                            pressed: true,
+                            modifiers,
+                            ..
+                        } if modifiers.shift
+                    )
+                })
+        });
         let pressed_here = response.hovered() && ui.input(|i| i.pointer.primary_pressed());
-        let count = if pressed_here { press_count(ui) } else { 0 };
-        if count == 1 {
-            // A plain press ends any word/line drag mode from an earlier click.
+        // rustudio patch: Shift+Click must always extend the selection from its
+        // anchor, never trigger double/triple-click word/line selection.
+        let count = if pressed_here && !shift { press_count(ui) } else { 0 };
+        if count == 1 || (pressed_here && shift) {
+            // A plain press or Shift+Click ends any word/line drag mode from an earlier click.
             ui.data_mut(|d| d.remove::<(u8, CCursorRange)>(drag_id));
         }
 
@@ -90,10 +109,10 @@ impl TextCursorState {
             self.set_char_range(Some(range));
             true
         } else if response.sense.senses_drag() {
-            if pressed_here || (response.hovered() && ui.input(|i| i.pointer.any_pressed())) {
+            if pressed_here {
                 ui.data_mut(|d| d.remove::<(u8, CCursorRange)>(drag_id));
                 // The start of a drag (or a click).
-                if ui.input(|i| i.modifiers.shift) {
+                if shift {
                     if let Some(mut cursor_range) = self.range(galley) {
                         cursor_range.primary = cursor_at_pointer;
                         self.set_char_range(Some(cursor_range));

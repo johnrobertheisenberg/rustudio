@@ -122,6 +122,7 @@ pub const PLACEMENTS: &[Placement] = &[
     row("avatar_setup", "Setup", Left, &[], 0.22),
     // Bottom, under the 3D view (tool groups; Output first).
     row("output", "Output", Bottom, &[], 0.24),
+    row("drafts", "Drafts", Bottom, &[TabWith("output")], 0.24),
     row("avatar_settings", "Avatar Settings", Bottom, &[TabWith("output")], 0.24),
     // Shipped default Bottom (the survey's own Studio had moved it left).
     row("asset_manager", "Asset Manager", Bottom, &[TabWith("output")], 0.24),
@@ -187,6 +188,7 @@ impl Tab {
             Tab::Explorer => "explorer",
             Tab::Properties => "properties",
             Tab::Output => "output",
+            Tab::Drafts => "drafts",
             Tab::AvatarSettings => "avatar_settings",
             Tab::TerrainEditor => "terrain_editor",
             Tab::Toolbox => "toolbox",

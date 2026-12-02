@@ -46,6 +46,7 @@ case "$MODE" in
     rsync -az --delete \
       "$ROOT/scripts/serve-web.mjs" \
       "$ROOT/scripts/tc-udp-relay.mjs" \
+      "$ROOT/scripts/mcp-relay.mjs" \
       "${HOST}:${INSTALL_DIR}/scripts/"
 
     echo "==> Syncing dist/ (excluding studio packs) to ${HOST}:${INSTALL_DIR}/dist/"

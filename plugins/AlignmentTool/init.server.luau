@@ -1,6 +1,6 @@
 --!strict
 --[[
-    RusTudio Built-in Suite: Alignment Tool (Luau / Vide)
+    Rustudio Built-in Suite: Alignment Tool (Luau / Vide)
     1:1 recreation of Roblox Studio's AlignmentTool.rbxm UI & behavior.
 ]]
 
@@ -29,7 +29,7 @@ local widget = plugin:CreateDockWidgetPluginGui(
 	DockWidgetPluginGuiInfo.new(Enum.InitialDockState.Left, false, false, 300, 250, 175, 250)
 )
 widget.Title = "Align Tool"
-widget.Name = "RusTudioAlignmentTool"
+widget.Name = "RustudioAlignmentTool"
 
 -- Studio theme roles (matching AlignmentTool.Src.Resources.MakeTheme)
 local C_BG = StudioTheme.color(Enum.StudioStyleGuideColor.MainBackground)
