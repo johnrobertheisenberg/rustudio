@@ -360,15 +360,12 @@ const LUA_PROPS: &[(&str, &str)] = &[
     ("TextBox", "CursorPosition"),
     ("TextBox", "SelectionStart"),
     ("TextBox", "OpenTypeFeaturesError"),
-    ("TextBox", "TextFits"),
     ("TextButton", "ContentText"),
     ("TextButton", "LocalizedText"),
     ("TextButton", "OpenTypeFeaturesError"),
-    ("TextButton", "TextFits"),
     ("TextLabel", "ContentText"),
     ("TextLabel", "LocalizedText"),
     ("TextLabel", "OpenTypeFeaturesError"),
-    ("TextLabel", "TextFits"),
     ("ImageButton", "IsLoaded"),
     ("ImageLabel", "IsLoaded"),
     ("ScrollingFrame", "AbsoluteCanvasSize"),
@@ -503,6 +500,30 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
     }
     if class == "ScrollingFrame" && matches!(key, "AbsoluteCanvasSize" | "AbsoluteWindowSize") {
         return crate::runtime::ext::scrolling_prop(lua, r, key).map(Some);
+    }
+    // TextFits: whether its full text layout fit inside its padded box last
+    // frame; before its first layout, whether its TextBounds measured now
+    // fit its AbsoluteSize, both read as a script reads them. (SettingsHub's
+    // version footer reads TextFits right after making each label and turns
+    // TextScaled on when it is false: the footer drew huge, over itself.
+    // Here rather than in gui_input.luau: a game's marquee polls it on
+    // 277 labels every 0.5 s.)
+    if key == "TextFits" && matches!(class, "TextLabel" | "TextButton" | "TextBox") {
+        let drawn = world(lua)?.input.gui_layout.get(&r).and_then(|b| b.text.filter(|t| !(t[0] < 0.0)).map(|_| b.text_fits));
+        if let Some(fits) = drawn {
+            return Ok(Some(Value::Boolean(fits)));
+        }
+        let Value::UserData(o) = inst_value(lua, r)? else { return Ok(None) };
+        let read = |k: &str| -> mlua::Result<glam::Vec2> {
+            use mlua::ObjectLike;
+            match o.get::<Value>(k)? {
+                Value::UserData(v) => Ok(v.borrow::<LVector2>()?.0),
+                other => Err(mlua::Error::runtime(format!("{k} is a {}", other.type_name()))),
+            }
+        };
+        let (b, s) = (read("TextBounds")?, read("AbsoluteSize")?);
+        let fits = b.x as f64 <= s.x as f64 + 0.5 && b.y as f64 <= s.y as f64 + 0.5;
+        return Ok(Some(Value::Boolean(fits)));
     }
     if let Some(base) = lua_prop(class, key) {
         let get: Table = module(lua)?.get("get")?;
@@ -818,6 +839,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             }
             w.topbar_inset = Some(rect);
             w.abs_all = true;
+            w.abs_memo.clear();
             Ok(true)
         })?,
     )?;

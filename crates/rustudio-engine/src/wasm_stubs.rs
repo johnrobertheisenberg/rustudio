@@ -311,6 +311,12 @@ pub mod audio {
             wav_duration(bytes)
         }
 
+        /// The native mixer's cached `length`; the browser keeps durations
+        /// by hash already, so this is `length`.
+        pub fn length_cached(&mut self, bytes: &std::sync::Arc<Vec<u8>>) -> Option<f64> {
+            Self::length(bytes)
+        }
+
         pub fn poll_finished(&mut self) -> Vec<u64> {
             let Some(val) = call("pollFinished", &[]) else { return Vec::new() };
             let Ok(arr) = val.dyn_into::<js_sys::Array>() else { return Vec::new() };

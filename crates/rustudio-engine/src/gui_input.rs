@@ -839,6 +839,8 @@ impl Gui {
     pub fn draw(&mut self, ctx: &egui::Context, painter: &egui::Painter, mut inp: DrawIn<'_>) {
         self.vf_live.clear();
         self.hits.clear();
+        self.world_batches.clear();
+        super::note_text_pass(ctx);
         self.poll_images(ctx);
         self.cache_check(ctx, inp.doc, inp.render_state);
         let verify = debug_env(DebugEnv::Verify);
@@ -1153,16 +1155,40 @@ impl Gui {
                 });
             }
         }
+        // ScreenGuis on a DisplayOrder tie: the one that came into the
+        // PlayerGui (CoreGui) or was enabled last draws on top [verified: a
+        // game's team menu, enabled after the HUD ScreenGui came in,
+        // drew over its crosshair in a Roblox client; the 0.747 client's
+        // render notes, Studio and 0.747 client captures]. One that isn't
+        // drawn loses its place.
+        {
+            let screens: HashSet<Ref> = roots.iter().filter(|r| r.layer == 2).map(|r| r.gui).collect();
+            self.screen_seq.retain(|g, _| screens.contains(g));
+            for r in roots.iter().filter(|r| r.layer == 2) {
+                self.screen_seq.entry(r.gui).or_insert_with(|| {
+                    self.next_screen_seq += 1;
+                    self.next_screen_seq
+                });
+            }
+        }
         // Back to front: 3D GUIs (far first, AlwaysOnTop after), then ScreenGuis by DisplayOrder.
         {
             let _sort = rustudio_core::bench::scope("gui_z_sort");
             // (stably by layer and order, then far to near: the same order as a
             // stable sort of the roots, sorting small keys instead)
-            let mut keys: Vec<(u8, i64, f32, u32)> =
-                roots.iter().enumerate().map(|(i, r)| (r.layer, r.order, r.dist, i as u32)).collect();
-            keys.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(b.2.total_cmp(&a.2)).then(a.3.cmp(&b.3)));
+            let mut keys: Vec<(u8, i64, f32, u64, u32)> = roots
+                .iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    let seq = if r.layer == 2 { self.screen_seq.get(&r.gui).copied().unwrap_or(0) } else { 0 };
+                    (r.layer, r.order, r.dist, seq, i as u32)
+                })
+                .collect();
+            keys.sort_unstable_by(|a, b| {
+                a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(b.2.total_cmp(&a.2)).then(a.3.cmp(&b.3)).then(a.4.cmp(&b.4))
+            });
             let mut slots: Vec<Option<Root>> = roots.drain(..).map(Some).collect();
-            roots.extend(keys.iter().map(|k| slots[k.3 as usize].take().expect("each root once")));
+            roots.extend(keys.iter().map(|k| slots[k.4 as usize].take().expect("each root once")));
         }
         drop(place);
 
@@ -1621,11 +1647,11 @@ impl Gui {
             };
             let mut projected: Vec<Pos2> = Vec::new();
             let mut world_part: Vec<rustudio_render::world_gui::GuiBatch> = Vec::new();
-            // (world SurfaceGuis: reprojected by `SurfaceView::project`
-            // after the loop, the same arithmetic)
+            // (world SurfaceGuis: their kept meshes are placed on the GPU,
+            // `SurfaceView::push` after the loop)
             let surface_items: &[(Rect, Arc<Mesh>)] = if let (true, true, Target::Surface { tl, tr, bl }) = (perspective, world, target) {
                 world_parts.push(WorldPart::Job(surface_jobs.len()));
-                surface_jobs.push(SurfaceJob { tl, tr, bl, canvas, light, items: citems.clone() });
+                surface_jobs.push(SurfaceJob { root: g, tl, tr, bl, canvas, light, items: citems.clone() });
                 &[]
             } else {
                 &citems
@@ -1635,12 +1661,14 @@ impl Gui {
                     continue;
                 }
                 n_in += retained.indices.len() as u64 / 3;
-                let subdivided;
+                let (front, subdivided);
                 // (the vertices' screen positions when subdivide already
                 // projected them for its test)
                 projected.clear();
                 let mesh = if perspective {
-                    subdivided = subdivide(retained, mech::GUI_SURFACE_AFFINE_ERR_PX, rect, &surface, &mut projected);
+                    // (reaching behind the camera: cut at the near plane)
+                    front = clip_mesh_front(retained, |p| surface_point(p).map_or(f32::INFINITY, |w| (view_proj * w.extend(1.0)).w), mech::NEAR);
+                    subdivided = subdivide(front.as_ref(), mech::GUI_SURFACE_AFFINE_ERR_PX, rect, &surface, &mut projected);
                     subdivided.as_ref()
                 } else {
                     retained.as_ref()
@@ -1814,88 +1842,24 @@ impl Gui {
                 &mut world_parts,
             );
         }
-        // The world SurfaceGuis' triangles, then every world root's in order.
-        // Reuse the previous frame's projected `world_batches` when the camera,
-        // atlas, and every SurfaceGui job are identical (common on still frames).
+        // The world SurfaceGuis' kept meshes (the GPU places them), then
+        // every world root's in order.
         {
-            let only_surface_jobs = !world_parts.is_empty()
-                && world_parts.iter().all(|p| matches!(p, WorldPart::Job(_)));
-            let cache_hash = if only_surface_jobs && !verify {
-                use std::hash::{Hash, Hasher};
-                let mut h = rustc_hash::FxHasher::default();
-                atlas.hash(&mut h);
-                for f in surface_view.view_proj.to_cols_array() { f.to_bits().hash(&mut h); }
-                for f in surface_view.view_proj_rz.to_cols_array() { f.to_bits().hash(&mut h); }
-                for f in surface_view.cam_pos.to_array() { f.to_bits().hash(&mut h); }
-                for f in [rect.min.x, rect.min.y, rect.max.x, rect.max.y, ppp_out] { f.to_bits().hash(&mut h); }
-                surface_jobs.len().hash(&mut h);
-                for j in &surface_jobs {
-                    for f in j.tl.to_array().into_iter().chain(j.tr.to_array()).chain(j.bl.to_array()).chain(j.canvas).chain([j.light]) {
-                        f.to_bits().hash(&mut h);
-                    }
-                    j.items.len().hash(&mut h);
-                    for (b, m) in &j.items {
-                        for f in [b.min.x, b.min.y, b.max.x, b.max.y] { f.to_bits().hash(&mut h); }
-                        (Arc::as_ptr(m) as usize).hash(&mut h);
-                        m.vertices.len().hash(&mut h);
-                        m.indices.len().hash(&mut h);
-                    }
-                }
-                Some(h.finish())
-            } else {
-                None
-            };
-            if let (Some(h), Some((prev_h, prev_in, prev_out))) = (cache_hash, self.world_batches_key) {
-                if h == prev_h {
-                    triangle_counts[1] += prev_in;
-                    triangle_counts[2] += prev_out;
-                } else {
-                    self.world_batches.clear();
-                    let _p = (!surface_jobs.is_empty()).then(|| rustudio_core::bench::scope("gui_project_surfaces"));
-                    let mut done = surface_view.project_all(&surface_jobs);
-                    let mut n_in = 0u64;
-                    let mut n_out = 0u64;
-                    for o in &done {
-                        n_in += o.n_in;
-                        n_out += o.n_out;
-                    }
-                    triangle_counts[1] += n_in;
-                    triangle_counts[2] += n_out;
-                    for part in world_parts {
-                        let batches = match part {
-                            WorldPart::Batches(b) => b,
-                            WorldPart::Job(i) => std::mem::take(&mut done[i].batches),
-                        };
+            let _p = (!surface_jobs.is_empty()).then(|| rustudio_core::bench::scope("gui_project_surfaces"));
+            for part in world_parts {
+                match part {
+                    WorldPart::Batches(batches) => {
                         for b in batches {
                             let Some(texture) = b.texture else { continue };
                             rustudio_render::world_gui::push(&mut self.world_batches, texture, b.vertices, &b.indices);
                         }
                     }
-                    self.world_batches_key = Some((h, n_in, n_out));
-                }
-            } else {
-                self.world_batches.clear();
-                let _p = (!surface_jobs.is_empty()).then(|| rustudio_core::bench::scope("gui_project_surfaces"));
-                let mut done = surface_view.project_all(&surface_jobs);
-                let mut n_in = 0u64;
-                let mut n_out = 0u64;
-                for o in &done {
-                    n_in += o.n_in;
-                    n_out += o.n_out;
-                }
-                triangle_counts[1] += n_in;
-                triangle_counts[2] += n_out;
-                for part in world_parts {
-                    let batches = match part {
-                        WorldPart::Batches(b) => b,
-                        WorldPart::Job(i) => std::mem::take(&mut done[i].batches),
-                    };
-                    for b in batches {
-                        let Some(texture) = b.texture else { continue };
-                        rustudio_render::world_gui::push(&mut self.world_batches, texture, b.vertices, &b.indices);
+                    WorldPart::Job(i) => {
+                        let n = surface_view.push(&surface_jobs[i], &mut self.world_batches);
+                        triangle_counts[1] += n;
+                        triangle_counts[2] += n;
                     }
                 }
-                self.world_batches_key = cache_hash.map(|h| (h, n_in, n_out));
             }
         }
         // (RUSTUDIO_GUI_BATCH_HASH: print a hash of the frame's world GUI
@@ -1913,8 +1877,24 @@ impl Gui {
                     v.color.hash(&mut h);
                 }
                 b.indices.hash(&mut h);
+                if let Some(s) = &b.surface {
+                    s.root.hash(&mut h);
+                    for f in s.place.clip.iter().chain(&s.place.rel).flatten() {
+                        f.to_bits().hash(&mut h);
+                    }
+                    for m in &s.meshes {
+                        for v in &m.vertices {
+                            for f in [v.pos.x, v.pos.y, v.uv.x, v.uv.y] {
+                                f.to_bits().hash(&mut h);
+                            }
+                            v.color.hash(&mut h);
+                        }
+                        m.indices.hash(&mut h);
+                    }
+                }
             }
-            eprintln!("[guihash] {} {}", self.world_batches.iter().map(|b| b.indices.len()).sum::<usize>(), h.finish());
+            let tris = |b: &rustudio_render::world_gui::GuiBatch| b.indices.len() + b.surface.as_ref().map_or(0, |s| s.meshes.iter().map(|m| m.indices.len()).sum());
+            eprintln!("[guihash] {} {}", self.world_batches.iter().map(tris).sum::<usize>(), h.finish());
         }
         let deferred = self.text_fit.take_deferred();
         if deferred > 0 {
@@ -3847,8 +3827,9 @@ enum WorldPart {
     Job(usize),
 }
 
-/// A world SurfaceGui's kept canvas triangles to project this frame.
+/// A world SurfaceGui's kept canvas triangles to draw this frame.
 struct SurfaceJob {
+    root: Ref,
     tl: Vec3,
     tr: Vec3,
     bl: Vec3,
@@ -3857,14 +3838,7 @@ struct SurfaceJob {
     items: Vec<(Rect, Arc<Mesh>)>,
 }
 
-#[derive(Default)]
-struct SurfaceOut {
-    batches: Vec<rustudio_render::world_gui::GuiBatch>,
-    n_in: u64,
-    n_out: u64,
-}
-
-/// What projecting a world SurfaceGui reads from the frame (the same
+/// What placing a world SurfaceGui reads from the frame (the same
 /// arithmetic `Gui::draw`'s closures use for every other root).
 struct SurfaceView {
     view_proj: glam::Mat4,
@@ -3898,13 +3872,6 @@ impl SurfaceView {
         ))
     }
 
-    /// A world point's reverse-Z depth and distance from the camera.
-    fn depth_at(&self, w: Vec3) -> (f32, f32) {
-        let c = self.view_proj_rz * w.extend(1.0);
-        let dist = (w - self.cam_pos).length();
-        (if c.w <= 1e-6 { 1.0 } else { c.z / c.w }, dist)
-    }
-
     /// Whether canvas bounds `b` can colour a pixel of the view (unknown,
     /// behind the camera, counts as yes).
     fn on_screen(&self, j: &SurfaceJob, b: Rect) -> bool {
@@ -3920,120 +3887,33 @@ impl SurfaceView {
             && contains_pixel_center(s.min.y, s.max.y, self.ppp)
     }
 
-    /// One SurfaceGui's triangles in the view (split where perspective
-    /// would bend them: `subdivide_known`), as world GUI vertices.
-    fn project(&self, j: &SurfaceJob) -> SurfaceOut {
-        let mut out = SurfaceOut::default();
-        let rect = self.rect;
-        let mut known: Vec<(Pos2, Vec3)> = Vec::new();
-        let mut seen: Vec<Option<(Pos2, Vec3)>> = Vec::new();
-        let seen_at = |p: Pos2| -> Option<(Pos2, f32, Vec3)> {
-            let w = self.point(j, p);
-            let (p, cw) = self.project_w(w)?;
-            Some((p, cw, w))
-        };
-        let width = rect.width().max(1.0);
-        let height = rect.height().max(1.0);
-        let vertex = |v: &Vertex, p: Pos2, (depth, dist): (f32, f32)| rustudio_render::world_gui::GuiVertex {
-            ndc: [
-                (p.x - rect.min.x) / width * 2.0 - 1.0,
-                1.0 - (p.y - rect.min.y) / height * 2.0,
-            ],
-            depth,
-            uv: [v.uv.x, v.uv.y],
-            color: v.color.to_array(),
-            light: [j.light; 3],
-            dist,
-            alpha_mul: 1.0,
-            ..Default::default()
-        };
-        for (bounds, retained) in &j.items {
-            if !self.on_screen(j, *bounds) {
-                continue;
-            }
-            out.n_in += retained.indices.len() as u64 / 3;
-            known.clear();
-            let (mut b, mut wlo, mut whi) = (Rect::NOTHING, f32::INFINITY, 0.0f32);
-            let all = retained.vertices.iter().all(|v| {
-                let w = self.point(j, v.pos);
-                let Some((p, cw)) = self.project_w(w) else { return false };
-                known.push((p, w));
-                b.extend_with(p);
-                wlo = wlo.min(cw);
-                whi = whi.max(cw);
-                true
-            });
-            let split = if all {
-                subdivide_known(retained.as_ref(), mech::GUI_SURFACE_AFFINE_ERR_PX, rect, seen_at, b, wlo, whi, &mut seen)
-            } else {
-                // (behind the camera in part: drawn as nothing)
-                None
-            };
-            let mesh = split.as_ref().unwrap_or(retained.as_ref());
-            out.n_out += mesh.indices.len() as u64 / 3;
-            if mesh.is_empty() || !all {
-                continue;
-            }
-            match &split {
-                None => {
-                    let verts = mesh.vertices.iter().zip(&known).map(|(v, (p, w))| vertex(v, *p, self.depth_at(*w)));
-                    rustudio_render::world_gui::push(&mut out.batches, mesh.texture_id, verts, &mesh.indices);
-                }
-                // (split: each new vertex as `subdivide_known` projected it;
-                // one behind the camera drops the mesh)
-                Some(mesh) => {
-                    if seen.iter().all(Option::is_some) {
-                        let verts = mesh.vertices.iter().zip(&seen).map(|(v, s)| {
-                            let (p, w) = s.expect("all seen");
-                            vertex(v, p, self.depth_at(w))
-                        });
-                        rustudio_render::world_gui::push(&mut out.batches, mesh.texture_id, verts, &mesh.indices);
-                    }
-                }
-            }
+    /// Where the job's canvas is this frame (`SurfacePlace`): canvas (x, y)
+    /// to reverse-Z clip space and to its world point less the camera's,
+    /// `point` and the view's matrix folded into one affine map.
+    fn place(&self, j: &SurfaceJob) -> rustudio_render::world_gui::SurfacePlace {
+        let ux = (j.tr - j.tl) / j.canvas[0].max(1.0);
+        let vy = (j.bl - j.tl) / j.canvas[1].max(1.0);
+        let m = self.view_proj_rz;
+        rustudio_render::world_gui::SurfacePlace {
+            clip: [(m * ux.extend(0.0)).to_array(), (m * vy.extend(0.0)).to_array(), (m * j.tl.extend(1.0)).to_array()],
+            rel: [ux.extend(0.0).to_array(), vy.extend(0.0).to_array(), (j.tl - self.cam_pos).extend(j.light).to_array()],
         }
-        out
     }
 
-    /// Every job's triangles, in job order: on this thread, or split into
-    /// runs of about equal vertex counts over a few threads when the frame
-    /// has many (each job's output is the same either way).
-    fn project_all(&self, jobs: &[SurfaceJob]) -> Vec<SurfaceOut> {
-        // (RUSTUDIO_GUI_THREAD_VERTS: another share per thread, for tests)
-        static PER_THREAD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        let per_thread = *PER_THREAD.get_or_init(|| {
-            std::env::var("RUSTUDIO_GUI_THREAD_VERTS").ok().and_then(|v| v.parse().ok()).filter(|v| *v > 0).unwrap_or(8192)
-        });
-        let verts: Vec<usize> = jobs.iter().map(|j| j.items.iter().map(|(_, m)| m.vertices.len()).sum()).collect();
-        let total: usize = verts.iter().sum();
-        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).saturating_sub(1).clamp(1, 4);
-        let parts = (total / per_thread).clamp(1, threads);
-        if cfg!(target_arch = "wasm32") || parts == 1 || std::env::var_os("RUSTUDIO_GUI_ONE_THREAD").is_some() {
-            return jobs.iter().map(|j| self.project(j)).collect();
-        }
-        // Contiguous runs of jobs, cut where the running vertex count passes
-        // each share.
-        let mut cuts = vec![0];
-        let mut acc = 0;
-        for (i, v) in verts.iter().enumerate() {
-            acc += v;
-            if acc * parts >= total * cuts.len() && cuts.len() < parts && i + 1 < jobs.len() {
-                cuts.push(i + 1);
+    /// One SurfaceGui's kept meshes that can colour a pixel of the view, in
+    /// order, for the GPU to place (`world_gui::SurfaceRun`); their
+    /// triangles.
+    fn push(&self, j: &SurfaceJob, out: &mut Vec<rustudio_render::world_gui::GuiBatch>) -> u64 {
+        let place = self.place(j);
+        let mut tris = 0;
+        for (bounds, mesh) in &j.items {
+            if mesh.indices.is_empty() || !self.on_screen(j, *bounds) {
+                continue;
             }
+            tris += mesh.indices.len() as u64 / 3;
+            rustudio_render::world_gui::push_surface(out, j.root, place, mesh.clone());
         }
-        cuts.push(jobs.len());
-        let runs: Vec<&[SurfaceJob]> = cuts.windows(2).map(|w| &jobs[w[0]..w[1]]).collect();
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = runs[1..]
-                .iter()
-                .map(|run| scope.spawn(move || run.iter().map(|j| self.project(j)).collect::<Vec<_>>()))
-                .collect();
-            let mut out: Vec<SurfaceOut> = runs[0].iter().map(|j| self.project(j)).collect();
-            for h in handles {
-                out.extend(h.join().expect("GUI projection thread"));
-            }
-            out
-        })
+        tris
     }
 }
 
@@ -4249,12 +4129,9 @@ mod surface_spec_tests {
 mod surface_job_tests {
     use super::*;
 
-    /// Splitting the frame's SurfaceGui jobs over threads returns, job for
-    /// job and bit for bit, what projecting them in order on one thread does.
-    #[test]
-    fn threaded_surface_projection_matches_one_thread() {
+    fn view_at(pos: Vec3) -> (Camera, SurfaceView) {
         let mut cam = Camera::default();
-        cam.pos = Vec3::new(3.0, 2.0, -12.0);
+        cam.pos = pos;
         let rect = Rect::from_min_size(Pos2::new(10.0, 20.0), egui::vec2(1280.0, 720.0));
         let view = SurfaceView {
             view_proj: cam.view_proj(rect),
@@ -4263,60 +4140,112 @@ mod surface_job_tests {
             rect,
             ppp: 1.0,
         };
-        let mut seed = 7u32;
-        let mut rnd = move || {
+        (cam, view)
+    }
+
+    fn rng(mut seed: u32) -> impl FnMut() -> f32 {
+        move || {
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             (seed >> 8) as f32 / (1u32 << 24) as f32
-        };
-        let jobs: Vec<SurfaceJob> = (0..60)
-            .map(|k| {
-                let o = cam.pos + cam.forward() * (6.0 + rnd() * 30.0) + cam.right() * (rnd() * 30.0 - 15.0) + cam.up() * (rnd() * 10.0 - 5.0);
-                let items = (0..1 + k % 5)
-                    .map(|_| {
-                        let mut m = Mesh::default();
-                        for q in 0..400 {
-                            let (x, y) = (rnd() * 760.0, rnd() * 560.0);
-                            let e = if q % 50 == 0 { 400.0 } else { 30.0 };
-                            let base = m.vertices.len() as u32;
-                            for (dx, dy) in [(0.0, 0.0), (e, 0.0), (e, e), (0.0, e)] {
-                                m.vertices.push(Vertex {
-                                    pos: Pos2::new(x + dx, y + dy),
-                                    uv: Pos2::new(rnd(), rnd()),
-                                    color: Color32::from_rgba_premultiplied(q as u8, 200, 30, 255),
-                                });
-                            }
-                            m.indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
-                        }
-                        (Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0)), Arc::new(m))
-                    })
-                    .collect();
-                SurfaceJob {
-                    tl: o,
-                    tr: o + cam.right() * 8.0 + cam.forward() * (6.0 * rnd() - 3.0),
-                    bl: o - cam.up() * 6.0 + cam.forward() * (30.0 * rnd()),
-                    canvas: [800.0, 600.0],
-                    light: 0.5 + rnd(),
-                    items,
+        }
+    }
+
+    fn quad(x: f32, y: f32, e: f32, texture: egui::TextureId) -> (Rect, Arc<Mesh>) {
+        let mut m = Mesh::with_texture(texture);
+        for (dx, dy) in [(0.0, 0.0), (e, 0.0), (e, e), (0.0, e)] {
+            m.vertices.push(Vertex { pos: Pos2::new(x + dx, y + dy), uv: Pos2::ZERO, color: Color32::WHITE });
+        }
+        m.indices.extend([0, 1, 2, 0, 2, 3]);
+        (Rect::from_min_size(Pos2::new(x, y), egui::vec2(e, e)), Arc::new(m))
+    }
+
+    /// The placement the GPU projects a kept SurfaceGui vertex with lands
+    /// it where the CPU projection did: the same screen point, reverse-Z
+    /// depth, view depth and fog distance; and the GPU's near-plane clip
+    /// (clip z ≤ w) keeps exactly what the CPU's cut kept (view depth ≥ NEAR).
+    #[test]
+    fn surface_placement_maps_canvas_points_as_the_view_does() {
+        let (cam, view) = view_at(Vec3::new(3.0, 2.0, -12.0));
+        let mut rnd = rng(7);
+        let mut checked = (0, 0);
+        for k in 0..200 {
+            // (some canvases reach behind the camera, through the near plane)
+            let o = cam.pos + cam.forward() * (rnd() * 30.0 - 2.0) + cam.right() * (rnd() * 30.0 - 15.0) + cam.up() * (rnd() * 10.0 - 5.0);
+            let j = SurfaceJob {
+                root: Ref::none(),
+                tl: o,
+                tr: o + cam.right() * 8.0 + cam.forward() * (6.0 * rnd() - 3.0),
+                bl: o - cam.up() * 6.0 + cam.forward() * (30.0 * rnd() - 15.0),
+                canvas: [800.0, 600.0],
+                light: 0.5 + rnd(),
+                items: Vec::new(),
+            };
+            let place = view.place(&j);
+            assert_eq!(place.rel[2][3], j.light);
+            for _ in 0..50 {
+                let p = Pos2::new(rnd() * 800.0, rnd() * 600.0);
+                let at = |c: [[f32; 4]; 3]| glam::Vec4::from(c[0]) * p.x + glam::Vec4::from(c[1]) * p.y + glam::Vec4::from(c[2]);
+                let clip = at(place.clip);
+                let world = view.point(&j, p);
+                let rz = view.view_proj_rz * world.extend(1.0);
+                assert!((clip - rz).abs().max_element() <= 1e-3 * rz.abs().max_element().max(1.0), "job {k}: {clip} vs {rz}");
+                assert!((at(place.rel).truncate().length() - (world - cam.pos).length()).abs() < 1e-3);
+                let Some((screen, w)) = view.project_w(world) else { continue };
+                assert!((clip.w - w).abs() <= 1e-4 * w.max(1.0));
+                if (w - mech::NEAR).abs() > 1e-3 {
+                    assert_eq!(clip.z <= clip.w, w >= mech::NEAR, "job {k}: w {w}");
                 }
+                if w >= mech::NEAR {
+                    let ndc = clip.truncate() / clip.w;
+                    let s = Pos2::new(
+                        view.rect.min.x + (ndc.x + 1.0) * 0.5 * view.rect.width(),
+                        view.rect.min.y + (1.0 - ndc.y) * 0.5 * view.rect.height(),
+                    );
+                    // (f32: points far off screen, near the near plane, carry its relative error)
+                    assert!((s - screen).length() < 0.02 + 2e-5 * screen.to_vec2().length(), "job {k}: {s:?} vs {screen:?}");
+                    assert!((ndc.z - rz.z / rz.w).abs() < 1e-5);
+                    checked.0 += 1;
+                } else {
+                    checked.1 += 1;
+                }
+            }
+        }
+        assert!(checked.0 > 1000 && checked.1 > 10, "{checked:?}");
+    }
+
+    /// A SurfaceGui's kept meshes go to the frame's batches as they are, in
+    /// order, once each, those that can't colour a pixel of the view left
+    /// out; a batch per run of one GUI and one texture.
+    #[test]
+    fn surface_jobs_push_their_visible_meshes_in_order() {
+        let (cam, view) = view_at(Vec3::new(0.0, 5.0, 0.0));
+        let (a, b) = (egui::TextureId::Managed(1), egui::TextureId::Managed(2));
+        let mut roots = rbx_dom_weak::WeakDom::new(rbx_dom_weak::InstanceBuilder::new("DataModel"));
+        let (r1, r2) = (roots.insert(roots.root_ref(), rbx_dom_weak::InstanceBuilder::new("SurfaceGui")), roots.insert(roots.root_ref(), rbx_dom_weak::InstanceBuilder::new("SurfaceGui")));
+        // A canvas 10 studs ahead, 40 wide: its right end is out of view.
+        let o = cam.pos + cam.forward() * 10.0 - cam.right() * 2.0;
+        let job = |root, items| SurfaceJob { root, tl: o, tr: o + cam.right() * 40.0, bl: o - cam.up() * 2.0, canvas: [4000.0, 200.0], light: 1.0, items };
+        let jobs = [
+            job(r1, vec![quad(10.0, 10.0, 50.0, a), quad(70.0, 10.0, 50.0, a), quad(3900.0, 10.0, 50.0, a), quad(130.0, 10.0, 50.0, b), quad(190.0, 10.0, 50.0, a)]),
+            job(r2, vec![quad(10.0, 100.0, 50.0, a)]),
+        ];
+        let mut out = Vec::new();
+        let tris: u64 = jobs.iter().map(|j| view.push(j, &mut out)).sum();
+        assert_eq!(tris, 2 * 5);
+        let runs: Vec<(Ref, egui::TextureId, Vec<*const Mesh>)> = out
+            .iter()
+            .map(|g| {
+                let s = g.surface.as_ref().expect("a SurfaceGui batch");
+                assert!(g.vertices.is_empty() && g.indices.is_empty());
+                assert_eq!(s.place, view.place(if s.root == r1 { &jobs[0] } else { &jobs[1] }));
+                (s.root, g.texture.expect("texture"), s.meshes.iter().map(Arc::as_ptr).collect())
             })
             .collect();
-        let one: Vec<SurfaceOut> = jobs.iter().map(|j| view.project(j)).collect();
-        let many = view.project_all(&jobs);
-        assert_eq!(one.len(), many.len());
-        let bytes = |o: &SurfaceOut| {
-            o.batches
-                .iter()
-                .map(|b| (b.texture, format!("{:?}", b.vertices), b.indices.clone()))
-                .collect::<Vec<_>>()
-        };
-        let mut drawn = 0;
-        for (a, b) in one.iter().zip(&many) {
-            assert_eq!((a.n_in, a.n_out), (b.n_in, b.n_out));
-            assert_eq!(bytes(a), bytes(b));
-            drawn += a.batches.iter().map(|b| b.indices.len()).sum::<usize>();
-        }
-        assert!(drawn > 100_000, "{drawn}");
-        assert!(one.iter().any(|o| o.n_out > o.n_in), "some meshes split");
+        let ptr = |j: usize, i: usize| Arc::as_ptr(&jobs[j].items[i].1);
+        assert_eq!(
+            runs,
+            vec![(r1, a, vec![ptr(0, 0), ptr(0, 1)]), (r1, b, vec![ptr(0, 3)]), (r1, a, vec![ptr(0, 4)]), (r2, a, vec![ptr(1, 0)])]
+        );
     }
 }
 

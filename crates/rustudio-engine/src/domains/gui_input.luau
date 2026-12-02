@@ -826,19 +826,6 @@ end
 for _, c in { "TextLabel", "TextButton", "TextBox" } do
     get[c .. ".ContentText"] = content
     get[c .. ".OpenTypeFeaturesError"] = function() return "" end
-    -- Fits when its full text layout fit inside its padded box last frame;
-    -- before its first layout, when its TextBounds measured now fit its box.
-    -- (SettingsHub's version footer reads TextFits right after making each
-    -- label and turns TextScaled on when it is false: the footer drew huge,
-    -- over itself.)
-    get[c .. ".TextFits"] = function(o)
-        local x, _, _, _, _, _, tw, _, _, _, fits = G.layout(o)
-        if x == nil or tw < 0 then
-            local b, s = o.TextBounds, o.AbsoluteSize
-            return b.X <= s.X + 0.5 and b.Y <= s.Y + 0.5
-        end
-        return fits == true
-    end
 end
 get["TextLabel.LocalizedText"] = function(o) return o.Text end
 get["TextButton.LocalizedText"] = function(o) return o.Text end
@@ -2540,7 +2527,7 @@ end
 -- WheelForward / WheelBackward and Idle; UserInputService.JumpRequest.
 local mouse_moved = false
 local prompt_key
-local function on_input(state, uit, key, x, y, z, gpe, dx, dy)
+local function on_input(state, uit, key, x, y, z, gpe, dx, dy, pointer)
     local mouse = G.mouse()
     if uit == "Keyboard" then
         local kc = Enum.KeyCode[key]
@@ -2575,8 +2562,9 @@ local function on_input(state, uit, key, x, y, z, gpe, dx, dy)
         end
     elseif uit == "MouseWheel" then
         if mouse then fire(mouse, (z or 0) > 0 and "WheelForward" or "WheelBackward") end
-        -- (z is already the engine's 0.5 a notch: mech WHEEL_INPUT_PER_NOTCH.)
-        if not gpe and (z or 0) ~= 0 then analog_input("MouseWheel", z, 0) end
+        -- (InputActions get the wheel as PointerAction does, half of Position.Z
+        -- a notch: an estimate kept from before the two were told apart.)
+        if not gpe and (z or 0) ~= 0 then analog_input("MouseWheel", pointer or z, 0) end
     elseif uit:find("^Gamepad") then
         if not gpe then gamepad_input(state, uit, key, x, y) end
         last_device = "Gamepad"
@@ -2585,10 +2573,10 @@ end
 do
     local inner = __rs_input_event
     if inner then
-        __rs_input_event = function(state, uit, key, x, y, z, dx, dy, gpe)
-            local ok, err = pcall(on_input, state, uit, key, x, y, z, gpe, dx, dy)
+        __rs_input_event = function(state, uit, key, x, y, z, dx, dy, gpe, pointer)
+            local ok, err = pcall(on_input, state, uit, key, x, y, z, gpe, dx, dy, pointer)
             if not ok then log("error", "gui_input: " .. tostring(err)) end
-            return inner(state, uit, key, x, y, z, dx, dy, gpe)
+            return inner(state, uit, key, x, y, z, dx, dy, gpe, pointer)
         end
     end
     local frame_end = __rs_input_frame_end

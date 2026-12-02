@@ -1125,7 +1125,7 @@ local function last_input()
 end
 -- Called by the engine (in its own thread) for every input on the client:
 -- the bound actions first, then UserInputService's events.
-function __rs_input_event(state, uit, key, x, y, z, dx, dy, gpe)
+function __rs_input_event(state, uit, key, x, y, z, dx, dy, gpe, pointer)
     local id = uit .. "/" .. key
     local io = input_objects[id]
     if not io then
@@ -1158,7 +1158,8 @@ function __rs_input_event(state, uit, key, x, y, z, dx, dy, gpe)
     end
     fire(uis, ev, io, gpe or false)
     if uit == "MouseWheel" then
-        fire(uis, "PointerAction", z, Vector2.zero, 0, gpe or false)
+        -- (pointer: the wheel as PointerAction gets it, half of Position.Z)
+        fire(uis, "PointerAction", pointer or z, Vector2.zero, 0, gpe or false)
     end
     return sunk
 end

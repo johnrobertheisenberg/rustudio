@@ -901,14 +901,30 @@ int luau_load(lua_State* L, const char* chunkname, const char* data, size_t size
         env,
     };
 
+    ptrdiff_t oldtop = savestack(L, L->top);
     int status = luaD_rawrunprotected(L, &LoadContext::run, &ctx);
-
-    // load can either succeed or get an OOM error, any other errors should be handled internally
-    LUAU_ASSERT(status == LUA_OK || status == LUA_ERRMEM);
 
     if (status == LUA_ERRMEM)
     {
         lua_pushstring(L, LUA_MEMERRMSG); // out-of-memory error message doesn't require an allocation
+        return 1;
+    }
+
+    // rustudio: any other error raised while loading (malformed bytecode:
+    // a constant table keyed by a nil constant raises "table index is nil")
+    // fails the load with that message. Upstream asserts it can't happen
+    // and, in a release build, returned success with the message where the
+    // closure should be, which native code generation then read as one.
+    if (status != LUA_OK)
+    {
+        StkId base = restorestack(L, oldtop);
+        const char* what = L->top > base && ttisstring(L->top - 1) ? svalue(L->top - 1) : "malformed bytecode";
+        char chunkbuf[LUA_IDSIZE];
+        const char* name = chunkname ? chunkname : "?";
+        const char* chunkid = luaO_chunkid(chunkbuf, sizeof(chunkbuf), name, strlen(name));
+        lua_pushfstring(L, "%s: %s", chunkid, what);
+        setobj2s(L, base, L->top - 1);
+        L->top = base + 1;
         return 1;
     }
 

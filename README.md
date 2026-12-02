@@ -7,6 +7,7 @@
 <p align="center">
   <a href="https://web.rustudio.org"><img src="https://img.shields.io/badge/Web-web.rustudio.org-26bdfd?logo=webassembly&logoColor=white" alt="Open Rustudio Web"></a>
   <a href="https://discord.gg/pdVZpADpWr"><img src="https://img.shields.io/badge/Discord-join%20the%20server-5865F2?logo=discord&logoColor=white" alt="Join the rustudio Discord"></a>
+  <a href="https://ko-fi.com/beebit"><img src="https://img.shields.io/badge/Ko--fi-support%20rustudio-FF5E5B?logo=ko-fi&logoColor=white" alt="Support rustudio on Ko-fi"></a>
 </p>
 
 **A native Linux/Windows/macOS & Web Roblox Studio, written in Rust.** Open, edit and save
@@ -21,7 +22,7 @@ and GUIs, without Wine.
 
 ![The rustudio home screen](docs/images/home.png)
 
-> This project is still early, so please please help!! Contributions are super welcome. Come hang out, ask for help or report bugs on the [Discord](https://discord.gg/pdVZpADpWr).
+> This project is still early, so please please help!! Contributions are super welcome. Come hang out, ask for help or report bugs on the [Discord](https://discord.gg/pdVZpADpWr), or support development on [Ko-fi](https://ko-fi.com/beebit).
 
 ## Features
 

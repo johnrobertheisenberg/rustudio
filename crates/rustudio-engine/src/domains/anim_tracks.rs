@@ -1047,8 +1047,14 @@ fn step_track(lua: &Lua, r: Ref, dt: f64) -> mlua::Result<Option<Ref>> {
         let mut stopped_natural = false;
         let mut stopped_zero_weight = false;
         let mut ended_now = false;
-        if length > 0.0 {
-            let seq = st.seq.clone().expect("seq with length");
+        // A loaded clip of one keyframe (Length 0, a held pose such as a tool's
+        // idle) plays like any other: Studio 0.747 (a playtest, a registered
+        // one-keyframe KeyframeSequence on the character's Animator, Loop on or
+        // off): WeightCurrent 0.542 at 0.054 s, 1 by 0.3 s, TimePosition 0.054,
+        // 0.354, 1.358 (never wrapped), IsPlaying stays true, no Stopped or
+        // Ended, the pose held. Stepped as a clip still loading, its weight
+        // stayed 0 and it never posed the rig.
+        if let Some(seq) = st.seq.clone() {
             let frames = &seq.frames;
             // Studio advances current fade BEFORE handling a natural end on this step
             // (so a non-looped end starts its 0.3s fade-out on the NEXT step, not this one).
@@ -1109,7 +1115,9 @@ fn step_track(lua: &Lua, r: Ref, dt: f64) -> mlua::Result<Option<Ref>> {
                     let end = frames.partition_point(|f| f.t < hi || (include_hi && f.t == hi));
                     out.extend((first..end).rev());
                 };
-                if st.looped {
+                if length <= 0.0 {
+                    st.time = after;
+                } else if st.looped {
                     if st.speed >= 0.0 {
                         let wraps = (after / length).floor().max(0.0) as i64;
                         let rem = after.rem_euclid(length);
@@ -1451,7 +1459,14 @@ fn dirty_bindings(lua: &Lua) -> mlua::Result<FxHashSet<Ref>> {
     Ok(dirty)
 }
 
-fn write_transforms(lua: &Lua, dt: f64, pose: impl IntoIterator<Item = (Ref, Xform)>) -> mlua::Result<()> {
+/// `scale` is the rig Model's scale (Model:GetScale()): "the Animator
+/// instance will scale any joint offsets in an animation by the scale
+/// factor of the Model the rig is rooted under" [verified: Roblox's Model
+/// Scale API announcement, devforum 2205722; creator-docs Model.GetScale;
+/// a game's viewmodel (ScaleFactor 0.042): its idle pose puts the
+/// right hand within 0.2 studs of the pistol grip only with its offsets ×
+/// 0.042, while unscaled the clavicle offset alone is 9 studs].
+fn write_transforms(lua: &Lua, dt: f64, pose: impl IntoIterator<Item = (Ref, Xform)>, scale: f32) -> mlua::Result<()> {
     // Transform goes to the engine's readers without firing Changed or
     // replicating. Apply each completed pose on the VM thread.
     let mut w = world(lua)?;
@@ -1459,6 +1474,7 @@ fn write_transforms(lua: &Lua, dt: f64, pose: impl IntoIterator<Item = (Ref, Xfo
     let key = *TRANSFORM_KEY.get_or_init(|| rbx_dom_weak::ustr("Transform"));
     let mut history: Vec<(Ref, Xform, Xform)> = Vec::new();
     for (motor, xf) in pose {
+        let xf = Xform { pos: xf.pos * scale, rot: xf.rot };
         let Some(i) = d.dom.get_by_ref_mut(motor) else { continue };
         let has_parent = i.parent().is_some();
         let value = Variant::CFrame(xf.to_cframe());
@@ -1848,12 +1864,20 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
                 track.retargeter = retargeter_for(lua, &track.seq, *rig)?;
             }
         }
-        rigs.push((joints, face_controls, posing));
+        let scale = {
+            let w = world(lua)?;
+            let d = w.d();
+            match d.class_of(*rig) {
+                Some(c) if rustudio_core::doc::is_a(&c, "Model") => rustudio_render::scene::f32_of(d.prop(*rig, "Scale")).unwrap_or(1.0),
+                _ => 1.0,
+            }
+        };
+        rigs.push((joints, face_controls, posing, scale));
     }
     let keyframes_only = |tracks: &[PoseTrack]| tracks.iter().all(|t| t.seq.curves.is_empty());
-    let native_count = rigs.iter().filter(|(_, _, tracks)| keyframes_only(tracks)).count();
+    let native_count = rigs.iter().filter(|(_, _, tracks, _)| keyframes_only(tracks)).count();
     let mut worker_poses = if let Some(pool) = crate::rig::character_pool(native_count) {
-        let inputs: Vec<_> = rigs.iter().filter(|(_, _, tracks)| keyframes_only(tracks)).map(|(joints, _, tracks)| {
+        let inputs: Vec<_> = rigs.iter().filter(|(_, _, tracks, _)| keyframes_only(tracks)).map(|(joints, _, tracks, _)| {
             let tracks: Vec<_> = tracks.iter().map(|t| NativePoseTrack {
                 keys: &t.seq.keys,
                 weight: t.weight,
@@ -1875,17 +1899,17 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
         None
     };
     if native_count == rigs.len() && worker_poses.is_some() {
-        write_transforms(lua, dt, worker_poses.take().unwrap().flatten())?;
-        for (_, face_controls, tracks) in &rigs {
+        for (poses, (_, face_controls, tracks, scale)) in worker_poses.take().unwrap().zip(&rigs) {
+            write_transforms(lua, dt, poses, *scale)?;
             write_facs(lua, face_controls, tracks)?;
         }
     } else {
         let mut contributions = Vec::new();
         let mut pose = Vec::new();
-        for (joints, face_controls, tracks) in rigs {
+        for (joints, face_controls, tracks, scale) in rigs {
             let native = keyframes_only(&tracks);
             if let Some(worker) = worker_poses.as_mut().filter(|_| native) {
-                write_transforms(lua, dt, worker.next().expect("keyframe pose in rig order"))?;
+                write_transforms(lua, dt, worker.next().expect("keyframe pose in rig order"), scale)?;
                 write_facs(lua, &face_controls, &tracks)?;
                 continue;
             }
@@ -1906,12 +1930,12 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
                     if native {
                         pose.push((joint.instance, cf));
                     } else {
-                        write_transforms(lua, dt, [(joint.instance, cf)])?;
+                        write_transforms(lua, dt, [(joint.instance, cf)], scale)?;
                     }
                 }
             }
             if native {
-                write_transforms(lua, dt, pose.drain(..))?;
+                write_transforms(lua, dt, pose.drain(..), scale)?;
             }
             write_facs(lua, &face_controls, &tracks)?;
         }

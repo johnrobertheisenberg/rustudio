@@ -135,9 +135,23 @@ pub enum Reader {
     StepPhysicsJoints = 26,
     /// Property writes observed by the StyleSheet applier (`gui_input.rs`).
     StyleProps = 27,
+    /// The BasePart lists of models scripts move or measure (PivotTo,
+    /// GetBoundingBox: crates/rustudio-engine/src/runtime.rs `model_parts`).
+    ModelParts = 28,
 }
 
-const JOURNAL_READERS: usize = Reader::StyleProps as usize + 1;
+const JOURNAL_READERS: usize = Reader::ModelParts as usize + 1;
+
+/// Readers that keep only the marks they use in lists of their own
+/// (`Journal::filtered`): their slot there.
+fn filtered_slot(reader: Reader) -> Option<usize> {
+    match reader {
+        Reader::Query => Some(0),
+        Reader::Tags => Some(1),
+        Reader::ModelParts => Some(2),
+        _ => None,
+    }
+}
 
 /// What a reader gets back: everything changed (rebuild), or the new marks.
 pub enum Marks {
@@ -150,10 +164,15 @@ struct Journal {
     /// Sequence number of `marks[0]`.
     base: u64,
     marks: Vec<Mark>,
-    /// Spatial queries can be idle through many unrelated UI or script
-    /// changes. Retain only marks the query cache consumes until its next
-    /// read. None means its next read must rebuild.
-    query: Option<Vec<Mark>>,
+    /// Readers that can be idle through many unrelated changes (a frame of
+    /// animation writes is thousands of marks) retain only the marks they
+    /// consume until their next read, so they don't fall behind the
+    /// general journal and rebuild: spatial queries (`Reader::Query`:
+    /// tree, CFrame, Size, CanCollide, CanQuery, SmoothGrid and Shape
+    /// marks), CollectionService's tag index (`Reader::Tags`: tree and
+    /// Tags marks) and model part lists (`Reader::ModelParts`: tree marks).
+    /// By `filtered_slot`; None means the next read must rebuild.
+    filtered: [Option<Vec<Mark>>; 3],
     /// Selector inputs can outlive the general journal between GUI steps.
     styles: Option<Vec<Mark>>,
     /// Next sequence number each reader wants; None = hasn't read yet.
@@ -887,7 +906,7 @@ impl Document {
             journal: Journal {
                 base: 0,
                 marks: Vec::new(),
-                query: None,
+                filtered: [None, None, None],
                 styles: None,
                 read: [None; JOURNAL_READERS],
                 graph_pos: std::sync::atomic::AtomicU64::new(0),
@@ -929,7 +948,7 @@ impl Document {
 
     /// Everything may have changed: readers rebuild.
     pub fn mark_all(&mut self) {
-        self.journal.query = None;
+        self.journal.filtered = [None, None, None];
         self.journal.styles = None;
         self.style_revision += 1;
         self.reset_general_marks();
@@ -961,23 +980,31 @@ impl Document {
 
     fn push_mark(&mut self, m: Mark) {
         let j = &mut self.journal;
-        if let Some(query) = &mut j.query {
-            let relevant = match m {
-                Mark::Tree(_) => true,
-                Mark::Prop(_, name) => matches!(
-                    name.as_str(), "CFrame" | "Size" | "CanCollide" | "CanQuery" | "SmoothGrid" | "Shape"
-                ),
+        if j.filtered.iter().any(Option::is_some) {
+            // Which filtered readers keep it (by slot, see `filtered_slot`).
+            let keeps = match m {
+                Mark::Tree(_) => [true; 3],
+                Mark::Prop(_, name) => {
+                    let s = name.as_str();
+                    [
+                        matches!(s, "CFrame" | "Size" | "CanCollide" | "CanQuery" | "SmoothGrid" | "Shape"),
+                        s == "Tags",
+                        false,
+                    ]
+                }
             };
-            if relevant {
-                if query.len() >= mech::JOURNAL_READER_LAG {
-                    j.query = None;
-                } else {
-                    query.push(m);
+            for (list, keep) in j.filtered.iter_mut().zip(keeps) {
+                if let (Some(marks), true) = (list.as_mut(), keep) {
+                    if marks.len() >= mech::JOURNAL_READER_LAG {
+                        *list = None;
+                    } else {
+                        marks.push(m);
+                    }
                 }
             }
         }
         if j.marks.len() >= mech::JOURNAL_LIMIT {
-            // General readers rebuild. Spatial queries still have their
+            // General readers rebuild. Filtered readers still have their
             // relevant marks, including the one that overflowed this list.
             self.reset_general_marks();
             return;
@@ -988,14 +1015,13 @@ impl Document {
     /// The marks `reader` hasn't seen yet (All on its first call, or when it
     /// fell too far behind). Marks every reader has seen are dropped.
     pub fn marks_for(&mut self, reader: Reader) -> Marks {
+        if let Some(slot) = filtered_slot(reader) {
+            return self.journal.filtered[slot].replace(Vec::new()).map_or(Marks::All, Marks::Some);
+        }
         let j = &mut self.journal;
-        let out = if reader == Reader::Query {
-            j.query.replace(Vec::new()).map_or(Marks::All, Marks::Some)
-        } else {
-            match j.read[reader as usize] {
-                Some(pos) if pos >= j.base => Marks::Some(j.marks[(pos - j.base) as usize..].to_vec()),
-                _ => Marks::All,
-            }
+        let out = match j.read[reader as usize] {
+            Some(pos) if pos >= j.base => Marks::Some(j.marks[(pos - j.base) as usize..].to_vec()),
+            _ => Marks::All,
         };
         self.advance_mark_reader(reader);
         out
@@ -1004,32 +1030,32 @@ impl Document {
     /// Visits every mark `reader` hasn't seen yet without cloning the journal
     /// slice. Returns `false` when `reader` must rebuild from scratch (`Marks::All`).
     pub fn visit_marks_for(&mut self, reader: Reader, mut visit: impl FnMut(&Mark)) -> bool {
+        if let Some(slot) = filtered_slot(reader) {
+            let list = &mut self.journal.filtered[slot];
+            return match list.as_mut() {
+                Some(q) => {
+                    for m in q.iter() {
+                        visit(m);
+                    }
+                    q.clear();
+                    true
+                }
+                None => {
+                    *list = Some(Vec::new());
+                    false
+                }
+            };
+        }
         let ok = {
             let j = &mut self.journal;
-            if reader == Reader::Query {
-                match j.query.as_mut() {
-                    Some(q) => {
-                        for m in q.iter() {
-                            visit(m);
-                        }
-                        q.clear();
-                        true
+            match j.read[reader as usize] {
+                Some(pos) if pos >= j.base => {
+                    for m in &j.marks[(pos - j.base) as usize..] {
+                        visit(m);
                     }
-                    None => {
-                        j.query = Some(Vec::new());
-                        false
-                    }
+                    true
                 }
-            } else {
-                match j.read[reader as usize] {
-                    Some(pos) if pos >= j.base => {
-                        for m in &j.marks[(pos - j.base) as usize..] {
-                            visit(m);
-                        }
-                        true
-                    }
-                    _ => false,
-                }
+                _ => false,
             }
         };
         self.advance_mark_reader(reader);
@@ -1038,8 +1064,9 @@ impl Document {
 
     /// Advance past changes already known to a reader, such as its own writes.
     pub fn discard_marks_for(&mut self, reader: Reader) {
-        if reader == Reader::Query {
-            self.journal.query.get_or_insert_with(Vec::new).clear();
+        if let Some(slot) = filtered_slot(reader) {
+            self.journal.filtered[slot].get_or_insert_with(Vec::new).clear();
+            return;
         }
         self.advance_mark_reader(reader);
     }
@@ -1297,7 +1324,10 @@ impl Document {
             .ok_or("unsupported file type (use .rbxl, .rbxlx, .rbxm or .rbxmx)")?;
         let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         crate::load_trace::mark(&format!("place read ({:.1} MB)", bytes.len() as f64 / 1e6));
-        let dom = Self::decode(&bytes)?;
+        let mut dom = Self::decode(&bytes)?;
+        if kind == DocKind::Place {
+            Self::merge_duplicate_services(&mut dom);
+        }
         crate::load_trace::mark("place parsed");
         let title = path
             .file_name()
@@ -1320,9 +1350,85 @@ impl Document {
     }
 
     pub fn from_place_bytes(bytes: &[u8], title: String) -> Result<Self, String> {
-        let mut doc = Self::from_dom(Self::decode(bytes)?, DocKind::Place, None, title);
+        let mut dom = Self::decode(bytes)?;
+        Self::merge_duplicate_services(&mut dom);
+        let mut doc = Self::from_dom(dom, DocKind::Place, None, title);
         doc.ensure_services();
         Ok(doc)
+    }
+
+    /// A place file can list one service twice (a place saved with two
+    /// ReplicatedFirst, one holding Packages/Src/net and the other Assets).
+    /// Studio loads it as one service: when it reads a place into the
+    /// DataModel, each service-marked instance is made by
+    /// `DataModel->createChild(class)`, and `ServiceProvider::createChild`
+    /// returns the service already there [verified: Studio 0.748
+    /// `ServiceProvider::createChild` @0x102ae3de2 calls
+    /// `findServiceByClassName` @0x102ae38f6 and returns its result; the
+    /// binary reader `deserializeImplNoexcept` @0x10492a607 calls it, vtable
+    /// slot 0x170, for an INST chunk flagged service whose instance marker
+    /// is set, when the load root is a ServiceProvider (@0x10492a344); the
+    /// XML reader `SerializerPugi::readChildren` @0x104955022 calls it for
+    /// every `<Item>` under the DataModel]. So both copies are the same
+    /// object: the children of each are parented to it, and the properties
+    /// of each are read onto it in file order, the later copy's value
+    /// winning for every property it has (Name, Attributes and Tags too,
+    /// each replaced whole: an estimate, as their setters were not read);
+    /// a Ref to either copy is a Ref to it. Models inserted at run time
+    /// don't merge (`loadInstances` has no root, so the reader takes the
+    /// creator path, @0x10492a32e).
+    ///
+    /// rbx_binary doesn't keep the per-instance service markers, so a
+    /// direct child of the DataModel whose class is a service stands for a
+    /// marked one (an estimate; the place file that showed this marks both
+    /// copies: its Lighting and ReplicatedFirst INST chunks carry markers
+    /// [1, 1]). Returns how many copies were merged away.
+    pub fn merge_duplicate_services(dom: &mut WeakDom) -> usize {
+        let root = dom.root_ref();
+        let mut first: rustc_hash::FxHashMap<Ustr, Ref> = Default::default();
+        let mut merged: rustc_hash::FxHashMap<Ref, Ref> = Default::default();
+        for kid in dom.root().children().to_vec() {
+            let Some(class) = dom.get_by_ref(kid).map(|i| i.class) else { continue };
+            if !is_service(&class) {
+                continue;
+            }
+            let Some(&keep) = first.get(&class) else {
+                first.insert(class, kid);
+                continue;
+            };
+            for child in dom.detach_children(kid) {
+                dom.transfer_within(child, keep);
+            }
+            let dup = dom.get_by_ref_mut(kid).expect("listed child");
+            let props = std::mem::take(&mut dup.properties);
+            let name = std::mem::take(&mut dup.name);
+            let kept = dom.get_by_ref_mut(keep).expect("listed child");
+            kept.name = name;
+            for (k, v) in props {
+                kept.properties.insert(k, v);
+            }
+            dom.destroy(kid);
+            merged.insert(kid, keep);
+        }
+        if merged.is_empty() {
+            return 0;
+        }
+        let mut refs = Vec::new();
+        for inst in dom.descendants_of(root) {
+            for (k, v) in &inst.properties {
+                if let Variant::Ref(r) = v {
+                    if let Some(&keep) = merged.get(r) {
+                        refs.push((inst.referent(), *k, keep));
+                    }
+                }
+            }
+        }
+        for (inst, k, keep) in refs {
+            if let Some(i) = dom.get_by_ref_mut(inst) {
+                i.properties.insert(k, Variant::Ref(keep));
+            }
+        }
+        merged.len()
     }
 
     /// Every Roblox DataModel has these services, whatever the file lists
@@ -2468,6 +2574,28 @@ mod tests {
     }
 
     #[test]
+    fn idle_tag_and_model_readers_keep_their_marks_through_journal_churn() {
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        assert!(!doc.visit_marks_for(Reader::Tags, |_| {}));
+        assert!(matches!(doc.marks_for(Reader::ModelParts), Marks::All));
+        let _ = doc.marks_for(Reader::Physics);
+        doc.mark_prop(root, ustr("Tags"));
+        doc.mark_tree(root);
+        for _ in 0..=mech::JOURNAL_READER_LAG {
+            doc.mark_prop(root, ustr("CFrame"));
+        }
+        let _ = doc.marks_for(Reader::Physics);
+        let mut tags = Vec::new();
+        assert!(doc.visit_marks_for(Reader::Tags, |m| tags.push(*m)));
+        assert_eq!(tags, [Mark::Prop(root, ustr("Tags")), Mark::Tree(root)]);
+        assert!(matches!(doc.marks_for(Reader::ModelParts), Marks::Some(m) if m == [Mark::Tree(root)]));
+        doc.mark_all();
+        assert!(!doc.visit_marks_for(Reader::Tags, |_| {}));
+        assert!(matches!(doc.marks_for(Reader::ModelParts), Marks::All));
+    }
+
+    #[test]
     fn visit_marks_for_matches_marks_for() {
         let mut doc = Document::new_place();
         let root = doc.dom.root_ref();
@@ -2949,6 +3077,71 @@ mod tests {
         let xml = d.encode_all(true).unwrap();
         let back = Document::from_place_bytes(&xml, "t".into()).unwrap();
         assert_eq!(back.count_class("BasePart"), d.count_class("BasePart"));
+    }
+
+    #[test]
+    fn duplicate_services_load_as_one() {
+        let mut root = InstanceBuilder::new("DataModel");
+        let rf2 = InstanceBuilder::new("ReplicatedFirst")
+            .with_name("ReplicatedFirst")
+            .with_child(InstanceBuilder::new("Folder").with_name("B"));
+        let rf2_ref = rf2.referent();
+        root.add_child(
+            InstanceBuilder::new("ReplicatedFirst")
+                .with_name("ReplicatedFirst")
+                .with_child(InstanceBuilder::new("Folder").with_name("A")),
+        );
+        root.add_child(
+            InstanceBuilder::new("Lighting")
+                .with_name("Lighting")
+                .with_property("Brightness", 1.0f32)
+                .with_property("ClockTime", 10.0f32)
+                .with_child(InstanceBuilder::new("Sky").with_name("Sky")),
+        );
+        root.add_child(rf2);
+        root.add_child(
+            InstanceBuilder::new("Lighting")
+                .with_name("Lighting")
+                .with_property("Brightness", 3.0f32)
+                .with_child(InstanceBuilder::new("Atmosphere").with_name("Atmosphere")),
+        );
+        root.add_child(
+            InstanceBuilder::new("Workspace")
+                .with_name("Workspace")
+                .with_child(InstanceBuilder::new("ObjectValue").with_name("V").with_property("Value", rf2_ref)),
+        );
+        let dom = WeakDom::new(root);
+        let kids = dom.root().children().to_vec();
+        let mut bin = Vec::new();
+        rbx_binary::to_writer(&mut bin, &dom, &kids).unwrap();
+        let mut xml = Vec::new();
+        rbx_xml::to_writer_default(&mut xml, &dom, &kids).unwrap();
+        for (bytes, is_xml) in [(bin, false), (xml, true)] {
+            let d = Document::from_place_bytes(&bytes, "t".into()).unwrap();
+            let root = d.dom.root_ref();
+            let of = |class: &str| -> Vec<Ref> {
+                d.dom.root().children().iter().copied().filter(|c| d.dom.get_by_ref(*c).unwrap().class == class).collect()
+            };
+            let names = |r: Ref| -> Vec<String> {
+                d.dom.get_by_ref(r).unwrap().children().iter().map(|c| d.dom.get_by_ref(*c).unwrap().name.clone()).collect()
+            };
+            let rf = of("ReplicatedFirst");
+            let lighting = of("Lighting");
+            assert_eq!((rf.len(), lighting.len()), (1, 1), "xml {is_xml}");
+            assert_eq!(names(rf[0]), ["A", "B"], "xml {is_xml}");
+            assert_eq!(names(lighting[0]), ["Sky", "Atmosphere"], "xml {is_xml}");
+            // The later copy's value wins.
+            assert_eq!(d.prop(lighting[0], "Brightness"), Some(Variant::Float32(3.0)), "xml {is_xml}");
+            if is_xml {
+                // A property only the first copy has stays (rbx_binary writes
+                // every property of a class for every instance, so only XML
+                // can leave one out).
+                assert_eq!(d.prop(lighting[0], "ClockTime"), Some(Variant::Float32(10.0)));
+            }
+            // A Ref to the merged-away copy points at the one service.
+            let v = d.find_named(root, "V").unwrap();
+            assert_eq!(d.prop(v, "Value"), Some(Variant::Ref(rf[0])), "xml {is_xml}");
+        }
     }
 }
 

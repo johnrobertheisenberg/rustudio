@@ -140,7 +140,8 @@ parry3d = { path = "vendor/parry3d" }
 # its 8 most recent entries in front of the map (types/app_data.rs).
 mlua = { path = "vendor/mlua" }
 # egui 0.36.2 patched (text_selection/, scroll_area.rs): double/
-# triple click select on the press, not the release, like Studio.
+# triple click select on the press, not the release, like Studio. Its
+# widget_text.rs fills epaint's TextFormat::outline (below).
 egui = { path = "vendor/egui" }
 # egui-wgpu 0.36.2 + a Mailbox request that falls back to Fifo when the
 # surface lists no mailbox (src/winit.rs, marked rustudio): the editor's
@@ -150,7 +151,9 @@ egui-wgpu = { path = "vendor/egui-wgpu" }
 # trial sizes are laid out without rasterizing their glyphs. Rasterizing was
 # ~94% of each trial on a game's ~1,000 TextScaled signs, so the per-frame text
 # budget ran a handful of trials and the signs stayed unfitted for the whole
-# session, their GUIs walked again every frame (round 3).
+# session, their GUIs walked again every frame (round 3). And
+# TextFormat::outline (text/font.rs, text_layout.rs, marked rustudio): each
+# glyph's outline stroked instead of filled, a text UIStroke (gui_walk.rs).
 epaint = { path = "vendor/epaint" }
 # egui_dock 0.21.1 + a pop-out button next to each tab's close × (TabViewer::
 # show_pop_out_button / on_pop_out, marked rustudio): src/panels.rs.

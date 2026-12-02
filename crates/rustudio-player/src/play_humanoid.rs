@@ -305,8 +305,8 @@ impl Game {
         pose.extend(self.tool_pose(&pose));
         let client_tool = self.client_tool_pose(&pose);
         if let Some(s) = self.play.as_mut() {
+            s.write_client_pose(&pose);
             if let Some(cdoc) = s.other_doc.as_mut() {
-                rig::write_pose(cdoc, &pose, Some(&s.map.s2c));
                 rig::write_pose(cdoc, &client_tool, None);
             }
         }
@@ -385,6 +385,171 @@ impl Game {
         next
     }
 
+    /// Whether the character's owner has it in its Workspace: its own copy
+    /// (the client's, when there is one) is a descendant of its Workspace.
+    /// Roblox simulates only Workspace's parts [documented: the Workspace
+    /// class reference], so a character a LocalScript moves elsewhere
+    /// neither moves nor falls, and its owner sends nothing of it. A game
+    /// parks its dead player's character in ReplicatedStorage at the
+    /// origin until the next round's respawn brings it back [verified:
+    /// its CharacterController and a probe]; stepped
+    /// there, it fell below FallenPartsDestroyHeight and died for good, and
+    /// every later round was lost at its start.
+    pub(super) fn owner_has_character(&self, model: Ref) -> bool {
+        let client = self.play.as_ref().and_then(|s| s.other_doc.as_ref().zip(s.map.s2c.get(&model).copied()));
+        let (doc, mut at) = client.unwrap_or((&self.doc, model));
+        let Some(workspace) = doc.workspace() else { return true };
+        while let Some(i) = doc.dom.get_by_ref(at) {
+            if at == workspace {
+                return true;
+            }
+            at = i.parent();
+        }
+        false
+    }
+
+    /// Whether the character's root is Anchored, or (`joints`) rigidly joined
+    /// to an Anchored part, read where the character is simulated: the owning
+    /// client's copy when it has one. Studio 0.747 (a playtest, execute_luau on
+    /// both sides): with the server's HumanoidRootPart Anchored and the client
+    /// setting its own copy's Anchored = false, a client PivotTo 20 studs up fell
+    /// back to the floor on the client while the server's copy stayed anchored.
+    /// A game with its own character replication anchors the root on the server
+    /// and unanchors it on the client that way; read on the server as well, the
+    /// body never moved again. A server anchor reaches the client's copy by
+    /// replication, a frame later here: in the frame the server anchors the
+    /// root, its own value holds the body (Studio 0.747: a server PivotTo of an
+    /// Anchored root stays where it was put, `anchored_root_holds_the_character`).
+    fn root_anchored(doc: &Document, s: &PlaySession, root: Ref, joints: bool) -> bool {
+        let anchored = |d: &Document, r: Ref| {
+            matches!(d.prop(r, "Anchored"), Some(Variant::Bool(true)))
+                || (joints && rustudio_engine::runtime::domains::world::part::with_graph(d, |g| g.grounded(d, r)))
+        };
+        match s.map.s2c.get(&root).copied().zip(s.other_doc.as_ref()).filter(|(c, cd)| cd.exists(*c)) {
+            Some((c, cd)) => {
+                anchored(cd, c) || (s.character.as_ref().is_some_and(|ch| ch.server_anchor_fresh) && anchored(doc, root))
+            }
+            None => anchored(doc, root),
+        }
+    }
+
+    /// Parts of the player's character that its client has joined into an
+    /// assembly of its own, rooted at an Anchored part only the client has (a
+    /// game's first-person view model under the Camera, re-pointing the held
+    /// Tool's Motor6D from the character's Torso to its own Torso): the
+    /// client's joints place them, outward from that root, and the body's pose
+    /// no longer reaches their client copies (`write_client_pose`). The owning
+    /// client steps its character with its own DataModel, so its joints decide
+    /// its assemblies there (Studio 0.747 playtest, client side: a part under
+    /// the Camera, Motor6D'd to a part welded to the character's
+    /// HumanoidRootPart, joined the character's assembly, root
+    /// HumanoidRootPart; an unanchored part under the Camera is simulated).
+    /// Written after the body's pose, the view model's tool stood at the
+    /// character's Torso. The server's copies keep the server's joints.
+    pub(super) fn pose_client_rejoined(&mut self) {
+        use rustudio_engine::ltypes::{cf_inv, cf_mul};
+        let Some(s) = self.play.as_mut() else { return };
+        let Some(ch) = s.character.as_mut() else { return };
+        let (Some(cd), Some(root_c)) = (s.other_doc.as_mut(), s.map.s2c.get(&ch.rig.root).copied()) else {
+            ch.client_rejoined.clear();
+            return;
+        };
+        if self.doc.dom.get_by_ref(ch.model).is_none() || cd.dom.get_by_ref(root_c).is_none() {
+            ch.client_rejoined.clear();
+            return;
+        }
+        let parts: Vec<(Ref, Ref)> = self
+            .doc
+            .dom
+            .descendants_of(ch.model)
+            .filter(|i| doc::is_a(&i.class, "BasePart"))
+            .filter_map(|i| s.map.s2c.get(&i.referent()).map(|c| (i.referent(), *c)))
+            .collect();
+        let c2s = &s.map.c2s;
+        let cdr: &Document = cd;
+        let (rejoined, writes) = rustudio_engine::runtime::domains::world::part::with_graph(cdr, |g| {
+            let mut rejoined = HashSet::new();
+            let mut writes: Vec<(Ref, Xform)> = Vec::new();
+            let mut seen: HashSet<Ref> = HashSet::new();
+            let anchored = |r: Ref| matches!(cdr.prop(r, "Anchored"), Some(Variant::Bool(true)));
+            let cf = |r: Ref| rustudio_render::scene::xform_of(cdr, r);
+            let transform = rbx_dom_weak::ustr("Transform");
+            for &(_, cp) in &parts {
+                if seen.contains(&cp) {
+                    continue;
+                }
+                let members: HashSet<Ref> = g.assembly(cp).into_iter().collect();
+                seen.extend(members.iter().copied());
+                if members.contains(&root_c) || !g.grounded(cdr, cp) {
+                    continue;
+                }
+                let anchor = g.root(cdr, cp);
+                if c2s.contains_key(&anchor) || !anchored(anchor) {
+                    continue;
+                }
+                let Some(at) = cf(anchor) else { continue };
+                rejoined.extend(parts.iter().filter(|(_, c)| members.contains(c)).map(|(sr, _)| *sr));
+                // Part1 = Part0 · C0 · Transform · C1⁻¹ (client_joints.rs); a
+                // WeldConstraint keeps the offset its parts have.
+                let mut placed: HashMap<Ref, Xform> = HashMap::from([(anchor, at)]);
+                let mut queue = std::collections::VecDeque::from([anchor]);
+                while let Some(p) = queue.pop_front() {
+                    let pa = placed[&p];
+                    for j in g.joints_of(p) {
+                        let Some(ji) = cdr.dom.get_by_ref(j) else { continue };
+                        if !rustudio_core::body::is_rigid_joint(&ji.class) || !rustudio_core::body::joint_enabled(cdr, j) {
+                            continue;
+                        }
+                        let Some((a, b)) = rustudio_core::body::joint_parts(cdr, j) else { continue };
+                        let other = if a == p { b } else if b == p { a } else { continue };
+                        if placed.contains_key(&other) || !members.contains(&other) || anchored(other) {
+                            continue;
+                        }
+                        let framed = (ji.class != "WeldConstraint" && ji.class != "RigidConstraint")
+                            .then(|| rustudio_core::body::joint_frames_for(cdr, ji))
+                            .flatten();
+                        let xf = match framed {
+                            Some((p0, _, c0, c1)) => {
+                                let t = match ji.properties.get(&transform) {
+                                    Some(Variant::CFrame(c)) => Xform::from_cframe(c),
+                                    _ => Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
+                                };
+                                let c0t = cf_mul(&c0, &t);
+                                if p0 == p {
+                                    cf_mul(&cf_mul(&pa, &c0t), &cf_inv(&c1))
+                                } else {
+                                    cf_mul(&cf_mul(&pa, &c1), &cf_inv(&c0t))
+                                }
+                            }
+                            None => {
+                                let (Some(now_p), Some(now_o)) = (cf(p), cf(other)) else { continue };
+                                cf_mul(&pa, &cf_mul(&cf_inv(&now_p), &now_o))
+                            }
+                        };
+                        placed.insert(other, xf);
+                        queue.push_back(other);
+                    }
+                }
+                placed.remove(&anchor);
+                writes.extend(placed);
+            }
+            (rejoined, writes)
+        });
+        let key = rbx_dom_weak::ustr("CFrame");
+        for (r, xf) in writes {
+            let same = rustudio_render::scene::xform_of(cd, r)
+                .is_some_and(|o| (o.pos - xf.pos).length() < 1e-4 && o.rot.abs_diff_eq(xf.rot, 1e-5));
+            if same {
+                continue;
+            }
+            if let Some(inst) = cd.dom.get_by_ref_mut(r) {
+                inst.properties.insert(key, Variant::CFrame(xf.to_cframe()));
+            }
+            cd.mark_prop(r, key);
+        }
+        ch.client_rejoined = rejoined;
+    }
+
     /// stepHumanoid: the body, the sensors, the
     /// timers, the transition table and the state's update.
     pub(super) fn hum_pre(&mut self, dt: f32) -> HumFrameOut {
@@ -404,6 +569,15 @@ impl Game {
         if [model, root, humanoid].iter().any(|r| self.doc.dom.get_by_ref(*r).is_none()) {
             return out;
         }
+        // Its owner moved its own copy out of its Workspace: the body holds
+        // where it was and nothing of it is stepped (`owner_has_character`).
+        if !self.owner_has_character(model) {
+            if let Some(s) = self.play.as_mut() {
+                let at = s.character.as_ref().and_then(|c| c.last_root);
+                s.physics.anchor_humanoid(model, at);
+            }
+            return out;
+        }
         out.humanoid = humanoid;
         {
             let _scope = rustudio_core::bench::scope("hum_body_refresh");
@@ -414,21 +588,21 @@ impl Game {
         {
             let s = self.play.as_mut().expect("playing");
             let script_root = Self::hum_written_root(&self.doc, s);
+            // An Anchored root or a root rigidly welded to an Anchored part (e.g.
+            // Motor6D to a moving anchored craft) holds the body where its root
+            // is; seated characters use seat_humanoid.
+            let server_anchored = matches!(self.doc.prop(root, "Anchored"), Some(Variant::Bool(true)));
+            if let Some(ch) = s.character.as_mut() {
+                ch.server_anchor_fresh = server_anchored && !ch.server_anchored;
+                ch.server_anchored = server_anchored;
+            }
+            let unseated = s.character.as_ref().is_some_and(|c| c.seat.is_none());
+            let held = Self::root_anchored(&self.doc, s, root, unseated);
             let ch = s.character.as_mut().expect("character");
             if let Some(xf) = script_root {
                 s.physics.teleport_humanoid(model, &xf);
                 ch.last_root = Some(xf);
             }
-            // An Anchored root (either side) or a root rigidly welded to an
-            // Anchored part (e.g. Motor6D to a moving anchored craft) holds the
-            // body where its root is; seated characters use seat_humanoid.
-            let unseated = ch.seat.is_none();
-            let anchored = |d: &doc::Document, r: Ref| {
-                matches!(d.prop(r, "Anchored"), Some(Variant::Bool(true)))
-                    || (unseated && rustudio_engine::runtime::domains::world::part::with_graph(d, |g| g.grounded(d, r)))
-            };
-            let held = anchored(&self.doc, root)
-                || s.map.s2c.get(&root).is_some_and(|c| s.other_doc.as_ref().is_some_and(|cd| anchored(cd, *c)));
             let at = if held {
                 rustudio_render::scene::xform_of(&self.doc, root).or(ch.last_root)
             } else {
@@ -551,11 +725,10 @@ impl Game {
         // part's face is climbed from a root centre up to 1.1994 studs away
         // (1.2 × scale 1), a TrussPart from 1.8001 (the broad query).
         let head_y = rustudio_render::scene::f32_of(self.doc.prop(model, "Scale")).unwrap_or(1.0);
-        let anchored = matches!(self.doc.prop(root, "Anchored"), Some(Variant::Bool(true)))
-            || (!seated_state
-                && !had_seat
-                && seat_root.is_none()
-                && rustudio_engine::runtime::domains::world::part::with_graph(&self.doc, |g| g.grounded(&self.doc, root)));
+        let anchored = self
+            .play
+            .as_ref()
+            .is_some_and(|s| Self::root_anchored(&self.doc, s, root, !seated_state && !had_seat && seat_root.is_none()));
         let hip_height = self.owned_humanoid_f32(humanoid, "HipHeight", 0.0);
         let legs = if rig_type == RigType::R6 { self.owned_r6_legs(model) } else { 0.0 };
         let s = self.play.as_mut().expect("playing");
@@ -975,6 +1148,10 @@ impl Game {
     /// After the world steps: the body's pose written to both DataModels,
     /// FloorMaterial, the Running / Climbing / Swimming speed events.
     pub(super) fn hum_post(&mut self, out: &mut HumFrameOut) {
+        let Some(model) = self.play.as_ref().and_then(|s| s.character.as_ref()).map(|c| c.model) else { return };
+        if !self.owner_has_character(model) {
+            return;
+        }
         let Some(s) = self.play.as_mut() else { return };
         let Some(ch) = s.character.as_mut() else { return };
         let model = ch.model;
@@ -1025,8 +1202,8 @@ impl Game {
         pose.extend(self.tool_pose(&pose));
         let client_tool = self.client_tool_pose(&pose);
         if let Some(s) = self.play.as_mut() {
+            s.write_client_pose(&pose);
             if let Some(cdoc) = s.other_doc.as_mut() {
-                rig::write_pose(cdoc, &pose, Some(&s.map.s2c));
                 rig::write_pose(cdoc, &client_tool, None);
             }
         }
@@ -1058,6 +1235,21 @@ impl Game {
     }
 }
 
+impl PlaySession {
+    /// The body's pose (server refs) onto the client's copies, but for the parts
+    /// the client has joined into an assembly of its own (`pose_client_rejoined`).
+    pub(super) fn write_client_pose(&mut self, pose: &[(Ref, Xform)]) {
+        let Some(cd) = self.other_doc.as_mut() else { return };
+        match self.character.as_ref().filter(|c| !c.client_rejoined.is_empty()) {
+            Some(c) => {
+                let kept: Vec<(Ref, Xform)> = pose.iter().filter(|(r, _)| !c.client_rejoined.contains(r)).copied().collect();
+                rig::write_pose(cd, &kept, Some(&self.map.s2c));
+            }
+            None => rig::write_pose(cd, pose, Some(&self.map.s2c)),
+        }
+    }
+}
+
 #[cfg(test)]
 mod anchored_root_tests {
     use crate::game::Game;
@@ -1070,7 +1262,7 @@ mod anchored_root_tests {
     #[test]
     fn anchored_root_holds_the_character() {
         let mut game = Game::new(None);
-        game.start_play(RunMode::Play, &mut (), false, None);
+        game.start_play_joined();
         assert!(game.is_playing());
         let ctx = egui::Context::default();
         let tick = |game: &mut Game, n: usize| {
@@ -1112,6 +1304,152 @@ mod anchored_root_tests {
         );
     }
 
+    /// Studio 0.747 (a playtest, execute_luau on both sides): with the server's
+    /// HumanoidRootPart Anchored, the owning client setting its own copy's
+    /// Anchored = false and moving it 20 studs up sees it fall back to the
+    /// floor; the server's copy stays anchored. The body used to be held by
+    /// the server's Anchored, so such a character never moved.
+    #[test]
+    fn a_root_the_client_unanchors_moves_though_the_server_anchored_it() {
+        let mut game = Game::new(None);
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        let tick = |game: &mut Game, n: usize| {
+            for _ in 0..n {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+        };
+        tick(&mut game, 30);
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local plr = game:GetService("Players"):GetPlayers()[1]
+                if not plr.Character then plr:LoadCharacter() end
+            "#),
+            None
+        );
+        tick(&mut game, 120);
+        assert_eq!(
+            game.run_luau(Side::Server, "game:GetService('Players'):GetPlayers()[1].Character.HumanoidRootPart.Anchored = true"),
+            None
+        );
+        tick(&mut game, 10);
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local ch = game:GetService("Players").LocalPlayer.Character
+                local root = ch.HumanoidRootPart
+                assert(root.Anchored, "the server's anchor did not reach the client")
+                root.Anchored = false
+                ch:PivotTo(ch:GetPivot() + Vector3.new(0, 20, 0))
+                _G.unanch = { root = root }
+            "#),
+            None
+        );
+        // (Sampled while it falls: a body held at the server's copy, on the
+        // floor, would also end up below where the PivotTo put it.)
+        tick(&mut game, 5);
+        assert_eq!(game.run_luau(Side::Client, "_G.unanch.y1 = _G.unanch.root.Position.Y"), None);
+        tick(&mut game, 15);
+        assert_eq!(
+            game.run_luau(Side::Client, "local a = _G.unanch; assert(a.root.Position.Y < a.y1 - 3, 'held at ' .. a.root.Position.Y .. ' from ' .. a.y1)"),
+            None
+        );
+    }
+
+    /// A first-person view model: the client builds an anchored model under
+    /// the Camera and re-points the Motor6D holding a part of its character
+    /// (a held tool's handle, joined to the Torso on the server) to the view
+    /// model's Torso. On the client the part is in the view model's assembly
+    /// and follows it (Studio 0.747 playtest, client side: the client's joints
+    /// decide a part's assembly; `pose_client_rejoined`). The body's pose used
+    /// to be written over it, so it stood at the character's torso.
+    #[test]
+    fn a_part_the_client_joins_to_its_view_model_follows_it() {
+        let mut game = Game::new(None);
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        let tick = |game: &mut Game, n: usize| {
+            for _ in 0..n {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+        };
+        tick(&mut game, 30);
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local plr = game:GetService("Players"):GetPlayers()[1]
+                if not plr.Character then plr:LoadCharacter() end
+            "#),
+            None
+        );
+        tick(&mut game, 120);
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local ch = game:GetService("Players"):GetPlayers()[1].Character
+                local torso = ch:FindFirstChild("UpperTorso") or ch.Torso
+                local h = Instance.new("Part")
+                h.Name = "ToolHandle"
+                h.Size = Vector3.new(0.5, 0.5, 0.5)
+                h.CanCollide = false
+                h.Massless = true
+                h.CFrame = torso.CFrame * CFrame.new(0, 0, -2)
+                local w = Instance.new("Motor6D")
+                w.Name = "ToolWeld"
+                w.Part0 = torso
+                w.Part1 = h
+                w.C0 = CFrame.new(0, 0, -2)
+                w.Parent = h
+                h.Parent = ch
+            "#),
+            None
+        );
+        tick(&mut game, 10);
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local ch = game:GetService("Players").LocalPlayer.Character
+                local vm = Instance.new("Model")
+                vm.Name = "Viewmodel"
+                local root = Instance.new("Part")
+                root.Name = "HumanoidRootPart"
+                root.Anchored = true
+                root.CanCollide = false
+                root.CFrame = CFrame.new(100, 50, 100)
+                root.Parent = vm
+                local torso = Instance.new("Part")
+                torso.Name = "Torso"
+                torso.CanCollide = false
+                torso.CFrame = root.CFrame
+                torso.Parent = vm
+                local j = Instance.new("Motor6D")
+                j.Name = "RootJoint"
+                j.Part0 = root
+                j.Part1 = torso
+                j.Parent = root
+                vm.PrimaryPart = root
+                vm.Parent = workspace.CurrentCamera
+                local h = ch:WaitForChild("ToolHandle")
+                h.ToolWeld.Part0 = torso
+                _G.vm = { model = vm, handle = h }
+            "#),
+            None
+        );
+        tick(&mut game, 5);
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local d = (_G.vm.handle.Position - Vector3.new(100, 50, 98)).Magnitude
+                assert(d < 1e-3, "handle at " .. tostring(_G.vm.handle.Position))
+                _G.vm.model:PivotTo(CFrame.new(200, 60, 100))
+            "#),
+            None
+        );
+        tick(&mut game, 3);
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local d = (_G.vm.handle.Position - Vector3.new(200, 60, 98)).Magnitude
+                assert(d < 1e-3, "handle at " .. tostring(_G.vm.handle.Position))
+            "#),
+            None
+        );
+    }
+
     /// A character can leave the DOM (a replicated delete)
     /// before the Player's next Character replaces it: Play keeps stepping.
     /// The controller used to walk the removed model and panicked the
@@ -1119,7 +1457,7 @@ mod anchored_root_tests {
     #[test]
     fn a_character_removed_from_the_dom_is_not_stepped() {
         let mut game = Game::new(None);
-        game.start_play(RunMode::Play, &mut (), false, None);
+        game.start_play_joined();
         let ctx = egui::Context::default();
         let tick = |game: &mut Game, n: usize| {
             for _ in 0..n {
@@ -1152,7 +1490,7 @@ mod anchored_root_tests {
     #[test]
     fn welded_to_anchored_part_holds_the_character() {
         let mut game = Game::new(None);
-        game.start_play(RunMode::Play, &mut (), false, None);
+        game.start_play_joined();
         let ctx = egui::Context::default();
         let tick = |game: &mut Game, n: usize| {
             for _ in 0..n {
@@ -1219,7 +1557,7 @@ mod anchored_root_tests {
     #[test]
     fn client_edits_to_replicated_character_vector_force_act() {
         let mut game = Game::new(None);
-        game.start_play(RunMode::Play, &mut (), false, None);
+        game.start_play_joined();
         let ctx = egui::Context::default();
         let tick = |game: &mut Game, n: usize| {
             for _ in 0..n {
@@ -1287,7 +1625,7 @@ mod presim_mover_tests {
     #[test]
     fn presimulation_mover_write_is_solved_that_frame() {
         let mut game = Game::new(None);
-        game.start_play(RunMode::Play, &mut (), false, None);
+        game.start_play_joined();
         assert!(game.is_playing());
         let ctx = egui::Context::default();
         let tick = |game: &mut Game, n: usize| {
@@ -1365,7 +1703,7 @@ mod script_moves_player_character_tests {
 
     fn playing() -> (Game, egui::Context) {
         let mut game = Game::new(None);
-        game.start_play(RunMode::Play, &mut (), false, None);
+        game.start_play_joined();
         assert!(game.is_playing());
         let ctx = egui::Context::default();
         (game, ctx)
@@ -1375,6 +1713,61 @@ mod script_moves_player_character_tests {
         for _ in 0..n {
             game.play_tick(ctx, 1.0 / 60.0, &mut (), true, false);
         }
+    }
+
+    /// A LocalScript that moves its own character out of Workspace (a game
+    /// parks a dead player's character in ReplicatedStorage until the
+    /// next round brings it back) takes it out of the simulation: it stays
+    /// where the script put it, below nothing, without falling past
+    /// FallenPartsDestroyHeight and dying. Back in Workspace it is stepped
+    /// again from where the script put it. It used to be stepped where it
+    /// was parked, fall, and die for good.
+    #[test]
+    fn a_character_its_client_parks_outside_workspace_is_not_stepped() {
+        let (mut game, ctx) = playing();
+        tick(&mut game, &ctx, 30);
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local plr = game:GetService("Players"):GetPlayers()[1]
+                if not plr.Character then plr:LoadCharacter() end
+            "#),
+            None
+        );
+        tick(&mut game, &ctx, 60);
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local ch = game:GetService("Players").LocalPlayer.Character
+                local parked = Instance.new("Folder")
+                parked.Name = "_DEAD_CHARACTERS"
+                parked.Parent = game:GetService("ReplicatedStorage")
+                ch.Parent = parked
+                ch:PivotTo(CFrame.new(0, -450, 0))
+            "#),
+            None
+        );
+        tick(&mut game, &ctx, 120);
+        let dead = |game: &Game| game.play.as_ref().and_then(|s| s.character.as_ref()).map(|c| c.dead);
+        assert_eq!(dead(&game), Some(false), "a parked character doesn't fall and die");
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local ch = game:GetService("ReplicatedStorage")._DEAD_CHARACTERS:FindFirstChildOfClass("Model")
+                local y = ch.HumanoidRootPart.Position.Y
+                assert(math.abs(y + 450) < 0.5, "parked root at y " .. y)
+                assert(ch.Humanoid.Health > 0, "health " .. ch.Humanoid.Health)
+                ch.Parent = workspace
+                ch:PivotTo(CFrame.new(0, 50, 0))
+            "#),
+            None
+        );
+        tick(&mut game, &ctx, 30);
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local y = game:GetService("Players").LocalPlayer.Character.HumanoidRootPart.Position.Y
+                assert(y < 49 and y > -400, "back in Workspace, root at y " .. y)
+            "#),
+            None
+        );
+        assert_eq!(dead(&game), Some(false));
     }
 
     /// Studio 0.748 (a test place): a server `HumanoidRootPart.CFrame =`
@@ -1466,7 +1859,7 @@ mod script_moves_player_character_tests {
     fn a_joint_a_script_moves_poses_its_limb() {
         let mut game = Game::new(None);
         game.play_rig = Some(rustudio_engine::rig::RigType::R15);
-        game.start_play(RunMode::Play, &mut (), false, None);
+        game.start_play_joined();
         let ctx = egui::Context::default();
         tick(&mut game, &ctx, 30);
         assert_eq!(
@@ -1520,7 +1913,7 @@ mod script_moves_player_character_tests {
     fn r6_legs_only_the_owning_client_has_hold_the_character_up() {
         let mut game = Game::new(None);
         game.play_rig = Some(rustudio_engine::rig::RigType::R6);
-        game.start_play(RunMode::Play, &mut (), false, None);
+        game.start_play_joined();
         let ctx = egui::Context::default();
         tick(&mut game, &ctx, 30);
         assert_eq!(
@@ -1626,7 +2019,7 @@ mod script_moves_player_character_tests {
         props.insert(ustr("StreamingMinRadius"), Variant::Int32(64));
         props.insert(ustr("StreamingTargetRadius"), Variant::Int32(128));
         props.insert(ustr("StreamOutBehavior"), Variant::Enum(Enum::from_u32(2)));
-        game.start_play(RunMode::Play, &mut (), false, None);
+        game.start_play_joined();
         let ctx = egui::Context::default();
         tick(&mut game, &ctx, 120);
         assert_eq!(game.run_luau(Side::Client, r#"

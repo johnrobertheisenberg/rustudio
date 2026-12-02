@@ -233,8 +233,8 @@ mod tests {
     /// PlayView.settings so toggling CameraYInverted On then Off (even after
     /// the 1 s `shown` window expires), changing MouseSensitivity, and
     /// changing MasterVolume all round-trip cleanly.
-    /// A threaded Play on a phone: scripts that start with Play see the
-    /// phone, not a desktop, even before the first frame.
+    /// A threaded Play on a phone: the client's scripts, starting when the
+    /// player joins (mech::PLAY_JOIN_DELAY_S), see the phone, not a desktop.
     #[test]
     fn threaded_play_starts_with_the_simulated_flags() {
         let mut game = Game::new(None);
@@ -253,6 +253,10 @@ mod tests {
         game.fixed_dt = Some(1.0 / 60.0);
         game.start_play_threaded(RunMode::Play, &mut (), false, None);
         assert!(game.has_play_worker());
+        let ctx = egui::Context::default();
+        for _ in 0..10 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
         let e = game.run_luau(Side::Client, "error('PREF[' .. tostring(_G.pref) .. ']', 0)").unwrap_or_default();
         assert!(e.contains("PREF[Touch]"), "{e}");
     }
@@ -544,7 +548,7 @@ struct Input {
     mouse_move_processed: bool,
     mouse_buttons: Vec<(u8, bool, bool)>,
     touch_input: Vec<(crate::touch::TouchEvent, bool)>,
-    wheel: f32,
+    wheel: Vec<f32>,
     wheel_processed: bool,
     menu_open: bool,
     menu_events: Vec<bool>,
@@ -627,7 +631,7 @@ impl Input {
             s.mouse_move_processed |= self.mouse_move_processed;
             p.uis_mouse.extend(self.mouse_buttons);
             p.touch_input.extend(self.touch_input);
-            s.wheel += self.wheel;
+            s.wheel.extend(self.wheel);
             s.wheel_processed |= self.wheel_processed;
             p.menu_open = self.menu_open;
             p.menu_events.extend(self.menu_events);

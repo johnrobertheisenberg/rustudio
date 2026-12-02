@@ -16,8 +16,8 @@ use crate::{
 };
 
 use super::{
-    ByteRangeExt as _, FontsImpl, Galley, Glyph, LayoutJob, LayoutSection, PlacedRow, Row,
-    RowVisuals, VariationCoords,
+    ByteRangeExt as _, FontsImpl, Galley, Glyph, GlyphOutline, LayoutJob, LayoutSection,
+    PlacedRow, Row, RowVisuals, VariationCoords,
     font::{Font, FontFace, ShapedGlyph},
 };
 
@@ -296,6 +296,8 @@ struct ShapingContext {
     prev_cluster: Option<u32>,
     bidi_level: u8,
     bidi_run: u32,
+    /// rustudio: the section's [`TextFormat::outline`].
+    outline: Option<GlyphOutline>,
 }
 
 impl ShapingContext {
@@ -486,6 +488,7 @@ fn layout_shaped_run(
                             glyph_id: glyph_info.id.unwrap_or(skrifa::GlyphId::NOTDEF),
                             h_pos: paragraph.cursor_x_px,
                             is_cjk: is_cjk(chr),
+                            outline: ctx.outline,
                         },
                     )
                 } else {
@@ -511,6 +514,7 @@ fn layout_shaped_run(
                             glyph_id,
                             h_pos: paragraph.cursor_x_px + x_offset_px,
                             is_cjk: is_cjk(chr),
+                            outline: ctx.outline,
                         },
                     )
                 } else {
@@ -641,6 +645,7 @@ fn layout_section(
         prev_cluster: None,
         bidi_level: 0,
         bidi_run: 0,
+        outline: format.outline,
     };
     let mut runs = Vec::new();
 
@@ -1057,6 +1062,7 @@ fn replace_last_glyph_with_overflow_character(
                             glyph_id: glyph_info.id.unwrap_or(skrifa::GlyphId::NOTDEF),
                             h_pos: overflow_glyph_x * pixels_per_point,
                             is_cjk: is_cjk(overflow_character),
+                            outline: section.format.outline,
                         },
                     )
                 })

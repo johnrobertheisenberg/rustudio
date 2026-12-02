@@ -1721,22 +1721,37 @@ impl Decoder {
                 }
             }
             // JoinDataItemV2 (Studio 0.748):
-            // u8 stage, u32 clen, u32 size, zstd, [if stage != 1: u32,
-            // varint count, count × (varint, varint)].
+            // u8 stage, u32 clen, u32 size, zstd, [if stage != 1: u32
+            // count of valid instances, varint count, count × (varint
+            // offset, varint size)]. The pairs are the chunk's invalid
+            // entries (`InvalidReplicationMetaData`): instances in the
+            // server's preserialized join cache that changed after it was
+            // built. The client steps over each one
+            // (`DeserializingJoinDataItemV2::readAnInstance`@0x1067f0c46
+            // compares the stream position with the next entry's offset and
+            // calls `NetworkStream::IgnoreBytes(size)`); the server sends the
+            // current state of what still replicates on its own. [verified:
+            // a recorded join: in every chunk the u32 is the record
+            // count less the pairs, each pair starts a record, and the pairs
+            // held a destroyed piece's subtree (its parts never sent) and
+            // Players that had left.]
             0x16 => {
                 let stage = c.u8()?;
                 let clen = c.u32()? as usize;
                 let size = c.u32()? as usize;
                 let d = unzstd(c.take(clen)?, size)?;
+                let mut invalid = Vec::new();
                 if stage != 1 {
                     c.u32()?;
                     let count = c.varint()? as usize;
                     if count > c.left() / 2 {
                         return Err(DecodeError::Incomplete);
                     }
+                    invalid.reserve(count);
                     for _ in 0..count {
-                        c.varint()?;
-                        c.varint()?;
+                        let offset = c.varint()? as usize;
+                        let size = c.varint()? as usize;
+                        invalid.push((offset, size));
                     }
                 }
                 if !self.began {
@@ -1747,8 +1762,14 @@ impl Decoder {
                     self.shared_strings(&d)?;
                 } else {
                     let mut buf = self.stage_buf.remove(&stage).unwrap_or_default();
+                    // (offsets are within this chunk's data)
+                    let lead = buf.len();
+                    for entry in &mut invalid {
+                        entry.0 += lead;
+                    }
+                    invalid.sort_unstable();
                     buf.extend_from_slice(&d);
-                    let r = self.records(&buf, None, ops);
+                    let r = self.records(&buf, None, &invalid, ops);
                     let used = match &r {
                         Ok(n) => *n,
                         // keep the stream aligned for the next chunk: drop this chunk's bytes
@@ -1877,7 +1898,7 @@ impl Decoder {
             let size = c.u32()? as usize;
             let d = unzstd(c.take(clen)?, size)?;
             let used = self
-                .records(&d, Some(count), ops)
+                .records(&d, Some(count), &[], ops)
                 .map_err(|e| DecodeError::Bad(format!("instance batch: {e:?}")))?;
             self.shared_strings(&d[used..])?;
         }
@@ -2008,13 +2029,27 @@ impl Decoder {
     }
 
     /// Parse complete `01 <u32 id> <u16 class> props ff <parent>` records
-    /// (at most `max`); returns the bytes consumed (a trailing partial record
-    /// is left).
-    fn records(&self, d: &[u8], max: Option<usize>, ops: &mut Vec<RepOp>) -> R<usize> {
+    /// (at most `max`), stepping over the `invalid` entries (sorted
+    /// `(offset, size)` in `d`, see `JoinDataItemV2`); returns the bytes
+    /// consumed (a trailing partial record is left).
+    fn records(&self, d: &[u8], max: Option<usize>, invalid: &[(usize, usize)], ops: &mut Vec<RepOp>) -> R<usize> {
         let mut c = Cur::new(d);
         let mut done = 0;
         let mut n = 0;
+        let mut next_invalid = 0;
         while c.left() > 0 && max.is_none_or(|m| n < m) {
+            while invalid.get(next_invalid).is_some_and(|&(offset, _)| offset < c.o) {
+                next_invalid += 1;
+            }
+            if let Some(&(offset, size)) = invalid.get(next_invalid).filter(|&&(offset, _)| offset == c.o) {
+                if c.left() < size {
+                    break;
+                }
+                c.o = offset + size;
+                done = c.o;
+                next_invalid += 1;
+                continue;
+            }
             let r = (|| {
                 let id = c
                     .reference()?
@@ -2458,6 +2493,33 @@ mod tests {
             ("Name".into(), PropValue::String("Pad".into()))
         );
         assert_eq!(news[1].2, Some(0x6580));
+    }
+
+    /// A JoinDataItemV2 chunk's invalid entries (`offset, size` pairs after
+    /// the valid count) are stepped over: the instance they hold changed on
+    /// the server after its join cache was built.
+    #[test]
+    fn join_data_v2_skips_invalid_entries() {
+        let mut dec = decoder();
+        let record = |id: u8| {
+            let mut r = vec![1, id, 0, 0, 0, 1, 0, 1, 3];
+            r.extend_from_slice(b"Pad");
+            r.extend_from_slice(&[0xff, 1, 13, 0, 0, 0]);
+            r
+        };
+        let (stale, kept) = (record(0x10), record(0x11));
+        let data = [stale.clone(), kept, record(0x12)].concat();
+        let mut m = zmsg(&[0x16, 0x02], &data, true);
+        m.extend_from_slice(&1u32.to_le_bytes()); // valid count
+        // (listed out of order, as the server does)
+        for value in [2, (2 * stale.len()) as u64, stale.len() as u64, 0, stale.len() as u64] {
+            crate::handshake::put_varint(&mut m, value);
+        }
+        m.push(0);
+        let ops = dec.decode_frame(0x83, &m);
+        assert!(dec.errors.is_empty(), "{:?}", dec.errors);
+        let ids: Vec<u64> = ops.iter().filter_map(|o| match o { RepOp::NewInstance { id, .. } => Some(*id), _ => None }).collect();
+        assert_eq!(ids, vec![0x11]);
     }
 
     /// The Collaborator.Status change from the capture, re-indexed to the

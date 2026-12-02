@@ -562,6 +562,7 @@ impl Renderer {
                 &self.globals_layout,
                 &self.vf.targets.get(&vf).unwrap().globals_buf,
                 &self.lights_buf,
+                &self.light_cells_buf,
                 &self.sky_view,
                 &self.sky_sampler,
                 &self.sun.atlas_view,
@@ -621,7 +622,15 @@ impl Renderer {
                 draw(&mut pass, r.0, r.1..r.2);
             }
             for r in &see_runs {
-                pass.set_pipeline(if self.culls_back(r.0 .0) { &viewport.transparent_culled } else { &viewport.transparent });
+                let cull = self.culls_back(r.0 .0);
+                pass.set_pipeline(if raw[r.1 as usize].extra[3] == super::DECAL_TEX_MODE {
+                    // (on the face's plane, by Studio's decal depth bias)
+                    &viewport.decal_color[0][usize::from(cull)]
+                } else if cull {
+                    &viewport.transparent_culled
+                } else {
+                    &viewport.transparent
+                });
                 draw(&mut pass, r.0, r.1..r.2);
             }
         }

@@ -578,7 +578,7 @@ fn video_call(lua: &Lua, r: Ref, class: &str, name: &str) -> mlua::Result<MultiV
 pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
     // VideoFrames playing from the file or by replication (no script call).
     let nodes = misc(lua)?.nodes.clone();
-    for (r, c) in &nodes {
+    for (r, c) in nodes.iter() {
         if c != "VideoFrame" {
             continue;
         }

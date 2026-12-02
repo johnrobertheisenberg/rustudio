@@ -49,6 +49,16 @@ pub fn shared() -> Shared {
     Arc::new(Mutex::new(CollisionGroups::default()))
 }
 
+/// A table holding `doc`'s Workspace.CollisionGroupData (Default alone when
+/// it has none), as Studio's Play starts from the place's groups.
+pub fn shared_from_place(doc: &crate::doc::Document) -> Shared {
+    let mut groups = CollisionGroups::default();
+    if let Some(rbx_dom_weak::types::Variant::BinaryString(data)) = doc.workspace().and_then(|w| doc.prop(w, "CollisionGroupData")) {
+        groups.load_data(data.as_ref());
+    }
+    Arc::new(Mutex::new(groups))
+}
+
 impl Default for CollisionGroups {
     fn default() -> Self {
         CollisionGroups {
@@ -93,6 +103,50 @@ impl CollisionGroups {
         self.names.push(name.to_string());
         self.version += 1;
         Ok(())
+    }
+
+    /// Replaces the table with Workspace.CollisionGroupData, the groups as a
+    /// place saves them and a server replicates them: a byte (1), the group
+    /// count, then per group its id, the byte size of its mask (4), the mask
+    /// (u32 LE, bit i set: collides with group i), a name length byte and
+    /// the name [verified: Studio 0.748 `CollisionGroups::decodeBinaryString`
+    /// @0x1002671ec; a game server's 13 groups decode so]. Unreadable data
+    /// leaves the table as it was.
+    pub fn load_data(&mut self, data: &[u8]) -> bool {
+        let Some(&count) = data.get(1) else { return false };
+        let mut groups: Vec<(usize, u32, String)> = Vec::with_capacity(usize::from(count));
+        let mut at = 2;
+        for _ in 0..count {
+            let (Some(&id), Some(&mask_len)) = (data.get(at), data.get(at + 1)) else { return false };
+            let mask = data.get(at + 2..at + 6).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+            let name_at = at + 2 + usize::from(mask_len);
+            let Some(&name_len) = data.get(name_at) else { return false };
+            let Some(name) = data.get(name_at + 1..name_at + 1 + usize::from(name_len)) else { return false };
+            if usize::from(id) >= MAX_GROUPS {
+                return false;
+            }
+            groups.push((usize::from(id), mask, String::from_utf8_lossy(name).into_owned()));
+            at = name_at + 1 + usize::from(name_len);
+        }
+        let Some(top) = groups.iter().map(|g| g.0).max() else { return false };
+        // (an id no group holds keeps an empty name, which no script can use)
+        let mut names = vec![String::new(); top + 1];
+        for (id, _, name) in &groups {
+            names[*id] = name.clone();
+        }
+        names[0] = DEFAULT.to_string();
+        let mut off = HashSet::new();
+        for (a, mask, name) in &groups {
+            for (b, _, other) in &groups {
+                if a <= b && mask & (1 << b) == 0 {
+                    off.insert(pair(name, other));
+                }
+            }
+        }
+        self.names = names;
+        self.off = off;
+        self.version += 1;
+        true
     }
 
     /// CollisionGroupSetCollidable: both groups registered
@@ -209,5 +263,31 @@ mod tests {
         }
         assert_eq!(g.names().len(), MAX_GROUPS);
         assert!(g.register("More").unwrap_err().contains("more than 32"));
+    }
+
+    /// Groups 0, 1, 5 and 6 of a game server's Workspace.CollisionGroupData
+    /// (its Corpse group set not to collide with Player).
+    #[test]
+    fn workspace_collision_group_data_loads() {
+        let mut data = vec![1, 4];
+        for (id, mask, name) in [(0u8, 0xffffeff5u32, "Default"), (1, 0xffffee6c, "Ignore"), (5, 0xffffee2f, "Player"), (6, 0xffffe20f, "Corpse")] {
+            data.extend_from_slice(&[id, 4]);
+            data.extend_from_slice(&mask.to_le_bytes());
+            data.push(name.len() as u8);
+            data.extend_from_slice(name.as_bytes());
+        }
+        let mut g = CollisionGroups::default();
+        assert!(g.load_data(&data));
+        assert_eq!(g.id("Corpse"), Some(6));
+        assert_eq!(g.id("Player"), Some(5));
+        assert!(!g.collidable("Corpse", "Player"));
+        assert!(g.collidable("Corpse", "Default"));
+        // Ignore's mask clears Default (bit 0) and itself (bit 1).
+        assert!(!g.collidable("Ignore", "Default"));
+        assert!(!g.collidable("Ignore", "Ignore"));
+        assert!(g.collidable("Player", "Player"));
+        assert_eq!(g.bits("Corpse").0, 1 << 6);
+        assert!(!g.load_data(&[1, 2, 0, 4]));
+        assert_eq!(g.id("Corpse"), Some(6), "bad data leaves the table");
     }
 }

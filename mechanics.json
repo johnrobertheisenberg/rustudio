@@ -579,10 +579,10 @@
    "source": "Studio (offline Studio) Play: CurrentCamera LookVector.Y −0.2599; matched by the CameraModule in rustudio"
   },
   {
-   "name": "game wheel input per notch",
+   "name": "game PointerAction wheel per notch",
    "group": "camera",
    "value": 0.5,
-   "source": "Studio (offline Studio): one Qt wheel event of −3/+2/−1 notches zoomed 12.5 → 23.375 → 14.917 → 19.146 studs (ZoomController step at 0.5 per notch)"
+   "source": "Studio (offline Studio): one Qt wheel event of −3/+2/−1 notches zoomed the camera (PointerAction) 12.5 → 23.375 → 14.917 → 19.146 studs (ZoomController step at 0.5 per notch); a MouseWheel InputObject's Position.Z is 1 a notch (Roblox, devforum 3505033)"
   },
   {
    "name": "game camera right-drag turn",

@@ -309,6 +309,41 @@ struct WireRec {
     seen: Option<(Option<Ref>, String, Option<Ref>, String)>,
 }
 
+/// (target, pin) → [(source, source pin)] over connected wires.
+type Inputs = HashMap<(Ref, String), Vec<(Ref, String)>>;
+
+/// The frame's walks over `Media::nodes`, made once per change of it: each
+/// node's place in it, and in its order the AudioPlayers, AudioEmitters and
+/// sinks (AudioDeviceOutput, or AudioAnalyzer: true).
+#[derive(Default)]
+struct NodeLists {
+    at: rustc_hash::FxHashMap<Ref, usize>,
+    players: Vec<Ref>,
+    emitters: Vec<Ref>,
+    sinks: Vec<(Ref, bool)>,
+}
+
+impl NodeLists {
+    fn of(nodes: &[(Ref, String)]) -> Self {
+        let mut l = NodeLists::default();
+        for (i, (r, c)) in nodes.iter().enumerate() {
+            l.at.insert(*r, i);
+            match c.as_str() {
+                "AudioPlayer" => l.players.push(*r),
+                "AudioEmitter" => l.emitters.push(*r),
+                "AudioDeviceOutput" => l.sinks.push((*r, false)),
+                "AudioAnalyzer" => l.sinks.push((*r, true)),
+                _ => {}
+            }
+        }
+        l
+    }
+
+    fn has_output(&self) -> bool {
+        self.sinks.iter().any(|(_, analyzer)| !analyzer)
+    }
+}
+
 enum Load {
     Fetch(u64, bool),
     Decode(std::sync::mpsc::Receiver<Result<Arc<Pcm>, String>>),
@@ -342,10 +377,29 @@ struct Action {
 }
 
 pub struct Media {
-    wires: HashMap<Ref, WireRec>,
+    /// (Fx hashing: looked up for every wire several times a frame.)
+    wires: rustc_hash::FxHashMap<Ref, WireRec>,
     wire_order: Vec<Ref>,
-    /// Wirable instances in the DataModel at the last scan, by class.
-    nodes: Vec<(Ref, String)>,
+    /// Wirable instances (and VideoFrames) in the DataModel at the last scan,
+    /// by class. Shared: the step reads it every frame without copying it.
+    nodes: Arc<[(Ref, String)]>,
+    /// What the frame's walks read off `nodes`, made with it (`NodeLists`).
+    lists: Arc<NodeLists>,
+    /// Wires in the index at the last scan (with `nodes`: unchanged while
+    /// the index is).
+    indexed_wires: Vec<Ref>,
+    /// Moves whenever what `render` maps the connected wires into can
+    /// change: a wire's validity or Connected, its four properties (checked
+    /// by `validate`), the wire list, a wire leaving the document. The map
+    /// is kept with the number it was made at.
+    graph_rev: u64,
+    wire_count: usize,
+    inputs: Option<(u64, Arc<Inputs>)>,
+    /// Sounds in the DataModel's index at the last scan. Kept apart from
+    /// `nodes`: a place's thousands of Sounds were copied with it, with
+    /// their class names, several times a frame on each side (2 ms a frame
+    /// in a large game).
+    sounds: Vec<Ref>,
     scanned_at: f64,
     /// Wires and wirable instances, kept from the document's change journal.
     index: Option<rustudio_core::doc::ClassIndex>,
@@ -370,9 +424,15 @@ pub struct Media {
 impl Default for Media {
     fn default() -> Self {
         Media {
-            wires: HashMap::new(),
+            wires: Default::default(),
             wire_order: Vec::new(),
-            nodes: Vec::new(),
+            nodes: Arc::from(Vec::new()),
+            lists: Default::default(),
+            indexed_wires: Vec::new(),
+            graph_rev: 0,
+            wire_count: 0,
+            inputs: None,
+            sounds: Vec::new(),
             scanned_at: f64::NEG_INFINITY,
             index: None,
             players: HashMap::new(),
@@ -914,11 +974,41 @@ fn set_wire_prop(lua: &Lua, r: Ref, key: &str, value: &Value) -> mlua::Result<()
 }
 
 fn wire_ends(d: &Document, w: Ref) -> (Option<Ref>, String, Option<Ref>, String) {
-    let name = |k: &str, def: &str| match d.prop(w, k) {
-        Some(Variant::String(s)) => s,
-        _ => def.to_string(),
+    let (s, t) = wire_refs(d, w);
+    (s, wire_pin(d, w, rustudio_core::ukey!("SourceName"), "Output").into_owned(), t, wire_pin(d, w, rustudio_core::ukey!("TargetName"), "Input").into_owned())
+}
+
+// `wire_ends` without copies: every wire is looked at several times a frame
+// (a large game's audio graph: 2 % of its gameplay thread copying names).
+
+/// A wire's SourceInstance and TargetInstance (`pref`).
+fn wire_refs(d: &Document, w: Ref) -> (Option<Ref>, Option<Ref>) {
+    let end = |k: rbx_dom_weak::Ustr| match d.prop_key(w, k) {
+        Some(Variant::Ref(x)) if !x.is_none() && d.exists(x) => Some(x),
+        _ => None,
     };
-    (pref(d, w, "SourceInstance"), name("SourceName", "Output"), pref(d, w, "TargetInstance"), name("TargetName", "Input"))
+    (end(rustudio_core::ukey!("SourceInstance")), end(rustudio_core::ukey!("TargetInstance")))
+}
+
+/// A wire's SourceName / TargetName (`def` unless a string), borrowed when stored.
+fn wire_pin<'a>(d: &'a Document, w: Ref, key: rbx_dom_weak::Ustr, def: &'static str) -> std::borrow::Cow<'a, str> {
+    match d.dom.get_by_ref(w).and_then(|i| i.properties.get(&key)) {
+        Some(Variant::String(s)) => std::borrow::Cow::Borrowed(s.as_str()),
+        Some(_) => std::borrow::Cow::Borrowed(def),
+        None => match d.prop_key(w, key) {
+            Some(Variant::String(s)) => std::borrow::Cow::Owned(s),
+            _ => std::borrow::Cow::Borrowed(def),
+        },
+    }
+}
+
+/// Whether the wire's four properties are still `seen`.
+fn ends_are(d: &Document, w: Ref, seen: &(Option<Ref>, String, Option<Ref>, String)) -> bool {
+    let (s, t) = wire_refs(d, w);
+    s == seen.0
+        && t == seen.2
+        && wire_pin(d, w, rustudio_core::ukey!("SourceName"), "Output") == seen.1.as_str()
+        && wire_pin(d, w, rustudio_core::ukey!("TargetName"), "Input") == seen.3.as_str()
 }
 
 /// Decides whether a wire may connect (Studio checks this when one of its
@@ -980,6 +1070,7 @@ fn validate(lua: &Lua, wire: Ref, loud: bool) -> mlua::Result<()> {
     let rec = m.wires.entry(wire).or_default();
     rec.valid = valid;
     rec.seen = Some(seen);
+    m.graph_rev += 1;
     Ok(())
 }
 
@@ -1049,7 +1140,7 @@ fn connected_now(lua: &Lua, wire: Ref) -> mlua::Result<bool> {
     }
     let w = world(lua)?;
     let d = w.d();
-    let (s, _, t, _) = wire_ends(d, wire);
+    let (s, t) = wire_refs(d, wire);
     Ok(match (s, t) {
         (Some(s), Some(t)) => in_dm(d, wire) && in_dm(d, s) && in_dm(d, t),
         _ => false,
@@ -1059,6 +1150,11 @@ fn connected_now(lua: &Lua, wire: Ref) -> mlua::Result<bool> {
 /// Brings a wire's Connected up to date, firing WiringChanged on a change.
 fn sync_wire(lua: &Lua, wire: Ref) -> mlua::Result<()> {
     let now = connected_now(lua, wire)?;
+    // (The ends are read only when Connected changes.)
+    let same = media(lua)?.wires.entry(wire).or_default().connected == now;
+    if same {
+        return Ok(());
+    }
     let ends = {
         let w = world(lua)?;
         let (s, sn, t, tn) = wire_ends(w.d(), wire);
@@ -1070,6 +1166,8 @@ fn sync_wire(lua: &Lua, wire: Ref) -> mlua::Result<()> {
         if rec.connected == now {
             None
         } else {
+            m.graph_rev += 1;
+            let rec = m.wires.get_mut(&wire).expect("entry made above");
             rec.connected = now;
             let e = if now { ends.clone() } else { rec.ends.clone() };
             rec.ends = if now { ends } else { None };
@@ -1105,40 +1203,83 @@ fn refresh(lua: &Lua, force: bool) -> mlua::Result<()> {
         .index
         .take()
         .unwrap_or_else(|| rustudio_core::doc::ClassIndex::new(rustudio_core::doc::Reader::Media));
-    let (wires, nodes): (Vec<Ref>, Vec<(Ref, String)>) = {
+    // (the same membership as at the last scan: the same lists, kept)
+    let (wires, nodes, sounds) = {
         let mut w = world(lua)?;
         let d = w.dm();
-        index.update(d, |c| c == "Wire" || WIRABLE.contains(&c) || matches!(c, "Sound" | "VideoFrame"));
-        let mut wires = Vec::new();
-        let mut nodes = Vec::new();
-        for r in index.list() {
-            let Some(i) = d.dom.get_by_ref(*r) else { continue };
-            let c = i.class.as_str();
-            if c == "Wire" {
-                wires.push(*r);
-            } else {
-                nodes.push((*r, c.to_string()));
+        let changed = index.update(d, |c| c == "Wire" || WIRABLE.contains(&c) || matches!(c, "Sound" | "VideoFrame"));
+        let mut m = media(lua)?;
+        let mut sounds = std::mem::take(&mut m.sounds);
+        if changed {
+            let mut wires = Vec::new();
+            let mut nodes = Vec::new();
+            sounds.clear();
+            for r in index.list() {
+                let Some(i) = d.dom.get_by_ref(*r) else { continue };
+                let c = i.class.as_str();
+                if c == "Wire" {
+                    wires.push(*r);
+                } else if c == "Sound" {
+                    sounds.push(*r);
+                } else {
+                    nodes.push((*r, c.to_string()));
+                }
             }
+            (Some(wires), Some(nodes), sounds)
+        } else {
+            (None, None, sounds)
         }
-        (wires, nodes)
     };
     {
         let w = world(lua)?;
         let d = w.d();
         media(lua)?.sound_assets.retain(|r, _| d.exists(*r));
     }
-    for (r, class) in &nodes {
-        if class == "Sound" && in_dm(world(lua)?.d(), *r) {
-            let id = pstr(world(lua)?.d(), *r, "SoundId");
-            update_sound_asset(lua, *r, id, None)?;
-        }
+    // Sounds whose SoundId differs from the one last seen (most don't: the
+    // stored id is compared in place, without a copy).
+    let changed: Vec<(Ref, String)> = {
+        let w = world(lua)?;
+        let d = w.d();
+        let m = media(lua)?;
+        let key = rustudio_core::ukey!("SoundId");
+        sounds
+            .iter()
+            .filter(|r| in_dm(d, **r))
+            .filter_map(|&r| {
+                let seen = m.sound_assets.get(&r).map(String::as_str);
+                let stored = d.dom.get_by_ref(r).and_then(|i| match i.properties.get(&key)? {
+                    Variant::String(s) => Some(s.as_str()),
+                    Variant::ContentId(c) => Some(c.as_str()),
+                    Variant::Content(c) => Some(c.as_uri().unwrap_or("")),
+                    _ => None,
+                });
+                match stored {
+                    Some(id) if seen == Some(id) => None,
+                    Some(id) => Some((r, id.to_string())),
+                    None => {
+                        let id = pstr(d, r, "SoundId");
+                        (seen != Some(id.as_str())).then_some((r, id))
+                    }
+                }
+            })
+            .collect()
+    };
+    for (r, id) in changed {
+        update_sound_asset(lua, r, id, None)?;
     }
     let fresh: Vec<Ref> = {
         let mut m = media(lua)?;
         m.index = Some(index);
         m.scanned_at = now;
-        m.nodes = nodes;
-        wires.iter().filter(|w| !m.wires.contains_key(w)).copied().collect()
+        if let Some(nodes) = nodes {
+            m.lists = Arc::new(NodeLists::of(&nodes));
+            m.nodes = nodes.into();
+        }
+        if let Some(wires) = wires {
+            m.indexed_wires = wires;
+        }
+        m.sounds = sounds;
+        m.indexed_wires.iter().filter(|w| !m.wires.contains_key(w)).copied().collect()
     };
     for w in fresh {
         validate(lua, w, false)?;
@@ -1757,6 +1898,7 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
                 && m.players.is_empty()
                 && m.sound_loads.is_empty()
                 && m.nodes.is_empty()
+                && m.sounds.is_empty()
         };
         if idle {
             return Ok(());
@@ -1785,40 +1927,79 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
     for a in due {
         set_playing(lua, a.target, a.play)?;
     }
-    // Wires: Connected may change with ancestry.
+    // Wires: Connected may change with ancestry. One pass over the document
+    // finds the wires whose four properties moved since `validate` last
+    // saw them and those whose Connected no longer holds (or that have no
+    // record yet); only those go through `validate` / `sync_wire`, in wire
+    // order, as every wire did. (Neither changes the document or another
+    // wire's record, so reading them all first reads what each would have.)
     let wires = media(lua)?.wire_order.clone();
-    let exists: Vec<Ref> = {
+    let (exists, todo) = {
         let w = world(lua)?;
-        wires.into_iter().filter(|r| w.d().exists(*r)).collect()
-    };
-    for wr in &exists {
-        let stale = {
-            let now = wire_ends(world(lua)?.d(), *wr);
-            media(lua)?.wires.get(wr).is_some_and(|r| r.seen.as_ref() != Some(&now))
-        };
-        if stale {
-            validate(lua, *wr, false)?;
+        let d = w.d();
+        let m = media(lua)?;
+        let mut dm: rustc_hash::FxHashMap<Ref, bool> = Default::default();
+        let mut in_dm_once = |r: Ref| *dm.entry(r).or_insert_with(|| in_dm(d, r));
+        let mut exists = Vec::with_capacity(wires.len());
+        let mut todo: Vec<(Ref, bool)> = Vec::new();
+        for wr in wires {
+            if !d.exists(wr) {
+                continue;
+            }
+            exists.push(wr);
+            let Some(rec) = m.wires.get(&wr) else {
+                todo.push((wr, false));
+                continue;
+            };
+            if rec.seen.as_ref().is_none_or(|seen| !ends_are(d, wr, seen)) {
+                todo.push((wr, true));
+                continue;
+            }
+            // (`connected_now`)
+            let now = rec.valid
+                && match wire_refs(d, wr) {
+                    (Some(s), Some(t)) => in_dm_once(wr) && in_dm_once(s) && in_dm_once(t),
+                    _ => false,
+                };
+            if now != rec.connected {
+                todo.push((wr, false));
+            }
         }
-        sync_wire(lua, *wr)?;
+        (exists, todo)
+    };
+    for (wr, stale) in todo {
+        if stale {
+            validate(lua, wr, false)?;
+        }
+        sync_wire(lua, wr)?;
     }
     {
         // Forget destroyed wires (after their last WiringChanged).
         let mut m = media(lua)?;
-        let keep: HashSet<Ref> = exists.iter().copied().collect();
-        let gone: Vec<Ref> = m.wire_order.iter().filter(|w| !keep.contains(w)).copied().collect();
-        for g in gone {
-            if m.wires.get(&g).is_some_and(|w| !w.connected) {
-                m.wires.remove(&g);
-                m.wire_order.retain(|w| *w != g);
+        if exists.len() != m.wire_count {
+            // (one left the document: `render`'s map drops it)
+            m.wire_count = exists.len();
+            m.graph_rev += 1;
+        }
+        if exists.len() != m.wire_order.len() {
+            let keep: HashSet<Ref> = exists.iter().copied().collect();
+            let gone: Vec<Ref> = m.wire_order.iter().filter(|w| !keep.contains(w)).copied().collect();
+            for g in gone {
+                if m.wires.get(&g).is_some_and(|w| !w.connected) {
+                    m.wires.remove(&g);
+                    m.wire_order.retain(|w| *w != g);
+                    m.graph_rev += 1;
+                }
             }
         }
     }
-    let nodes = media(lua)?.nodes.clone();
+    let (nodes, lists) = {
+        let m = media(lua)?;
+        (m.nodes.clone(), m.lists.clone())
+    };
     // Players found in the DataModel load their assets; pending loads poll.
-    for (r, c) in &nodes {
-        if c == "AudioPlayer" {
-            ensure_player(lua, *r)?;
-        }
+    for r in &lists.players {
+        ensure_player(lua, *r)?;
     }
     let pending: Vec<(Ref, String, Load)> = {
         let mut m = media(lua)?;
@@ -1842,7 +2023,7 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
     // thread (audio::graph_demand); otherwise by game time.
     let device = {
         let w = world(lua)?;
-        (w.side == Side::Client || !w.has_peer) && nodes.iter().any(|(_, c)| c == "AudioDeviceOutput")
+        (w.side == Side::Client || !w.has_peer) && lists.has_output()
     };
     let demand = if device { crate::audio::graph_demand() } else { None };
     let (drop, n) = match demand {
@@ -1856,7 +2037,7 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
         }
     };
     if n > 0 {
-        render(lua, &nodes, n, drop, demand.is_some())?;
+        render(lua, &nodes, &lists, n, drop, demand.is_some())?;
     }
     // Players advance by exactly what was rendered, so TimePosition, Ended
     // and the audio agree.
@@ -2056,38 +2237,56 @@ struct Ctx<'a> {
     lua: &'a Lua,
     n: usize,
     /// (target, pin) → [(source, source pin)] over connected wires.
-    inputs: HashMap<(Ref, String), Vec<(Ref, String)>>,
-    class: HashMap<Ref, String>,
+    inputs: Arc<Inputs>,
+    /// Each node's class (`NodeLists::at` into the frame's node list).
+    nodes: &'a [(Ref, String)],
+    at: &'a rustc_hash::FxHashMap<Ref, usize>,
     memo: HashMap<(Ref, String), Option<Buf>>,
     visiting: HashSet<Ref>,
-    emitters: Vec<Ref>,
+    emitters: &'a [Ref],
     frames: HashMap<Ref, Option<Xform>>,
 }
 
 /// Renders `n` frames of the graph. With `device`, the AudioDeviceOutputs'
 /// sum (silence when nothing plays) goes to the device minus the first `drop`
 /// frames (time it already played as silence, see audio::graph_demand).
-fn render(lua: &Lua, nodes: &[(Ref, String)], n: usize, drop: usize, device: bool) -> mlua::Result<()> {
+fn render<'a>(lua: &'a Lua, nodes: &'a [(Ref, String)], lists: &'a NodeLists, n: usize, drop: usize, device: bool) -> mlua::Result<()> {
     let client = world(lua)?.side == Side::Client;
-    let sinks: Vec<(Ref, String)> = nodes
+    let sinks: Vec<(Ref, &str)> = lists
+        .sinks
         .iter()
-        .filter(|(_, c)| c == "AudioDeviceOutput" || (client && c == "AudioAnalyzer"))
-        .cloned()
+        .filter(|(_, analyzer)| !analyzer || client)
+        .map(|&(r, analyzer)| (r, if analyzer { "AudioAnalyzer" } else { "AudioDeviceOutput" }))
         .collect();
     if sinks.is_empty() {
         return Ok(());
     }
-    let mut inputs: HashMap<(Ref, String), Vec<(Ref, String)>> = HashMap::new();
-    let order = media(lua)?.wire_order.clone();
-    for wr in order {
-        if !media(lua)?.wires.get(&wr).is_some_and(|w| w.connected) {
-            continue;
+    // (the map made from the wires is kept until one of them changes:
+    // `Media::graph_rev`)
+    let kept = {
+        let m = media(lua)?;
+        m.inputs.as_ref().filter(|(rev, _)| *rev == m.graph_rev).map(|(_, i)| i.clone())
+    };
+    let inputs = match kept {
+        Some(i) => i,
+        None => {
+            let mut inputs: Inputs = HashMap::new();
+            let order = media(lua)?.wire_order.clone();
+            for wr in order {
+                if !media(lua)?.wires.get(&wr).is_some_and(|w| w.connected) {
+                    continue;
+                }
+                let (s, sn, t, tn) = wire_ends(world(lua)?.d(), wr);
+                if let (Some(s), Some(t)) = (s, t) {
+                    inputs.entry((t, tn)).or_default().push((s, sn));
+                }
+            }
+            let inputs = Arc::new(inputs);
+            let mut m = media(lua)?;
+            m.inputs = Some((m.graph_rev, inputs.clone()));
+            inputs
         }
-        let (s, sn, t, tn) = wire_ends(world(lua)?.d(), wr);
-        if let (Some(s), Some(t)) = (s, t) {
-            inputs.entry((t, tn)).or_default().push((s, sn));
-        }
-    }
+    };
     {
         // Forget pans of emitters / listeners that are gone.
         let w = world(lua)?;
@@ -2098,10 +2297,11 @@ fn render(lua: &Lua, nodes: &[(Ref, String)], n: usize, drop: usize, device: boo
         lua,
         n,
         inputs,
-        class: nodes.iter().cloned().collect(),
+        nodes,
+        at: &lists.at,
         memo: HashMap::new(),
         visiting: HashSet::new(),
-        emitters: nodes.iter().filter(|(_, c)| c == "AudioEmitter").map(|(r, _)| *r).collect(),
+        emitters: &lists.emitters,
         frames: HashMap::new(),
     };
     let (side_out, me) = {
@@ -2174,8 +2374,15 @@ fn render(lua: &Lua, nodes: &[(Ref, String)], n: usize, drop: usize, device: boo
 
 fn local_player(w: &World) -> Option<Ref> {
     let d = w.d();
-    let players = d.dom.descendants().find(|i| i.class.as_str() == "Players")?;
-    match d.prop(players.referent(), "LocalPlayer") {
+    // The first Players in tree order: normally a child of the DataModel
+    // (its service), looked for there before walking everything else.
+    let is_players = |r: &Ref| d.dom.get_by_ref(*r).is_some_and(|i| i.class.as_str() == "Players");
+    let root = d.dom.root_ref();
+    let players = Some(root)
+        .filter(is_players)
+        .or_else(|| d.dom.get_by_ref(root).and_then(|i| i.children().iter().copied().find(is_players)))
+        .or_else(|| d.dom.descendants().find(|i| i.class.as_str() == "Players").map(|i| i.referent()))?;
+    match d.prop(players, "LocalPlayer") {
         Some(Variant::Ref(r)) if !r.is_none() => Some(r),
         _ => None,
     }
@@ -2202,11 +2409,12 @@ fn output(ctx: &mut Ctx, node: Ref, pin: &str) -> mlua::Result<Option<Buf>> {
     }
     let lua = ctx.lua;
     let n = ctx.n;
-    let class = match ctx.class.get(&node) {
-        Some(c) => c.clone(),
-        None => class_of(world(lua)?.d(), node),
+    let (nodes, at) = (ctx.nodes, ctx.at);
+    let class: std::borrow::Cow<str> = match at.get(&node) {
+        Some(&i) => std::borrow::Cow::Borrowed(nodes[i].1.as_str()),
+        None => std::borrow::Cow::Owned(class_of(world(lua)?.d(), node)),
     };
-    let out = match class.as_str() {
+    let out = match class.as_ref() {
         "AudioPlayer" => {
             let w = world(lua)?;
             let m = media(lua)?;
@@ -2329,7 +2537,8 @@ fn render_listener(ctx: &mut Ctx, li: Ref) -> mlua::Result<Option<Buf>> {
     let lua = ctx.lua;
     let Some(fl) = frame_cached(ctx, li)? else { return Ok(None) };
     let mut out: Option<Buf> = None;
-    for em in ctx.emitters.clone() {
+    let emitters = ctx.emitters;
+    for &em in emitters {
         let a = audibility(lua, em, li)?;
         let target = match frame_cached(ctx, em)? {
             Some(fe) if a > 0.0 => {
@@ -2677,5 +2886,85 @@ mod asset_tests {
             !w.requests.sounds.iter().any(|(r, c)| *r == pre && *c != crate::runtime::ext::SoundCmd::PlayLocal),
             "Play/Pause/Resume/Stop in Edit must not queue audible playback"
         );
+    }
+}
+
+#[cfg(test)]
+mod graph_tests {
+    use super::*;
+    use crate::runtime::{RunMode, Runtime, Side, World};
+
+    /// The wire map `render` keeps (`Media::inputs`) is, after every frame,
+    /// the one made fresh from the wires, while wires connect, change pins
+    /// and ends, leave, and their ends leave and come back.
+    #[test]
+    fn kept_wire_map_is_the_one_made_fresh() {
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(Document::new_place(), RunMode::Run);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.lua
+            .load(
+                r#"
+            local f = Instance.new("Folder", workspace)
+            out = Instance.new("AudioDeviceOutput", f)
+            fader = Instance.new("AudioFader", f)
+            eq = Instance.new("AudioEqualizer", f)
+            p1 = Instance.new("AudioPlayer", f)
+            p2 = Instance.new("AudioPlayer", f)
+            function wire(a, b)
+                local w = Instance.new("Wire")
+                w.SourceInstance = a
+                w.TargetInstance = b
+                w.Parent = f
+                return w
+            end
+            w1 = wire(p1, fader); w2 = wire(fader, out); w3 = wire(p2, eq); w4 = wire(eq, out)
+        "#,
+            )
+            .exec()
+            .unwrap();
+        let fresh = |lua: &Lua| -> Inputs {
+            let m = media(lua).unwrap();
+            let w = world(lua).unwrap();
+            let mut inputs: Inputs = HashMap::new();
+            for wr in &m.wire_order {
+                if !m.wires.get(wr).is_some_and(|w| w.connected) {
+                    continue;
+                }
+                if let (Some(s), sn, Some(t), tn) = wire_ends(w.d(), *wr) {
+                    inputs.entry((t, tn)).or_default().push((s, sn));
+                }
+            }
+            inputs
+        };
+        let mut most = 0;
+        for (i, change) in [
+            "",
+            "w3.TargetInstance = fader",
+            "w4:Destroy()",
+            "eq.Parent = nil",
+            "w5 = wire(p2, out)",
+            "fader.Parent = nil",
+            "fader.Parent = workspace",
+            "w1.SourceName = 'Nope'",
+            "w1.SourceName = 'Output'",
+            "w2.Parent = nil",
+            "",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            rt.lua.load(change).exec().unwrap();
+            rt.step(1.0 / 60.0);
+            let want = fresh(&rt.lua);
+            let m = media(&rt.lua).unwrap();
+            let (rev, kept) = m.inputs.as_ref().expect("rendered");
+            assert_eq!(*rev, m.graph_rev, "frame {i} ({change}): kept map out of date");
+            assert_eq!(**kept, want, "frame {i} ({change})");
+            most = most.max(want.values().map(Vec::len).sum::<usize>());
+        }
+        assert!(most >= 3, "wires connected: {most}");
     }
 }

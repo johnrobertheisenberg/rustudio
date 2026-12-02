@@ -318,6 +318,8 @@ fn deliver(lua: &Lua, key: &(Ref, String), args: &[Value], seq: u64) {
     if removed {
         super::prune_layout_listener(lua, key.0);
     }
+    // Work count for the bench: handlers and waiters resumed.
+    rustudio_core::bench::add("dis_resumes", 0.0, (funcs.len() + waiters.len()) as u64);
     // The edit DataModel (plugins) runs the most recently connected handler
     // first, as Studio's (measured in Studio, checks/plugins/ui/README.md U14:
     // two Click handlers of one PluginToolbarButton).

@@ -371,7 +371,11 @@ fn root_priority(doc: &Document, r: Ref) -> i32 {
 /// MeshId String allocation and shape/collision reads when only CFrame and Size
 /// are compared.
 fn part_pose_size(doc: &Document, r: Ref, cframe_key: rbx_dom_weak::Ustr, size_key: rbx_dom_weak::Ustr) -> Option<(Xform, Vec3)> {
-    let inst = doc.dom.get_by_ref(r)?;
+    pose_size_in(doc, r, doc.dom.get_by_ref(r)?, cframe_key, size_key)
+}
+
+/// `part_pose_size` of `r` whose instance `inst` is in hand.
+fn pose_size_in(doc: &Document, r: Ref, inst: &rbx_dom_weak::Instance, cframe_key: rbx_dom_weak::Ustr, size_key: rbx_dom_weak::Ustr) -> Option<(Xform, Vec3)> {
     let xf = match inst.properties.get(&cframe_key) {
         Some(Variant::CFrame(c)) => Xform::from_cframe(c).orthonormalized(),
         _ => xform_of(doc, r)?,
@@ -2657,24 +2661,29 @@ impl Physics {
             if !self.parts.get(&s).is_some_and(|pb| pb.asm.is_none()) {
                 continue;
             }
+            // (each part's instance looked up once, for the comparison in
+            // place and the poses: ~600 parts a frame in a large lobby, where
+            // the lookups were most of this pass)
+            let Some((client_part, server_part)) = client.dom.get_by_ref(c).zip(server.dom.get_by_ref(s)) else {
+                continue;
+            };
             // Most eligible copies already match: the server's own moves
             // arriving in the client's copy, the same CFrame and Size values bit
             // for bit, compared in place before reading both parts' whole
             // signatures (`part_sig`). An active override still needs the
             // normal transition when the server catches up.
-            if override_size.is_none() {
-                if let Some((client_part, server_part)) = client.dom.get_by_ref(c).zip(server.dom.get_by_ref(s)) {
-                    if client_part.properties.get(&cframe) == server_part.properties.get(&cframe)
-                        && client_part.properties.get(&size) == server_part.properties.get(&size)
-                    {
-                        continue;
-                    }
-                }
+            if override_size.is_none()
+                && client_part.properties.get(&cframe) == server_part.properties.get(&cframe)
+                && client_part.properties.get(&size) == server_part.properties.get(&size)
+            {
+                continue;
             }
             if !seen.insert(c) {
                 continue;
             }
-            let (Some((cx, csize)), Some((sx, ssize))) = (part_pose_size(client, c, cframe, size), part_pose_size(server, s, cframe, size)) else {
+            let (Some((cx, csize)), Some((sx, ssize))) =
+                (pose_size_in(client, c, client_part, cframe, size), pose_size_in(server, s, server_part, cframe, size))
+            else {
                 continue;
             };
             let near = |a: Vec3, b: Vec3| (a - b).abs().max_element() < 1e-3;
@@ -7305,6 +7314,95 @@ mod tests {
 
     fn v3(v: Vec3) -> Vector3 {
         Vector3::new(v.x, v.y, v.z)
+    }
+
+    /// `humanoid_touching` asks the probe box (`intersect_shape`'s exact
+    /// test) only of what is within reach by distance: the same pairs as
+    /// asking the box first, among blocks turned every way, balls, wedges
+    /// and limbs that don't collide, frame after frame as the character falls
+    /// through them.
+    #[test]
+    fn humanoid_touching_matches_the_probe_box_query() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let mut seed = 11u32;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / (1u32 << 24) as f32
+        };
+        let model = doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("Character"));
+        doc.dom.insert(model, InstanceBuilder::new("Humanoid"));
+        let root = doc.dom.insert(model, part("HumanoidRootPart", Vec3::new(0.0, 6.0, 0.0), false).with_property("Size", Vector3::new(2.0, 2.0, 1.0)));
+        for (name, pos, size, collide) in [
+            ("Torso", Vec3::new(0.0, 6.0, 0.0), Vector3::new(2.0, 2.0, 1.0), true),
+            ("Head", Vec3::new(0.0, 7.5, 0.0), Vector3::new(2.0, 1.0, 1.0), true),
+            ("Left Arm", Vec3::new(-1.5, 6.0, 0.0), Vector3::new(1.0, 2.0, 1.0), false),
+            ("Right Arm", Vec3::new(1.5, 6.0, 0.0), Vector3::new(1.0, 2.0, 1.0), false),
+            ("Left Leg", Vec3::new(-0.5, 4.0, 0.0), Vector3::new(1.0, 2.0, 1.0), false),
+            ("Right Leg", Vec3::new(0.5, 4.0, 0.0), Vector3::new(1.0, 2.0, 1.0), true),
+        ] {
+            doc.dom.insert(model, part(name, pos, false).with_property("Size", size).with_property("CanCollide", collide).with_property("Massless", true));
+        }
+        for i in 0..400 {
+            let pos = Vec3::new(rnd() * 8.0 - 4.0, rnd() * 8.0, rnd() * 6.0 - 3.0);
+            let rot = Mat3::from_euler(glam::EulerRot::XYZ, rnd() * 6.3, rnd() * 6.3, rnd() * 6.3);
+            let size = Vector3::new(0.2 + rnd() * 1.5, 0.2 + rnd() * 1.5, 0.2 + rnd() * 1.5);
+            let mut b = InstanceBuilder::new(if i % 7 == 0 { "WedgePart" } else { "Part" })
+                .with_name("Bit")
+                .with_property("Anchored", true)
+                .with_property("Size", size)
+                .with_property("CFrame", Xform { pos, rot }.to_cframe());
+            if i % 5 == 0 {
+                b = b.with_property("Shape", rbx_dom_weak::types::Enum::from_u32(0));
+            }
+            doc.dom.insert(ws, b);
+        }
+        let parts_of = |doc: &Document| -> Vec<(Ref, Xform)> {
+            doc.dom
+                .descendants_of(model)
+                .filter(|i| doc::is_a(&i.class, "BasePart"))
+                .filter_map(|i| Some((i.referent(), xform_of(doc, i.referent())?)))
+                .collect()
+        };
+        let mut p = Physics::new(&mut doc);
+        p.skip.extend(parts_of(&doc).iter().map(|(r, _)| *r));
+        p.reconcile(&doc);
+        p.add_humanoid(&doc, model, root, &parts_of(&doc));
+        // What `humanoid_touching` answered when it asked the box first.
+        let reference = |p: &Physics| -> HashSet<(Ref, Ref)> {
+            let h = &p.hums.by_model[&model];
+            let own: HashSet<rp::ColliderHandle> = h.parts.iter().map(|q| q.collider).collect();
+            let qp = p.world.query_pipeline();
+            let mut out = HashSet::new();
+            for q in &h.parts {
+                let c = &p.world.colliders[q.collider];
+                let aabb = rapier3d::parry::bounding_volume::BoundingVolume::loosened(&c.compute_aabb(), 0.1);
+                let probe = rp::Cuboid::new((aabb.maxs - aabb.mins) * 0.5);
+                for (hd, _) in qp.intersect_shape(rp::Pose::from_translation((aabb.maxs + aabb.mins) * 0.5), &probe) {
+                    if own.contains(&hd) {
+                        continue;
+                    }
+                    let other = &p.world.colliders[hd];
+                    let slack = if c.is_sensor() { 0.0 } else { 0.1 };
+                    let close = rapier3d::parry::query::distance(c.position(), c.shape(), other.position(), other.shape()).map(|d| d.distance <= slack).unwrap_or(true);
+                    if let Some(r) = p.by_collider.get(&hd).filter(|r| close && **r != q.part) {
+                        out.insert((q.part, *r));
+                    }
+                }
+            }
+            out
+        };
+        let mut seen = 0;
+        for _ in 0..40 {
+            run(&mut p, &mut doc, 1);
+            let got: HashSet<(Ref, Ref)> = p.humanoid_touching(model).into_iter().collect();
+            assert_eq!(got, reference(&p));
+            seen += got.len();
+            // (asked again with nothing moved: the kept answers)
+            let again: HashSet<(Ref, Ref)> = p.humanoid_touching(model).into_iter().collect();
+            assert_eq!(again, got);
+        }
+        assert!(seen > 100, "{seen} pairs");
     }
 
     /// Place B's spawn Teleporter: a LocalScript turns a 1×1×1 part at the

@@ -43,6 +43,13 @@ impl PlayerApp {
     ) -> Self {
         rustudio_engine::ti::install(ctx);
         theme::apply(ctx);
+        // Ctrl+Q is the game's, not a quit: egui closes the window on
+        // Command+Q by default, which is Ctrl+Q off macOS, and a game bound
+        // to Ctrl or Q lost the session. Roblox's Windows client doesn't quit
+        // on it; a Mac app does on Cmd+Q, so macOS keeps it.
+        if !cfg!(target_os = "macos") {
+            ctx.options_mut(|o| o.quit_shortcuts.clear());
+        }
         rustudio_engine::mouse_lock::note_window(wayland);
         let mut game = Game::new(rs);
         game.info(format!(

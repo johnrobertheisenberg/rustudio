@@ -365,7 +365,9 @@ fn assembly_rest_poses(doc: &Document, part: Ref) -> (HashMap<Ref, Xform>, Vec<R
                 let rel = mul(&inv(&cf(doc, p0, "CFrame")), &cf(doc, p1, "CFrame"));
                 (p0, p1, rel)
             })
-        } else if i.class == "RigidConstraint" {
+        } else if i.class == "RigidConstraint" || i.class == "AnimationConstraint" {
+            // (an AnimationConstraint's attachments may sit under Bones;
+            // the rest pose takes their frames without Bone.Transform)
             let pr = |k: &str| match doc.prop(j, k) {
                 Some(Variant::Ref(x)) if x.is_some() => Some(x),
                 _ => None,
@@ -1229,6 +1231,34 @@ mod tests {
             // (the welded group finds its Bone through the joints)
             assert_eq!(!deps_of(&doc, parts[0], None).is_empty(), case == 1, "case {case}");
         }
+    }
+
+    // An AnimationConstraint whose Attachment0 sits under Bones (a skinned
+    // rig's shoulder on the clavicle) joins its parts in the rest pose, at
+    // the bones' frames without their Transforms.
+    #[test]
+    fn rest_pose_joins_through_bones_without_their_transforms() {
+        use rbx_dom_weak::InstanceBuilder;
+        let cfv = |p: Vec3, r: Mat3| Variant::CFrame(Xform { pos: p, rot: r }.to_cframe());
+        let mut doc = rustudio_core::doc::Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let model = doc.dom.insert(ws, InstanceBuilder::new("Model"));
+        let torso = doc.dom.insert(model, InstanceBuilder::new("MeshPart").with_name("UpperTorso"));
+        let arm = doc.dom.insert(model, InstanceBuilder::new("MeshPart").with_name("LeftUpperArm"));
+        let clavicle = doc.dom.insert(torso, InstanceBuilder::new("Bone")
+            .with_property("CFrame", cfv(Vec3::new(-1.0, 1.0, 0.0), Mat3::IDENTITY))
+            .with_property("Transform", cfv(Vec3::new(0.0, 5.0, 0.0), Mat3::from_rotation_z(1.0))));
+        let a0 = doc.dom.insert(clavicle, InstanceBuilder::new("Attachment")
+            .with_property("CFrame", cfv(Vec3::new(-0.5, 0.0, 0.0), Mat3::IDENTITY)));
+        let a1 = doc.dom.insert(arm, InstanceBuilder::new("Attachment")
+            .with_property("CFrame", cfv(Vec3::new(0.0, 0.5, 0.0), Mat3::IDENTITY)));
+        doc.dom.insert(arm, InstanceBuilder::new("AnimationConstraint")
+            .with_property("Attachment0", a0)
+            .with_property("Attachment1", a1));
+        let (rest, _) = assembly_rest_poses(&doc, torso);
+        let at = rest.get(&arm).expect("the arm is in the torso's assembly");
+        assert!(at.pos.abs_diff_eq(Vec3::new(-1.5, 0.5, 0.0), 1e-5), "{:?}", at.pos);
+        assert!(at.rot.abs_diff_eq(Mat3::IDENTITY, 1e-5));
     }
 
     #[test]

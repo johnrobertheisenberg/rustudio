@@ -50,7 +50,7 @@ pub fn property_with(
     put_reference(&mut out, id);
     out.extend_from_slice(&global.to_le_bytes());
     out.push(0); // Client-origin version byte (verified against Studio c2s).
-    let value = prepare_value(ty, value)?;
+    let value = prepare_value(ty, &collision_group_wire(name, value))?;
     encode_value(&mut out, schema, ty, &value, true)?;
     append_shared(&mut out, &value, sent);
     out.push(0); // End of item list.
@@ -108,6 +108,30 @@ fn encode_tagged(out: &mut Vec<u8>, schema: &Schema, value: &PropValue, compress
         out.extend_from_slice(&index.to_le_bytes());
     }
     encode_value(out,schema,ty,value,compress_content)
+}
+
+/// A part's CollisionGroup as the wire's CollisionGroupReplicate: the
+/// group's index byte, then its name (empty for Default). An index of -1
+/// (0xff) leaves the receiver to find the group by name, as a server sends
+/// for a group it hasn't registered [verified: Studio 0.748
+/// `BasePart::getCollisionGroupReplicateCallback`@0x100ca56d2 writes the
+/// index byte then the name; `deprecatedSetCollisionGroupReplicateCallback`
+/// @0x100ca54f8 reads the index from byte 0 (negative → -1) and the name
+/// from the rest; a game server sent "\x06Corpse" and "\xffMap"].
+fn collision_group_wire<'a>(name: &str, value: &'a PropValue) -> std::borrow::Cow<'a, PropValue> {
+    match value {
+        PropValue::String(group) if name == "CollisionGroup" => {
+            let mut bytes = Vec::with_capacity(group.len() + 1);
+            if group == "Default" {
+                bytes.push(0);
+            } else {
+                bytes.push(0xff);
+                bytes.extend_from_slice(group.as_bytes());
+            }
+            std::borrow::Cow::Owned(PropValue::BinaryString(bytes))
+        }
+        value => std::borrow::Cow::Borrowed(value),
+    }
 }
 
 pub fn wire_name(name: &str) -> &str {
@@ -532,7 +556,7 @@ fn new_object(
         // send references that way (live_sync defers them past every create).
         if prop.ty==0x1c && !references {skipped.push((name.clone(),format!("{class}.{name} is a reference: send it as a property change after the create")));continue;}
         // Encode once here so a value without a wire form drops only itself.
-        let value=match prepare_value(prop.ty,value) {Ok(v)=>v,Err(e)=>{skipped.push((name.clone(),e));continue;}};
+        let value=match prepare_value(prop.ty,&collision_group_wire(name,value)) {Ok(v)=>v,Err(e)=>{skipped.push((name.clone(),e));continue;}};
         if let Err(e)=encode_value(&mut Vec::new(),schema,prop.ty,&value,false) {skipped.push((name.clone(),format!("{class}.{name}: {e}")));continue;}
         let canonical = name.as_str() == prop.name.as_str();
         encoded.push((pi as u8, canonical, prop.ty, value));

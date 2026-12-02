@@ -270,6 +270,10 @@ pub struct World {
     pub layout_gen_seen: u64,
     /// GUI instances with live connections or waiters.
     pub gui_listening: rustc_hash::FxHashSet<Ref>,
+    /// The ScrollingFrames among `gui_listening` (a class never changes):
+    /// `ext::fire_layout_changes` checks them each pass without reading the
+    /// class of every listened GUI.
+    pub scroll_listening: rustc_hash::FxHashSet<Ref>,
     pub layout_listening: rustc_hash::FxHashSet<Ref>,
     /// Newly listened GUI objects and the listened objects drawn last pass.
     pub listen_new: rustc_hash::FxHashSet<Ref>,
@@ -286,6 +290,26 @@ pub struct World {
     pub abs_all: bool,
     pub(crate) layout_dirty: rustc_hash::FxHashSet<Ref>,
     pub(crate) read_layout: rustc_hash::FxHashMap<Ref, ext::ReadLayout>,
+    /// Boxes `ext::abs_now` worked out for reads, kept across frames until
+    /// something they depend on changes: a script reading the same undrawn
+    /// objects again (a game's marquee poll: 277 labels every 0.5 s,
+    /// most in hidden menus) laid each one out again on every read.
+    /// `abs_memo_key`: what they all depend on (the view, the device, the
+    /// text faces). `abs_stamps`: when each object (or what it lays out)
+    /// last changed, by `abs_clock`. `abs_epoch` moves with the journal and
+    /// the drawn layout (`abs_epoch_key`); a read kept in the current one
+    /// is not checked again. `abs_holders`: the non-GUI objects on the way
+    /// up of a kept read (a Folder, a Model holding frames).
+    pub(crate) abs_memo: rustc_hash::FxHashMap<Ref, ext::AbsMemo>,
+    pub(crate) abs_memo_key: Option<ext::AbsMemoKey>,
+    pub(crate) abs_stamps: rustc_hash::FxHashMap<Ref, u64>,
+    pub(crate) abs_clock: u64,
+    pub(crate) abs_epoch: u64,
+    pub(crate) abs_epoch_key: (u64, u64),
+    pub(crate) abs_holders: rustc_hash::FxHashSet<Ref>,
+    /// TextBounds measured for reads of undrawn text (`ext::text_bounds_kept`),
+    /// kept like `abs_memo`.
+    pub(crate) text_memo: rustc_hash::FxHashMap<Ref, ext::TextMemo>,
     /// The collector (`Runtime::collect`): how many unparented instances
     /// were left watched after its last pass, and whether that pass saw new
     /// ones or freed any (`Runtime::gc_step` works faster then).
@@ -846,6 +870,7 @@ impl World {
             kbm_quiet: false,
             layout_gen_seen: 0,
             gui_listening: Default::default(),
+            scroll_listening: Default::default(),
             layout_listening: Default::default(),
             listen_new: Default::default(),
             abs_laid: Default::default(),
@@ -855,6 +880,14 @@ impl World {
             abs_all: true,
             layout_dirty: Default::default(),
             read_layout: Default::default(),
+            abs_memo: Default::default(),
+            abs_memo_key: None,
+            abs_stamps: Default::default(),
+            abs_clock: 0,
+            abs_epoch: 0,
+            abs_epoch_key: (u64::MAX, u64::MAX),
+            abs_holders: Default::default(),
+            text_memo: Default::default(),
             orphans_seen: 0,
             gc_busy: true,
             gc_cut: false,
@@ -929,6 +962,9 @@ impl World {
         let Some(class) = self.d().class_of(r) else { return };
         if doc::is_a(&class, "GuiBase2d") {
             self.gui_listening.insert(r);
+            if class == "ScrollingFrame" {
+                self.scroll_listening.insert(r);
+            }
             if first && seed_box {
                 ext::seed_unlaid(self, r);
             }
@@ -942,6 +978,7 @@ impl World {
 
     fn forget_layout_listener(&mut self, r: Ref) {
         self.gui_listening.remove(&r);
+        self.scroll_listening.remove(&r);
         self.layout_listening.remove(&r);
         self.layout_content.remove(&r);
         self.listen_new.remove(&r);
@@ -3071,8 +3108,15 @@ fn set_parent_opts(lua: &Lua, r: Ref, new_parent: Ref, replicate: bool, stop_scr
                 .collect();
             w.requests.removed_sounds.extend(removed);
         }
-        if old.is_some() && w.d().class_of(r).is_some_and(|c| doc::is_a(&c, "GuiBase2d") || doc::is_a(&c, "UIComponent")) {
-            ext::invalidate_layout_parent(&mut w, old);
+        if old.is_some() {
+            let class = w.d().class_of(r);
+            let component = class.is_some_and(|c| doc::is_a(&c, "UIComponent"));
+            if component || class.is_some_and(|c| doc::is_a(&c, "GuiBase2d")) {
+                ext::invalidate_layout_parent(&mut w, old, component);
+            } else {
+                // (a Folder or Model of GUI objects leaving a GUI object)
+                ext::note_child_left(&mut w, old, false);
+            }
         }
         w.dm().dom.transfer_within(r, new_parent);
         if new_parent.is_none() {
@@ -5243,22 +5287,132 @@ fn pivot_to(lua: &Lua, r: Ref, target: Xform) -> mlua::Result<()> {
     move_model(lua, r, target, None, doc::is_a(&class, "Model"))
 }
 
-fn move_model(lua: &Lua, r: Ref, target: Xform, primary: Option<(Ref, Xform)>, is_model: bool) -> mlua::Result<()> {
-    let (pivot, parts) = {
+/// The BasePart descendants (in `descendants_of` order) of models scripts
+/// move or measure: a first-person viewmodel PivotTo'd every RenderStepped
+/// is a few dozen parts among hundreds of attachments, sounds and effects,
+/// all walked per call. Kept until a tree mark inside the model
+/// (`Reader::ModelParts`); each part's parent is kept too and checked on
+/// use, so one moved without a mark is noticed.
+#[derive(Default)]
+struct ModelParts {
+    doc_id: u64,
+    lists: rustc_hash::FxHashMap<Ref, ModelPartList>,
+    trees: Vec<Ref>,
+}
+
+struct ModelPartList {
+    /// (part, its parent when listed)
+    parts: std::rc::Rc<[(Ref, Ref)]>,
+    /// The model and every descendant.
+    members: rustc_hash::FxHashSet<Ref>,
+}
+
+/// `model`'s BasePart descendants (itself first when it is one), each with
+/// its parent when listed (see `ModelParts`).
+pub(crate) fn model_parts(lua: &Lua, model: Ref) -> mlua::Result<std::rc::Rc<[(Ref, Ref)]>> {
+    if lua.app_data_ref::<ModelParts>().is_none() {
+        lua.set_app_data(ModelParts::default());
+    }
+    let mut w = world(lua)?;
+    let d = w.dm();
+    let mut c = lua
+        .app_data_mut::<ModelParts>()
+        .ok_or_else(|| rt_err("model part lists missing"))?;
+    let c = &mut *c;
+    if c.doc_id != d.id || c.lists.is_empty() {
+        c.lists.clear();
+        c.doc_id = d.id;
+        d.discard_marks_for(doc::Reader::ModelParts);
+    } else {
+        let trees = &mut c.trees;
+        trees.clear();
+        let current = d.visit_marks_for(doc::Reader::ModelParts, |m| {
+            if let doc::Mark::Tree(t) = *m {
+                trees.push(t);
+            }
+        });
+        if !current {
+            c.lists.clear();
+        }
+        for &t in &c.trees {
+            // A member moved or went away, or something arrived under a model.
+            c.lists.retain(|_, e| !e.members.contains(&t));
+            let mut up = d.dom.get_by_ref(t).map(|i| i.parent());
+            while let Some(p) = up.filter(|p| p.is_some()) {
+                c.lists.remove(&p);
+                up = d.dom.get_by_ref(p).map(|i| i.parent());
+            }
+        }
+    }
+    if let Some(e) = c.lists.get(&model) {
+        return Ok(e.parts.clone());
+    }
+    if c.lists.len() >= mech::MODEL_PART_LISTS {
+        c.lists.clear();
+    }
+    let mut members = rustc_hash::FxHashSet::default();
+    let mut parts = Vec::new();
+    for i in d.dom.descendants_of(model) {
+        members.insert(i.referent());
+        if doc::is_a(&i.class, "BasePart") {
+            parts.push((i.referent(), i.parent()));
+        }
+    }
+    let parts: std::rc::Rc<[(Ref, Ref)]> = parts.into();
+    c.lists.insert(model, ModelPartList { parts: parts.clone(), members });
+    Ok(parts)
+}
+
+/// Drops `model`'s kept part list (a part in it was found moved).
+pub(crate) fn forget_model_parts(lua: &Lua, model: Ref) {
+    if let Some(mut c) = lua.app_data_mut::<ModelParts>() {
+        c.lists.remove(&model);
+    }
+}
+
+/// Each of `model`'s BasePart descendants that `read` answers for, in
+/// `descendants_of` order (from the kept list when it is current).
+pub(crate) fn model_parts_map<T>(
+    lua: &Lua,
+    model: Ref,
+    mut read: impl FnMut(&Document, Ref, &str) -> Option<T>,
+) -> mlua::Result<Vec<T>> {
+    let list = model_parts(lua, model)?;
+    {
         let w = world(lua)?;
-        let pivot = primary.map_or_else(|| model_pivot(&w, r), |(_, frame)| frame);
-        let parts: Vec<(Ref, Xform)> = w
-            .d()
-            .dom
-            .descendants_of(r)
-            .filter(|i| doc::is_a(&i.class, "BasePart"))
-            .filter_map(|i| match w.d().prop(i.referent(), "CFrame") {
-                Some(Variant::CFrame(cf)) => Some((i.referent(), Xform::from_cframe(&cf))),
-                _ => None,
-            })
-            .collect();
-        (pivot, parts)
+        let d = w.d();
+        let mut out = Vec::with_capacity(list.len());
+        let mut current = true;
+        for &(p, parent) in list.iter() {
+            let Some(i) = d.dom.get_by_ref(p).filter(|i| i.parent() == parent) else {
+                current = false;
+                break;
+            };
+            out.extend(read(d, p, i.class.as_str()));
+        }
+        if current {
+            return Ok(out);
+        }
+    }
+    forget_model_parts(lua, model);
+    let w = world(lua)?;
+    let d = w.d();
+    Ok(d.dom
+        .descendants_of(model)
+        .filter(|i| doc::is_a(&i.class, "BasePart"))
+        .filter_map(|i| read(d, i.referent(), i.class.as_str()))
+        .collect())
+}
+
+fn move_model(lua: &Lua, r: Ref, target: Xform, primary: Option<(Ref, Xform)>, is_model: bool) -> mlua::Result<()> {
+    let pivot = {
+        let w = world(lua)?;
+        primary.map_or_else(|| model_pivot(&w, r), |(_, frame)| frame)
     };
+    let parts: Vec<(Ref, Xform)> = model_parts_map(lua, r, |d, p, _| match d.prop(p, "CFrame") {
+        Some(Variant::CFrame(cf)) => Some((p, Xform::from_cframe(&cf))),
+        _ => None,
+    })?;
     let delta = cf_mul(&target, &cf_inv(&pivot));
     for (part, frame) in parts {
         let moved = if primary.is_some_and(|(root, _)| part == root) {
@@ -5483,7 +5637,7 @@ fn detach_quiet_leaf_prefix(lua: &Lua, w: &mut World, parent: Ref, first: Ref) -
     if count == 0 {
         return None;
     }
-    ext::invalidate_layout_parent(w, parent);
+    ext::invalidate_layout_parent(w, parent, true);
     let quiet = w.dm().dom.detach_children_prefix(parent, count);
     for &child in &quiet {
         w.orphans.insert(child);
@@ -5633,7 +5787,15 @@ fn attribute_value(v: &Value) -> mlua::Result<Option<Variant>> {
         Value::Boolean(b) => Some(Variant::Bool(*b)),
         Value::Number(x) => Some(Variant::Float64(*x)),
         Value::Integer(i) => Some(Variant::Float64(*i as f64)),
-        Value::String(s) => Some(Variant::String(lua_text(s))),
+        // An attribute string is bytes, not text: a place file stores it as
+        // raw bytes (attribute type 0x02, read as BinaryString), and games
+        // keep `buffer.tostring` output in one (a game's CFrame codec reads
+        // a 96-byte f64 string back on the client, which Studio runs clean).
+        // Text that isn't UTF-8 stays BinaryString so no byte is dropped.
+        Value::String(s) => Some(match std::str::from_utf8(&s.as_bytes()) {
+            Ok(t) => Variant::String(t.to_owned()),
+            Err(_) => Variant::BinaryString(s.as_bytes().to_vec().into()),
+        }),
         _ => {
             if let Some(e) = opt_ud::<LEnumItem>(v) {
                 Some(Variant::EnumItem(rbx_dom_weak::types::EnumItem {
@@ -6106,6 +6268,15 @@ fn call_method_routed(
 const PRELUDE: &str = r##"
 local rs_wait, rs_wait_signal, rs_output, rs_connect, rs_load_module, rs_index, rs_newindex = ...
 local yield, running = coroutine.yield, coroutine.running
+-- A wait where the thread can't yield (called through an engine call: a
+-- GetCore handler run from Rust) fails as the yield would, before it is
+-- queued: queued, the failed waiter was resumed anyway, out of turn, wherever
+-- its thread was next [measured: a large game's PlayerSocial thread was
+-- resumed ~1700 times a frame].
+local isyieldable = coroutine.isyieldable
+local function can_yield()
+    if not isyieldable() then error("attempt to yield across metamethod/C-call boundary", 0) end
+end
 
 -- Engine calls return (ok, ...) and errors are rethrown here without a
 -- position, like Roblox's own: pcall gets "X is not a valid member of …"
@@ -6163,6 +6334,7 @@ function Signal:ConnectParallel(fn)
 end
 function Signal:Wait()
     gate(self, "wait")
+    can_yield()
     rs_wait_signal(self.__inst, self.__name, running())
     return yield()
 end
@@ -6172,10 +6344,12 @@ function __rs_new_signal(inst, name)
 end
 
 function task.wait(t)
+    can_yield()
     rs_wait(running(), tonumber(t) or 0, false)
     return yield()
 end
 function wait(t)
+    can_yield()
     rs_wait(running(), tonumber(t) or 0, true)
     local elapsed = yield()
     return elapsed, time()
@@ -6356,16 +6530,46 @@ function __rs_lua_methods.WaitForChild(self, name, timeout)
         src, line = debug.info(lvl, "sl")
         lvl += 1
     until src == nil or (src ~= "[C]" and not string.find(src, "rustudio.", 1, true))
+    -- The waiting thread resumes when the child is added, from that
+    -- ChildAdded, so it runs before the handlers of anything added after
+    -- it, as Roblox's event-driven WaitForChild does. (Polled once a frame,
+    -- it ran after them: a game's tool controller equips the first tool
+    -- whose handler is built; one tool's handler waits on its ToolWeld,
+    -- which arrives in the batch that also brings a second tool, and the
+    -- second tool was equipped instead.) A tick each frame still checks the
+    -- name (a renamed child), the timeout and the warning.
+    local thread, armed, waiting = coroutine.running(), false, true
+    local key = tostring(name)
+    local function wake()
+        if armed and coroutine.status(thread) == "suspended" then
+            armed = false
+            task.spawn(thread)
+        end
+    end
+    local added = self.ChildAdded:Connect(function(child)
+        if child.Name == key then wake() end
+    end)
+    task.spawn(function()
+        while waiting and coroutine.status(thread) ~= "dead" do
+            task.wait()
+            wake()
+        end
+        added:Disconnect()
+    end)
     while true do
-        task.wait()
+        armed = true
+        coroutine.yield()
         c = self:FindFirstChild(name)
-        if c then return c end
-        if timeout and time() - start >= timeout then return nil end
+        if c then break end
+        if timeout and time() - start >= timeout then break end
         if not timeout and not warned and time() - start >= 5 then
             warned = true
             rs_output("warn_stack", "Infinite yield possible on '" .. full .. ":WaitForChild(\"" .. tostring(name) .. "\")'", debug.traceback(nil, 2), line)
         end
     end
+    waiting = false
+    added:Disconnect()
+    return c
 end
 -- Invoke before the callback exists yields until it is set: a
 -- BindableFunction's Invoke "yields until the corresponding callback is
@@ -7917,6 +8121,10 @@ impl Runtime {
                 w.forget_layout_listener(*x);
                 w.abs_seen.remove(x);
                 w.scroll_seen.remove(x);
+                w.abs_memo.remove(x);
+                w.text_memo.remove(x);
+                w.abs_stamps.remove(x);
+                w.abs_holders.remove(x);
                 w.started.remove(x);
                 w.orphans.remove(x);
                 w.input.sound_pos.remove(x);
@@ -9002,6 +9210,14 @@ impl Runtime {
             ("Character", Variant::Ref(c)) if c.is_some() => Some(*c),
             _ => None,
         };
+        // Workspace's groups from the server become the session's table
+        // (Roblox: `WorldRoot::deprecatedSetCollisionGroupDataCallback`
+        // decodes them into the client's CollisionGroups).
+        if let ("CollisionGroupData", Variant::BinaryString(data), Ok(w)) = (name, &v, world(&self.lua)) {
+            if w.d().class_of(r).is_some_and(|c| c == "Workspace") {
+                w.groups.lock().unwrap().load_data(data.as_ref());
+            }
+        }
         let stored = if pose_joints {
             store_prop(&self.lua, r, name, v)
         } else {
@@ -9498,6 +9714,36 @@ mod tests {
         rt.leave().output
     }
 
+    /// MeshSize reads the size a union was made at (InitialSize), not its
+    /// Size, and isn't 0 when the property itself never arrived (it is
+    /// neither saved nor replicated) [Studio: TriangleMeshPartProp's MeshSize
+    /// is getInitialSize].
+    #[test]
+    fn mesh_size_reads_the_initial_size() {
+        use rbx_dom_weak::types::Vector3;
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        d.dom.insert(ws, InstanceBuilder::new("UnionOperation").with_name("U")
+            .with_property("Size", Vector3::new(3.0, 4.0, 25.0))
+            .with_property("InitialSize", Vector3::new(3.0, 4.0, 19.375)));
+        let out = run_in_place(d, r#"
+            print("MESH", tostring(workspace.U.MeshSize))
+        "#);
+        assert!(out.iter().any(|(_, s)| s.starts_with("MESH 3, 4, 19.375")), "{out:?}");
+    }
+
+    /// Vector2 and Vector3 take `lerp` as well as `Lerp` (Studio: 2, 3 and
+    /// 2, 3, 4 halfway from (1, 2) to (3, 4) and (1, 2, 3) to (3, 4, 5)).
+    #[test]
+    fn vectors_lerp_in_lowercase_too() {
+        let out = run(r#"
+            print("V2", tostring(Vector2.new(1, 2):lerp(Vector2.new(3, 4), 0.5)))
+            print("V3", tostring(Vector3.new(1, 2, 3):lerp(Vector3.new(3, 4, 5), 0.5)))
+        "#);
+        assert!(out.iter().any(|(_, s)| s.starts_with("V2 2, 3")), "{out:?}");
+        assert!(out.iter().any(|(_, s)| s.starts_with("V3 2, 3, 4")), "{out:?}");
+    }
+
     /// A class neither the reflection database nor the API dump lists (a
     /// place saved by a newer Studio, an internal class) is still an
     /// Instance [Roblox docs: Instance]: it has Instance's members.
@@ -9516,7 +9762,9 @@ mod tests {
     }
 
     /// Text cut mid-character by `string.sub` (a display name shortened to
-    /// fit) is taken where Roblox takes any bytes: the whole characters stay.
+    /// fit) is taken where Roblox takes any bytes: in names and string
+    /// properties the whole characters stay; an attribute keeps every byte
+    /// (attribute_value: games keep `buffer.tostring` output in one).
     #[test]
     fn properties_names_and_attributes_take_non_utf8_strings() {
         let out = run(r#"
@@ -9526,9 +9774,12 @@ mod tests {
             v.Value = bad
             v.Name = bad
             f:SetAttribute("a", bad)
-            print("utf8", v.Value, v.Name, f:GetAttribute("a"), f:FindFirstChild(bad) == v)
+            local bytes = buffer.tostring(buffer.fromstring(string.pack("<dd", 1, -2.5)))
+            f:SetAttribute("b", bytes)
+            print("utf8", v.Value, v.Name, f:GetAttribute("a") == bad, f:FindFirstChild(bad) == v,
+                f:GetAttribute("b") == bytes, #f:GetAttribute("b"), typeof(f:GetAttribute("b")))
         "#);
-        assert!(out.iter().any(|(_, t)| t.starts_with("utf8 abcdef... abcdef... abcdef... true")), "{out:?}");
+        assert!(out.iter().any(|(_, t)| t.starts_with("utf8 abcdef... abcdef... true true true 16 string")), "{out:?}");
         assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
     }
 
@@ -9553,6 +9804,69 @@ mod tests {
             print("fits", roomy.TextFits, tight.TextFits)
         "#);
         assert!(out.iter().any(|(_, t)| t.starts_with("fits true false")), "{out:?}");
+    }
+
+    /// The Developer Console's Script Profiler tab: ClientStart / ClientStop
+    /// then ClientRequestData answers on OnNewData with the player and a
+    /// session in the console's JSON form, and DeserializeJSON turns the
+    /// wire form's FunctionIds / NodeIds into Children with self Duration.
+    #[test]
+    fn script_profiler_service_answers_the_console() {
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(Document::new_place(), RunMode::Play);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        let r = security::with_main_identity(&rt.lua, security::CORE, || {
+            rt.lua
+                .load(r#"
+                    local sp = game:GetService("ScriptProfilerService")
+                    local me = Instance.new("Folder")
+                    sp.OnNewData:Connect(function(player, json)
+                        local d = sp:DeserializeJSON(json)
+                        print("data", player == me, d.Version, #d.Nodes, d.SessionEndTime >= d.SessionStartTime)
+                    end)
+                    sp:ClientStart(me, 1000)
+                    sp:ClientStop(me)
+                    sp:ClientRequestData(me)
+                    local d = sp:DeserializeJSON('{"Version":2,"Categories":[{"Name":"Heartbeat","NodeId":1}],'
+                        .. '"Nodes":[{"TotalDuration":10,"FunctionIds":[1,2],"NodeIds":[2,3]},{"TotalDuration":4},{"TotalDuration":5}],'
+                        .. '"Functions":[{"Name":"a","TotalDuration":4},{"Name":"b","TotalDuration":5}]}')
+                    print("tree", d.Nodes[1].Children[1], d.Nodes[1].Children[2], d.Nodes[1].Duration,
+                        d.Nodes[2].Children, d.Nodes[2].Duration, d.Nodes[1].FunctionIds, sp:DeserializeJSON(nil))
+                "#)
+                .set_name("=core")
+                .exec()
+        });
+        assert!(r.is_ok(), "{r:?}");
+        rt.step(1.0 / 60.0);
+        let out = rt.leave().output;
+        assert!(out.iter().any(|(_, t)| t.starts_with("tree 2 3 1 nil 4 nil nil")), "{out:?}");
+        assert!(out.iter().any(|(_, t)| t.starts_with("data true 2 0 true")), "{out:?}");
+    }
+
+    /// Bytecode whose loader raises an error (a constant table keyed by a
+    /// constant not loaded yet: "table index is nil") fails to load, with
+    /// native code on. The loader used to report success with the message
+    /// where the closure goes, and the native compile of that "closure"
+    /// segfaulted (a game's LocalScript whose bytecode had been mangled into
+    /// UTF-8 text).
+    #[test]
+    fn a_loader_error_fails_the_load_with_native_code_on() {
+        let mut bytes = crate::bytecode_cache::compiler().compile("--!native\nlocal t = {zz = {}} return t").unwrap();
+        // The table constant {zz}: LBC_CONSTANT_TABLE (5) or
+        // LBC_CONSTANT_TABLE_WITH_CONSTANTS (8), one key, constant 0 ("zz"),
+        // right after the "zz" string constant (3, string 1). Point its key
+        // at the table's own slot (1), still nil while it is built.
+        let at = bytes.windows(5).position(|w| w[..2] == [3, 1] && (w[2] == 5 || w[2] == 8) && w[3..] == [1, 0]).expect("the {zz} constant");
+        bytes[at + 4] = 1;
+        let lua = Lua::new();
+        lua.enable_jit(true);
+        let err = lua.load(&bytes[..]).set_mode(mlua::chunk::ChunkMode::Binary).set_name("=T").into_function().unwrap_err();
+        assert!(err.to_string().contains("T: table index is nil"), "{err}");
+        // The stack is as it was: a good chunk loads and runs after.
+        let good = crate::bytecode_cache::compiler().compile("--!native\nreturn 1 + 2").unwrap();
+        assert_eq!(lua.load(&good[..]).set_mode(mlua::chunk::ChunkMode::Binary).eval::<i32>().unwrap(), 3);
     }
 
     #[test]
@@ -9912,6 +10226,53 @@ mod tests {
         assert!(out.iter().all(|(level, _)| *level != Level::Error), "{out:?}");
     }
 
+    /// WaitForChild resumes from the child's arrival, before the handlers
+    /// of what is added after it in the same step: the gun's handler, waiting
+    /// on its ToolWeld, finishes before the knife's, which comes whole right
+    /// after (a game that equips whichever tool's handler is built first).
+    /// Polled once a frame, the knife's ran first. The timeout and a
+    /// renamed child still end the wait.
+    #[test]
+    fn wait_for_child_resumes_when_the_child_arrives() {
+        let out = run(r#"
+            local bp = Instance.new("Folder")
+            bp.Name = "Backpack"
+            bp.Parent = workspace
+            local order = {}
+            bp.ChildAdded:Connect(function(tool)
+                tool:WaitForChild("ToolWeld")
+                table.insert(order, tool.Name)
+            end)
+            local gun = Instance.new("Folder")
+            gun.Name = "Gun"
+            gun.Parent = bp
+            task.wait()
+            task.wait()
+            local weld = Instance.new("Motor6D")
+            weld.Name = "ToolWeld"
+            weld.Parent = gun
+            local knife = Instance.new("Folder")
+            knife.Name = "Knife"
+            local kweld = Instance.new("Motor6D")
+            kweld.Name = "ToolWeld"
+            kweld.Parent = knife
+            knife.Parent = bp
+            task.wait()
+            task.wait()
+            print("order " .. table.concat(order, ","))
+            print("timeout " .. tostring(workspace:WaitForChild("Nope", 0.1)))
+            local f = Instance.new("Folder")
+            f.Name = "x"
+            f.Parent = workspace
+            task.delay(0.1, function() f.Name = "Renamed" end)
+            print("renamed " .. workspace:WaitForChild("Renamed").Name)
+        "#);
+        let has = |want: &str| out.iter().any(|(_, s)| s.starts_with(want));
+        assert!(has("order Gun,Knife "), "{out:?}");
+        assert!(has("timeout nil "), "{out:?}");
+        assert!(has("renamed Renamed "), "{out:?}");
+    }
+
     #[test]
     fn native_attribute_reads_keep_luau_types() {
         let out = run(r#"
@@ -10027,6 +10388,43 @@ mod tests {
         "#);
         assert!(
             out.iter().any(|(level, line)| *level == Level::Info && line.starts_with("legacy primary part frame")),
+            "{out:?}"
+        );
+    }
+
+    /// PivotTo and GetBoundingBox keep a model's part list between calls:
+    /// parts added (deep or shallow), removed, or carried out inside a
+    /// folder between calls are seen at the next call.
+    #[test]
+    fn kept_model_part_lists_follow_tree_changes() {
+        let out = run(r#"
+            local function near(v, w) return (v - w).Magnitude < 1e-4 end
+            local m = Instance.new("Model")
+            local a = Instance.new("Part") a.Anchored = true a.Size = Vector3.new(4, 1, 2) a.Position = Vector3.new(0, 0, 0) a.Parent = m
+            local f = Instance.new("Folder") f.Parent = m
+            local b = Instance.new("Part") b.Anchored = true b.Size = Vector3.new(4, 1, 2) b.Position = Vector3.new(4, 0, 0) b.Parent = f
+            m.PrimaryPart = a m.Parent = workspace
+            m:PivotTo(CFrame.new(0, 10, 0))
+            assert(near(b.Position, Vector3.new(4, 10, 0)), "b " .. tostring(b.Position))
+            local inner = Instance.new("Folder") inner.Parent = f
+            local c = Instance.new("Part") c.Anchored = true c.Size = Vector3.new(4, 1, 2) c.Position = Vector3.new(0, 10, 8) c.Parent = inner
+            m:PivotTo(CFrame.new(0, 20, 0))
+            assert(near(c.Position, Vector3.new(0, 20, 8)), "c " .. tostring(c.Position))
+            local _, size = m:GetBoundingBox()
+            assert(near(size, Vector3.new(8, 1, 10)), "size " .. tostring(size))
+            f.Parent = workspace
+            m:PivotTo(CFrame.new(0, 30, 0))
+            assert(near(b.Position, Vector3.new(4, 20, 0)) and near(c.Position, Vector3.new(0, 20, 8)), "carried out")
+            _, size = m:GetBoundingBox()
+            assert(near(size, Vector3.new(4, 1, 2)), "size after " .. tostring(size))
+            a:Destroy()
+            local d = Instance.new("Part") d.Anchored = true d.Position = Vector3.new(0, 30, 0) d.Parent = m
+            m:PivotTo(CFrame.new(0, 40, 0))
+            assert(near(d.Position, Vector3.new(0, 40, 0)), "d " .. tostring(d.Position))
+            print("model part lists ok")
+        "#);
+        assert!(
+            out.iter().any(|(level, line)| *level == Level::Info && line.starts_with("model part lists ok")),
             "{out:?}"
         );
     }
@@ -11344,6 +11742,123 @@ mod weld_offset_tests {
         let out = w.output;
         assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
         assert!(out.iter().any(|(_, s)| s.starts_with("TOPBAR 128 72")), "{out:?}");
+    }
+
+    /// Box reads of undrawn objects are kept between reads (`ext::abs_now`'s
+    /// memo) while nothing changed, and a change above them (an ancestor's
+    /// Size / Position, or its text) is in the next read, as Studio lays out
+    /// on the read.
+    #[test]
+    fn kept_box_reads_follow_a_change_above() {
+        let mut d = Document::new_place();
+        let players = d.find_child(d.dom.root_ref(), "Players").unwrap();
+        let p = d.dom.insert(players, InstanceBuilder::new("Player").with_name("Local"));
+        let pg = d.dom.insert(p, InstanceBuilder::new("PlayerGui").with_name("PlayerGui"));
+        let s = d.dom.insert(
+            pg,
+            InstanceBuilder::new("LocalScript").with_property(
+                "Source",
+                r#"
+                    local sg = Instance.new("ScreenGui")
+                    local outer = Instance.new("Frame")
+                    outer.Size = UDim2.new(0, 400, 0, 200)
+                    outer.Position = UDim2.new(0, 10, 0, 20)
+                    outer.Parent = sg
+                    local inner = Instance.new("Frame")
+                    inner.Size = UDim2.new(0.5, 0, 0.5, 0)
+                    inner.Position = UDim2.new(0.5, 0, 0, 5)
+                    inner.Parent = outer
+                    local label = Instance.new("TextLabel")
+                    label.Size = UDim2.new(1, 0, 0.5, 0)
+                    label.Text = ""
+                    label.Parent = inner
+                    sg.Parent = script.Parent
+                    local function box(o) return tostring(o.AbsolutePosition) .. " " .. tostring(o.AbsoluteSize) end
+                    local a1, a2 = box(label), box(label)
+                    assert(a1 == a2, a1 .. " / " .. a2)
+                    assert(label.AbsoluteSize.X == 200 and label.AbsoluteSize.Y == 50, a1)
+                    local y0 = label.AbsolutePosition.Y
+                    assert(label.AbsolutePosition.X == 210 and inner.AbsolutePosition.Y == y0, a1)
+                    outer.Size = UDim2.new(0, 600, 0, 200)
+                    assert(label.AbsoluteSize.X == 300 and label.AbsolutePosition.X == 310, box(label))
+                    outer.Position = UDim2.new(0, 10, 0, 40)
+                    assert(label.AbsolutePosition.Y == y0 + 20, box(label))
+                    assert(inner.AbsolutePosition.Y == y0 + 20, box(inner))
+                    local t0 = label.TextBounds
+                    assert(t0 == label.TextBounds and t0.X == 0, tostring(t0))
+                    label.Text = "Hello"
+                    assert(label.TextBounds.Y > 0, tostring(label.TextBounds))
+                    print("KEPT", box(label))
+                "#
+                .to_string(),
+            ),
+        );
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(d, RunMode::Play);
+        w.side = Side::Client;
+        w.input.view_size = [1000.0, 600.0];
+        // (A host-numbered drawn layout, as Play hands over: reads are kept.)
+        w.input.gui_layout_gen = 1;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        let w = rt.leave();
+        assert!(!w.abs_memo.is_empty(), "the reads were kept");
+        let out = w.output;
+        assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
+        assert!(out.iter().any(|(_, s)| s.starts_with("KEPT")), "{out:?}");
+    }
+
+    /// A game script's GetCore waits for a CoreScript handler that yields
+    /// (GetBlockedUserIds asks the web) and gets its answer; before, the
+    /// handler ran from Rust and its yield failed, and the caller's thread
+    /// was then resumed out of turn every frame.
+    #[test]
+    fn get_core_waits_for_a_yielding_handler() {
+        let mut d = Document::new_place();
+        let players = d.find_child(d.dom.root_ref(), "Players").unwrap();
+        let p = d.dom.insert(players, InstanceBuilder::new("Player").with_name("Local"));
+        let pg = d.dom.insert(p, InstanceBuilder::new("PlayerGui").with_name("PlayerGui"));
+        let s = d.dom.insert(
+            pg,
+            InstanceBuilder::new("LocalScript").with_property(
+                "Source",
+                r#"
+                    local sg = game:GetService("StarterGui")
+                    local resumed = 0
+                    task.spawn(function()
+                        local v = sg:GetCore("SlowList")
+                        resumed += 1
+                        print("GOT", typeof(v), v[1], sg:GetCore("TopbarEnabled"))
+                    end)
+                    task.wait(0.2)
+                    print("RESUMED", resumed)
+                "#
+                .to_string(),
+            ),
+        );
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(d, RunMode::Play);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        let f = rt.lua.load(r#"
+            game:GetService("StarterGui"):RegisterGetCore("SlowList", function()
+                task.wait()
+                return { 42 }
+            end)
+        "#).into_function().unwrap();
+        let th = rt.lua.create_thread(f).unwrap();
+        crate::runtime::security::set(&th, crate::runtime::security::CORE);
+        th.resume::<()>(()).unwrap();
+        rt.run_script(s);
+        for _ in 0..20 {
+            rt.step(1.0 / 60.0);
+        }
+        let out = rt.leave().output;
+        assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
+        assert!(out.iter().any(|(_, s)| s.starts_with("GOT table 42 true ")), "{out:?}");
+        assert!(out.iter().any(|(_, s)| s.starts_with("RESUMED 1 ")), "{out:?}");
     }
 
     #[test]

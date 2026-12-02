@@ -6,7 +6,8 @@ local M, R = ...
 -- R: Rust helpers (players_chat.rs `install`):
 --   fire(inst, event, ...), create(class), side() -> "Server"|"Client"|"Run",
 --   web(kind, a, b) -> 0, value | 1, error | 2 (pending), guid(),
---   load_character(player), kick(player, message), pages(inst, rows, size)
+--   load_character(player), kick(player, message), pages(inst, rows, size),
+--   text_source_of(channel, user_id), text_channels(root)
 
 -- Services are looked up when used (this loads before `game` exists).
 local svc = setmetatable({}, { __index = function(_, k) return game:GetService(k) end })
@@ -428,10 +429,10 @@ local function channel_ok(ch, what)
 	end
 end
 
+-- The first child that IsA TextSource with this UserId (R.text_source_of:
+-- the same walk without an Instance made for every child).
 local function source_of(ch, uid)
-	for _, s in ch:GetChildren() do
-		if s:IsA("TextSource") and s.UserId == uid then return s end
-	end
+	return R.text_source_of(ch, uid)
 end
 
 -- The default PrefixText: the sender's DisplayName and a colon in its name
@@ -1265,9 +1266,10 @@ local function server_sources()
 		end
 	end
 
-	-- 2. Any TextChannel with AddPlayersOnJoin == true
-	for _, ch in T:GetDescendants() do
-		if ch:IsA("TextChannel") and ch.AddPlayersOnJoin then
+	-- 2. Any TextChannel with AddPlayersOnJoin == true (R.text_channels:
+	-- the service's descendants that are TextChannels, in GetDescendants order)
+	for _, ch in R.text_channels(T) do
+		if ch.AddPlayersOnJoin then
 			for _, p in players do
 				make_text_source(ch, p, true)
 			end
@@ -1286,11 +1288,9 @@ local function server_sources()
 		if not present[uid] then
 			sourced[p] = nil
 			player_team_channel[p] = nil
-			for _, ch in T:GetDescendants() do
-				if ch:IsA("TextChannel") then
-					local s = source_of(ch, uid)
-					if s then s:Destroy() end
-				end
+			for _, ch in R.text_channels(T) do
+				local s = source_of(ch, uid)
+				if s then s:Destroy() end
 			end
 		end
 	end

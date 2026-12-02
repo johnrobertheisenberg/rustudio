@@ -109,16 +109,7 @@ impl Drop for Scope {
         } else {
             t0.elapsed().as_secs_f64() * 1000.0
         };
-        SECTIONS.with(|s| {
-            let mut s = s.borrow_mut();
-            match s.iter_mut().find(|e| std::ptr::eq(e.0, self.name) || e.0 == self.name) {
-                Some(e) => {
-                    e.1 += ms;
-                    e.2 += 1;
-                }
-                None => s.push((self.name, ms, 1)),
-            }
-        });
+        add(self.name, ms, 1);
     }
 }
 
@@ -389,10 +380,17 @@ pub fn add(name: &'static str, ms: f64, calls: u64) {
     }
     SECTIONS.with(|s| {
         let mut s = s.borrow_mut();
-        match s.iter_mut().find(|e| std::ptr::eq(e.0, name) || e.0 == name) {
-            Some(e) => {
-                e.1 += ms;
-                e.2 += calls;
+        // By address first (each name is mostly one literal, so the text
+        // isn't compared against every section on each scope's drop), then
+        // by text, for a name written in two places.
+        let at = s
+            .iter()
+            .position(|e| std::ptr::eq(e.0, name))
+            .or_else(|| s.iter().position(|e| e.0 == name));
+        match at {
+            Some(i) => {
+                s[i].1 += ms;
+                s[i].2 += calls;
             }
             None => s.push((name, ms, calls)),
         }

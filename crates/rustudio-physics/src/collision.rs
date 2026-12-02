@@ -455,7 +455,33 @@ pub fn shape_from_hulls(hulls: &[Vec<Vec3>], size: Vec3) -> Option<rp::SharedSha
 /// (the 26 of a cube's faces, edges and corners plus 24 between them): the
 /// touch shape of a moving non-colliding mesh, which is re-bounded every
 /// step. Hulls with few points are returned as they are.
+///
+/// Each input's result is kept: the same (cached) mesh shape is reduced
+/// again whenever a body is built or a character's signature is checked,
+/// which for a character's non-colliding mesh accessories was every frame
+/// (measured: ~2 % of a large game's gameplay thread). The input is held
+/// with its entry, so its address isn't reused while listed.
 pub fn touch_hull(s: &rp::SharedShape) -> rp::SharedShape {
+    type Done = HashMap<usize, (rp::SharedShape, rp::SharedShape)>;
+    thread_local! {
+        static DONE: std::cell::RefCell<Done> = Default::default();
+    }
+    let key = Arc::as_ptr(&s.0) as *const () as usize;
+    if let Some(out) = DONE.with(|m| m.borrow().get(&key).map(|(_, out)| out.clone())) {
+        return out;
+    }
+    let out = touch_hull_uncached(s);
+    DONE.with(|m| {
+        let mut m = m.borrow_mut();
+        if m.len() >= 4096 {
+            m.clear();
+        }
+        m.insert(key, (s.clone(), out.clone()));
+    });
+    out
+}
+
+fn touch_hull_uncached(s: &rp::SharedShape) -> rp::SharedShape {
     let Some(c) = s.as_convex_polyhedron() else { return s.clone() };
     let pts = c.points();
     if pts.len() <= 50 {

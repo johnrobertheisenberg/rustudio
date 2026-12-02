@@ -208,6 +208,190 @@ pub struct GuiBatch {
     pub wrap: bool,
     pub vertices: Vec<GuiVertex>,
     pub indices: Vec<u32>,
+    /// A SurfaceGui's kept canvas meshes instead (`vertices` and `indices`
+    /// empty): the GPU puts them where `SurfaceRun::place` says.
+    pub surface: Option<SurfaceRun>,
+}
+
+impl GuiBatch {
+    /// Whether it draws no triangle.
+    pub fn is_empty(&self) -> bool {
+        self.indices.is_empty() && self.surface.as_ref().is_none_or(|s| s.meshes.iter().all(|m| m.indices.is_empty()))
+    }
+}
+
+/// One SurfaceGui's items with one texture, in drawing order: their egui
+/// meshes in canvas units, as the GUI walk keeps them. The GPU projects
+/// each vertex (`vs_surface`), as it does a part's: a kept mesh is uploaded
+/// once and drawn from then on with the frame's `SurfacePlace`, with no
+/// work per vertex on the CPU. Where the CPU split triangles until
+/// screen-space interpolation came within `GUI_SURFACE_AFFINE_ERR_PX` of
+/// perspective-correct, the GPU interpolates perspective-correctly; where
+/// it cut them at the near plane, the GPU clips them at the same plane
+/// (reverse-Z clip z ≤ w is view depth ≥ `NEAR`).
+#[derive(Clone)]
+pub struct SurfaceRun {
+    /// The SurfaceGui: one placement per GUI per frame.
+    pub root: rbx_dom_weak::types::Ref,
+    pub place: SurfacePlace,
+    pub meshes: Vec<std::sync::Arc<egui::epaint::Mesh>>,
+}
+
+/// Where a SurfaceGui's canvas is this frame: canvas (x, y) to reverse-Z
+/// clip space, x · clip[0] + y · clip[1] + clip[2], and to its world point
+/// less the camera's (fog distance), x · rel[0] + y · rel[1] + rel[2]
+/// (xyz); rel[2].w is the GUI's light factor.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct SurfacePlace {
+    pub clip: [[f32; 4]; 3],
+    pub rel: [[f32; 4]; 3],
+}
+
+/// A kept SurfaceGui vertex: canvas position, egui's UV and colour, and
+/// the slot of its GUI's `SurfacePlace` in the frame's list.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+struct SurfaceVertex {
+    pos: [f32; 2],
+    uv: [f32; 2],
+    color: [u8; 4],
+    slot: u32,
+}
+
+/// Appends one of a SurfaceGui's kept meshes, starting a new batch when the
+/// texture or the GUI changes (so later items stay over earlier ones).
+pub fn push_surface(batches: &mut Vec<GuiBatch>, root: rbx_dom_weak::types::Ref, place: SurfacePlace, mesh: std::sync::Arc<egui::epaint::Mesh>) {
+    let texture = mesh.texture_id;
+    if let Some(run) = batches.last_mut().filter(|b| b.texture == Some(texture) && !b.wrap).and_then(|b| b.surface.as_mut()) {
+        if run.root == root {
+            run.meshes.push(mesh);
+            return;
+        }
+    }
+    batches.push(GuiBatch { texture: Some(texture), surface: Some(SurfaceRun { root, place, meshes: vec![mesh] }), ..Default::default() });
+}
+
+/// The SurfaceGui meshes kept on the GPU (`SurfaceRun`): their vertices in
+/// one buffer, each mesh uploaded the first frame its GUI draws it and
+/// drawn from there while it is kept. A full buffer starts over with the
+/// frame's meshes alone, in one twice their size.
+#[derive(Default)]
+struct SurfaceStore {
+    buf: Option<wgpu::Buffer>,
+    /// Vertices `buf` holds, and how many are taken.
+    cap: usize,
+    used: usize,
+    /// (mesh, slot) → the mesh (kept: its address is the key) and its first
+    /// vertex in `buf`.
+    entries: rustc_hash::FxHashMap<(usize, u32), (std::sync::Arc<egui::epaint::Mesh>, u32)>,
+    /// Each SurfaceGui's slot (`SurfaceVertex::slot`), until the next start over.
+    slots: rustc_hash::FxHashMap<rbx_dom_weak::types::Ref, u32>,
+    /// This frame's placements, by slot.
+    places: Vec<SurfacePlace>,
+    /// Vertices of `buf` from `write_at` on (to `used`) not written yet:
+    /// written before the frame's draws (`flushed`), or by a later frame's
+    /// if this one draws nothing.
+    pending: Vec<SurfaceVertex>,
+    write_at: usize,
+    /// The most slots the placements' binding holds (a uniform array
+    /// without storage buffers), or none.
+    slot_cap: Option<usize>,
+}
+
+impl SurfaceStore {
+    /// Makes room for and stages the frame's new meshes, and lays out its
+    /// placements. `alloc(buf, vertices)` puts a buffer holding at least
+    /// that many in `buf` and returns how many it holds (0: none). False:
+    /// nothing to draw.
+    fn prepare(&mut self, batches: &[GuiBatch], mut alloc: impl FnMut(&mut Option<wgpu::Buffer>, usize) -> usize) -> bool {
+        let runs = || batches.iter().filter_map(|b| b.surface.as_ref());
+        if runs().next().is_none() {
+            return false;
+        }
+        // (slots of GUIs long gone pile up: start over past a bound)
+        let roots = runs().map(|r| r.root).collect::<rustc_hash::FxHashSet<_>>().len();
+        let bound = (roots * 4 + 256).min(self.slot_cap.unwrap_or(usize::MAX));
+        if roots > bound {
+            return false;
+        }
+        if self.slots.len() > bound {
+            self.start_over();
+        }
+        let mut fresh = Vec::new();
+        for attempt in 0..2 {
+            let (mut new, mut all) = (0usize, 0usize);
+            fresh.clear();
+            for run in runs() {
+                let next = self.slots.len() as u32;
+                let slot = *self.slots.entry(run.root).or_insert(next);
+                for m in &run.meshes {
+                    all += m.vertices.len();
+                    let key = (std::sync::Arc::as_ptr(m) as usize, slot);
+                    if let std::collections::hash_map::Entry::Vacant(e) = self.entries.entry(key) {
+                        e.insert((m.clone(), (self.used + new) as u32));
+                        new += m.vertices.len();
+                        fresh.push(key);
+                    }
+                }
+            }
+            if self.used + new <= self.cap {
+                if self.pending.is_empty() {
+                    self.write_at = self.used;
+                }
+                self.used += new;
+                break;
+            }
+            // Full: only the frame's meshes, from the start.
+            self.start_over();
+            if attempt == 1 {
+                return false;
+            }
+            self.cap = alloc(&mut self.buf, (all * 2).next_power_of_two().max(1 << 16));
+        }
+        for key in &fresh {
+            let (m, _) = &self.entries[key];
+            self.pending.extend(m.vertices.iter().map(|v| SurfaceVertex {
+                pos: [v.pos.x, v.pos.y],
+                uv: [v.uv.x, v.uv.y],
+                color: v.color.to_array(),
+                slot: key.1,
+            }));
+        }
+        if self.slot_cap.is_some_and(|cap| self.slots.len() > cap) {
+            // (older GUIs' slots fill the binding: the next frame starts over)
+            self.start_over();
+            return false;
+        }
+        self.places.clear();
+        self.places.resize(self.slots.len(), SurfacePlace::default());
+        for run in runs() {
+            self.places[self.slots[&run.root] as usize] = run.place;
+        }
+        true
+    }
+
+    /// The staged vertices are in `buf`.
+    fn flushed(&mut self) {
+        self.pending.clear();
+    }
+
+    fn start_over(&mut self) {
+        self.entries.clear();
+        self.slots.clear();
+        self.pending.clear();
+        (self.used, self.write_at) = (0, 0);
+    }
+
+    /// A run's triangles as indices into `buf` (after `prepare`).
+    fn indices(&self, run: &SurfaceRun, out: &mut Vec<u32>) {
+        let Some(&slot) = self.slots.get(&run.root) else { return };
+        for m in &run.meshes {
+            if let Some((_, base)) = self.entries.get(&(std::sync::Arc::as_ptr(m) as usize, slot)) {
+                out.extend(m.indices.iter().map(|i| base + i));
+            }
+        }
+    }
 }
 
 /// Appends a mesh's triangles, starting a new batch when the texture changes
@@ -244,7 +428,7 @@ pub fn push(batches: &mut Vec<GuiBatch>, texture: egui::TextureId, vertices: imp
 
 /// `push`, with the texture sampled repeating (`wrap`) or clamped.
 pub fn push_wrap(batches: &mut Vec<GuiBatch>, texture: egui::TextureId, wrap: bool, vertices: impl IntoIterator<Item = GuiVertex>, indices: &[u32]) {
-    if batches.last().is_none_or(|b| b.texture != Some(texture) || b.wrap != wrap) {
+    if batches.last().is_none_or(|b| b.texture != Some(texture) || b.wrap != wrap || b.surface.is_some()) {
         batches.push(GuiBatch { texture: Some(texture), wrap, ..Default::default() });
     }
     let b = batches.last_mut().expect("batch");
@@ -277,7 +461,8 @@ struct VOut {
     @location(7) uv2: vec2<f32>,
     @location(8) @interpolate(flat) blend: f32,
     @location(9) @interpolate(flat) soft: vec2<f32>,
-    // The clip w (view depth) at the pixel, for soft particles.
+    // The clip w (view depth) at the pixel, for soft particles; also > 0
+    // for SurfaceGuis (`vs_surface`), whose depth is the pixel's own.
     @location(10) vw: f32,
     @location(11) beam_sun: vec3<f32>,
     @location(12) world: vec3<f32>,
@@ -310,6 +495,9 @@ struct Glass { x: vec4<f32>, y: vec4<f32>, z: vec4<f32>, pos: vec4<f32> };
 @group(0) @binding(7) var<storage, read> glass_idx: array<u32>;
 @group(1) @binding(0) var tex: texture_2d<f32>;
 @group(1) @binding(1) var samp: sampler;
+// SurfaceGuis' placements this frame (SurfacePlace), by slot.
+struct Place { clip: array<vec4<f32>, 3>, rel: array<vec4<f32>, 3> };
+@group(0) @binding(8) var<storage, read> places: array<Place>;
 
 @vertex
 fn vs(v: VIn) -> VOut {
@@ -329,6 +517,30 @@ fn vs(v: VIn) -> VOut {
     o.beam_grid = 0.0;
     o.world = vec3<f32>(0.0);
     o.dist = v.dist;
+    return o;
+}
+
+// A SurfaceGui's kept canvas vertex (SurfaceVertex), projected by its
+// GUI's placement: clipped at the near plane and interpolated
+// perspective-correctly by the GPU.
+struct SurfaceIn {
+    @location(0) pos: vec2<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) color: vec4<f32>,
+    @location(3) slot: u32,
+};
+@vertex
+fn vs_surface(v: SurfaceIn) -> VOut {
+    var o: VOut;
+    let s = places[v.slot];
+    o.pos = s.clip[0] * v.pos.x + s.clip[1] * v.pos.y + s.clip[2];
+    o.vw = o.pos.w;
+    o.alpha_mul = 1.0;
+    o.uv = v.uv;
+    o.uv2 = v.uv;
+    o.color = v.color;
+    o.light = vec3<f32>(s.rel[2].w);
+    o.dist = length(s.rel[0].xyz * v.pos.x + s.rel[1].xyz * v.pos.y + s.rel[2].xyz);
     return o;
 }
 
@@ -611,6 +823,12 @@ fn vs_sparkles(v: ParticleIn, @builtin(vertex_index) vi: u32) -> VOut {
     return o;
 }
 
+// A world GUI pixel's reverse-Z depth: its vertices' (billboards: the
+// anchor's), or for a SurfaceGui (`vs_surface`) the pixel's own.
+fn gui_depth(in: VOut) -> f32 {
+    return select(in.depth, in.pos.z, in.vw > 0.0);
+}
+
 // shader.wgsl fog_amount: Lighting's FogStart / FogEnd fog (exp2, not linear),
 // under water Studio's exp2, or Atmosphere's exp2 (fog.z 3).
 fn fog_amount(d: f32) -> f32 {
@@ -673,7 +891,7 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
         }
     }
     // (effects: their own clip z / w)
-    let depth = select(in.depth, in.pos.z, in.fx > 0.5);
+    let depth = select(gui_depth(in), in.pos.z, in.fx > 0.5);
     // Reverse-Z: nearer is larger. A sliver of slack: a SurfaceGui lies on
     // its part's face.
     if (depth < s * (1.0 - 0.0015)) {
@@ -749,7 +967,7 @@ fn fs_fx_gui(in: VOut) -> @location(0) vec4<f32> {
     let t = textureSample(tex, samp, in.uv);
     let g = in.color * t;
     let s = textureLoad(scene_depth, vec2<i32>(floor(in.pos.xy)), 0);
-    if (g.a <= 0.0 || in.depth < s * (1.0 - 0.0015)) {
+    if (g.a <= 0.0 || gui_depth(in) < s * (1.0 - 0.0015)) {
         discard;
     }
     // UILitFogFS: premultiplied egui texture -> linear light -> fog -> scene encoding.
@@ -829,7 +1047,7 @@ fn fs_hdr_gui(in: VOut) -> @location(0) vec4<f32> {
     let t = textureSample(tex, samp, in.uv);
     let g = in.color * t;
     let s = textureLoad(scene_depth, vec2<i32>(floor(in.pos.xy)), 0);
-    if (g.a <= 0.0 || in.depth < s * (1.0 - 0.0015)) {
+    if (g.a <= 0.0 || gui_depth(in) < s * (1.0 - 0.0015)) {
         discard;
     }
     var lin = (g.rgb / g.a) * (g.rgb / g.a) * in.light;
@@ -988,6 +1206,13 @@ pub struct WorldGuiPass {
     hdr_strip_pipeline: wgpu::RenderPipeline,
     hdr_particle_pipeline: wgpu::RenderPipeline,
     hdr_sparkles_pipeline: wgpu::RenderPipeline,
+    /// SurfaceGuis kept on the GPU (`SurfaceRun`): their pipelines into the
+    /// shown view (`draw`), the effects buffer and the HDR fallback; the
+    /// kept meshes; and the frame's placements (a storage binding: never
+    /// empty).
+    surface_pipelines: [wgpu::RenderPipeline; 3],
+    surface: SurfaceStore,
+    places: wgpu::Buffer,
     /// The frame's local lights (render.rs lights_buf) and how many.
     pub lights: wgpu::Buffer,
     pub n_lights: u32,
@@ -1023,6 +1248,10 @@ const FX_BUF_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgb10a2Unorm;
 /// Uniform-array capacities when the adapter has no storage buffers (OpenGL 4.0):
 /// 64 Glass entries (4096 B) and 64 vec4<u32> = 256 u32 glass indices (1024 B).
 const UNIFORM_MAX_GLASS: usize = 64;
+/// SurfaceGui placements without storage buffers: a uniform array of
+/// `SurfacePlace` (96 bytes each) within the 16 KiB a uniform binding is
+/// guaranteed.
+const UNIFORM_MAX_PLACES: usize = 128;
 const UNIFORM_MAX_GLASS_IDX: usize = 64 * 4;
 
 fn ensure_fixed_uniform_buf(device: &wgpu::Device, slot: &mut Option<wgpu::Buffer>, size: usize) -> usize {
@@ -1048,7 +1277,7 @@ fn ensure_fixed_uniform_buf(device: &wgpu::Device, slot: &mut Option<wgpu::Buffe
 
 struct DepthBinding {
     views: [wgpu::TextureView; 3],
-    buffers: [wgpu::Buffer; 3],
+    buffers: [wgpu::Buffer; 4],
     group: wgpu::BindGroup,
 }
 
@@ -1066,6 +1295,7 @@ enum Kind {
     Strip,
     Particles,
     Sparkles,
+    Surface,
 }
 
 fn stage(
@@ -1333,6 +1563,10 @@ impl WorldGuiPass {
                     "@group(0) @binding(7) var<uniform> glass_idx: array<vec4<u32>, 64>;",
                 )
                 .replace(
+                    "@group(0) @binding(8) var<storage, read> places: array<Place>;",
+                    "@group(0) @binding(8) var<uniform> places: array<Place, 128>;",
+                )
+                .replace(
                     "let n = u32(tone.amb.w);",
                     "let n = min(u32(tone.amb.w), 64u);",
                 )
@@ -1410,6 +1644,11 @@ impl WorldGuiPass {
                     binding: 7, visibility: wgpu::ShaderStages::VERTEX,
                     ty: wgpu::BindingType::Buffer { ty: fx_buf_binding, has_dynamic_offset: false, min_binding_size: None }, count: None,
                 },
+                // SurfaceGuis' placements (SurfacePlace) by slot.
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8, visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer { ty: fx_buf_binding, has_dynamic_offset: false, min_binding_size: None }, count: None,
+                },
             ],
         });
         let tex_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1441,47 +1680,52 @@ impl WorldGuiPass {
         let attrs = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32, 2 => Float32x2, 3 => Unorm8x4, 4 => Float32x3, 5 => Float32, 6 => Float32, 7 => Float32];
         let strip_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32, 2 => Float32x3, 3 => Unorm8x4, 4 => Float32x2, 5 => Float32x4, 6 => Float32x3, 7 => Uint32x2, 8 => Float32x4, 9 => Float32];
         let particle_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32, 2 => Float32x3, 3 => Float32, 4 => Float32x3, 5 => Float32, 6 => Float32x2, 7 => Float32x2, 8 => Float32x2, 9 => Unorm8x4, 11 => Float32x4, 12 => Float32x3, 13 => Uint32x2];
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("world gui"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<GuiVertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &attrs,
-                })],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: target,
-                    // egui's premultiplied blending.
-                    blend: Some(wgpu::BlendState {
-                        color: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::One,
-                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                        alpha: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::OneMinusDstAlpha,
-                            dst_factor: wgpu::BlendFactor::One,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                    }),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: crate::pipeline_cache::current(),
-        });
+        let surface_attrs = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Unorm8x4, 3 => Uint32];
+        let gui_into = |label: &str, vs_entry: &str, stride: usize, attributes: &[wgpu::VertexAttribute]| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some(vs_entry),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: stride as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes,
+                    })],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some("fs"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: target,
+                        // egui's premultiplied blending.
+                        blend: Some(wgpu::BlendState {
+                            color: wgpu::BlendComponent {
+                                src_factor: wgpu::BlendFactor::One,
+                                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                                operation: wgpu::BlendOperation::Add,
+                            },
+                            alpha: wgpu::BlendComponent {
+                                src_factor: wgpu::BlendFactor::OneMinusDstAlpha,
+                                dst_factor: wgpu::BlendFactor::One,
+                                operation: wgpu::BlendOperation::Add,
+                            },
+                        }),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: crate::pipeline_cache::current(),
+            })
+        };
+        let pipeline = gui_into("world gui", "vs", std::mem::size_of::<GuiVertex>(), &attrs);
+        let surface_pipeline = gui_into("world gui surfaces", "vs_surface", std::mem::size_of::<SurfaceVertex>(), &surface_attrs);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("world gui"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -1603,6 +1847,11 @@ impl WorldGuiPass {
         let hdr_strip_pipeline = fx_into("effects strips hdr", HDR_FORMAT, "vs_strip", "fs_hdr_strip", std::mem::size_of::<FxVertex>(), wgpu::VertexStepMode::Vertex, &strip_attrs);
         let hdr_particle_pipeline = fx_into("effects particles hdr", HDR_FORMAT, "vs_particle", "fs_hdr_particle", std::mem::size_of::<FxParticle>(), wgpu::VertexStepMode::Instance, &particle_attrs);
         let hdr_sparkles_pipeline = fx_into("effects sparkles hdr", HDR_FORMAT, "vs_sparkles", "fs_hdr_sparkles", std::mem::size_of::<FxParticle>(), wgpu::VertexStepMode::Instance, &particle_attrs);
+        let surface_pipelines = [
+            surface_pipeline,
+            fx_into("world gui surfaces effects", FX_BUF_FORMAT, "vs_surface", "fs_fx_gui", std::mem::size_of::<SurfaceVertex>(), wgpu::VertexStepMode::Vertex, &surface_attrs),
+            fx_into("world gui surfaces hdr", HDR_FORMAT, "vs_surface", "fs_hdr_gui", std::mem::size_of::<SurfaceVertex>(), wgpu::VertexStepMode::Vertex, &surface_attrs),
+        ];
         let fx_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("world gui effects buffer"),
             source: wgpu::ShaderSource::Wgsl(FX_SHADER.into()),
@@ -1713,6 +1962,22 @@ impl WorldGuiPass {
             hdr_strip_pipeline,
             hdr_particle_pipeline,
             hdr_sparkles_pipeline,
+            surface_pipelines,
+            surface: SurfaceStore { slot_cap: (!storage_buffers).then_some(UNIFORM_MAX_PLACES), ..Default::default() },
+            places: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("world gui surface places"),
+                size: if storage_buffers {
+                    std::mem::size_of::<SurfacePlace>() as u64
+                } else {
+                    (UNIFORM_MAX_PLACES * std::mem::size_of::<SurfacePlace>()) as u64
+                },
+                usage: if storage_buffers {
+                    wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST
+                } else {
+                    wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST
+                },
+                mapped_at_creation: false,
+            }),
             lights: no_lights,
             n_lights: 0,
             storage_buffers,
@@ -1934,7 +2199,7 @@ impl WorldGuiPass {
         exposure: f32,
     ) -> Option<Upload> {
         let fx_any = fx.is_some_and(|f| !f.draws.is_empty());
-        if !fx_any && batches.iter().all(|b| b.indices.is_empty()) {
+        if !fx_any && batches.iter().all(GuiBatch::is_empty) {
             return None;
         }
         let device = &rs.device;
@@ -2115,11 +2380,40 @@ impl WorldGuiPass {
             this.tex_groups.insert((id, wrap), (tex, bg.clone(), frame));
             Some(bg)
         };
+        // SurfaceGuis: the meshes new this frame staged into the kept buffer.
+        let mut surfaces = self.surface.prepare(batches, |slot, n| {
+            ensure_buf(device, slot, wgpu::BufferUsages::VERTEX, n * std::mem::size_of::<SurfaceVertex>()) / std::mem::size_of::<SurfaceVertex>()
+        });
         let mut vertices: Vec<GuiVertex> = Vec::new();
         let mut indices: Vec<u32> = Vec::new();
         let mut draws: Vec<(Kind, wgpu::BindGroup, u32, u32)> = Vec::new();
+        // (the texture of the last draw when it is a SurfaceGui's: runs of
+        // several GUIs with one texture are one draw)
+        let mut surface_texture = None;
         for b in batches {
             let Some(id) = b.texture else { continue };
+            if let Some(run) = &b.surface {
+                if !surfaces {
+                    continue;
+                }
+                let start = indices.len() as u32;
+                self.surface.indices(run, &mut indices);
+                let end = indices.len() as u32;
+                if end == start {
+                    continue;
+                }
+                if let Some(last) = draws.last_mut().filter(|d| d.0 == Kind::Surface && d.3 == start && surface_texture == Some((id, b.wrap))) {
+                    last.3 = end;
+                    continue;
+                }
+                let Some(bg) = group(self, id, b.wrap) else {
+                    indices.truncate(start as usize);
+                    continue;
+                };
+                draws.push((Kind::Surface, bg, start, end));
+                surface_texture = Some((id, b.wrap));
+                continue;
+            }
             if b.indices.is_empty() {
                 continue;
             }
@@ -2129,6 +2423,7 @@ impl WorldGuiPass {
             vertices.extend_from_slice(&b.vertices);
             indices.extend(b.indices.iter().map(|i| base + i));
             draws.push((Kind::Gui, bg, start, indices.len() as u32));
+            surface_texture = None;
         }
         // Effects after the world GUIs, far to near. (An untextured effect
         // reads egui's white texel: a 1×1 white texture, not the font
@@ -2205,6 +2500,15 @@ impl WorldGuiPass {
         if g0_cap < min_g0 || g1_cap < min_g1 {
             return None;
         }
+        let place_bytes: &[u8] = bytemuck::cast_slice(&self.surface.places);
+        if surfaces && (self.places.size() as usize) < place_bytes.len() {
+            let mut grown = None;
+            ensure_buf(device, &mut grown, st, place_bytes.len());
+            match grown {
+                Some(b) if b.size() as usize >= place_bytes.len() => self.places = b,
+                _ => surfaces = false,
+            }
+        }
         let glass_bytes: &[u8] = if raw_glass.len() <= g0_cap && raw_glass_idx.len() <= g1_cap {
             raw_glass
         } else {
@@ -2234,6 +2538,7 @@ impl WorldGuiPass {
                     true
                 }
             }
+            Kind::Surface => surfaces && *end as usize <= gui_i_count,
             Kind::Strip => {
                 if *end as usize > strip_i_count {
                     return false;
@@ -2279,7 +2584,7 @@ impl WorldGuiPass {
         }
         drop(glass_upload);
         let views = [depth, &self.sun_atlas, &self.sun_grid];
-        let buffers = [&self.lights, g0, g1];
+        let buffers = [&self.lights, g0, g1, &self.places];
         let depth_bg = {
             let _bind = rustudio_core::bench::scope("fx_depth_binding");
             if self.depth_binding.as_ref().is_none_or(|cached| {
@@ -2300,6 +2605,7 @@ impl WorldGuiPass {
                             wgpu::BindGroupEntry { binding: 5, resource: self.lights.as_entire_binding() },
                             wgpu::BindGroupEntry { binding: 6, resource: g0.as_entire_binding() },
                             wgpu::BindGroupEntry { binding: 7, resource: g1.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 8, resource: self.places.as_entire_binding() },
                         ],
                     }),
                 });
@@ -2316,13 +2622,30 @@ impl WorldGuiPass {
         fill_existing(&mut self.staging, queue, direct_queue, encoder, b2, strip_bytes);
         fill_existing(&mut self.staging, queue, direct_queue, encoder, b3, strip_idx_bytes);
         fill_existing(&mut self.staging, queue, direct_queue, encoder, b4, part_bytes);
+        if !self.surface.pending.is_empty() {
+            let _upload = rustudio_core::bench::scope("gui_surface_upload");
+            rustudio_core::bench::add("count: gui_surface_new_verts", self.surface.pending.len() as f64, 1);
+            let data: &[u8] = bytemuck::cast_slice(&self.surface.pending);
+            if let (Some(buf), Some(size)) = (&self.surface.buf, wgpu::BufferSize::new(data.len() as u64)) {
+                let at = (self.surface.write_at * std::mem::size_of::<SurfaceVertex>()) as u64;
+                if direct_queue {
+                    queue.write_buffer(buf, at, data);
+                } else {
+                    self.staging.write_buffer(encoder, buf, at, size).copy_from_slice(data);
+                }
+                self.surface.flushed();
+            }
+        }
+        if surfaces {
+            stage(&mut self.staging, queue, direct_queue, &self.places, encoder, bytemuck::cast_slice(&self.surface.places));
+        }
         if !direct_queue {
             self.staging.finish_and_recall_on_submit(encoder);
         }
         Some(Upload { depth_bg, draws })
     }
 
-    fn record(&self, pass: &mut wgpu::RenderPass<'_>, pipes: [&wgpu::RenderPipeline; 4], up: &Upload) {
+    fn record(&self, pass: &mut wgpu::RenderPass<'_>, pipes: [&wgpu::RenderPipeline; 5], up: &Upload) {
         pass.set_bind_group(0, &up.depth_bg, &[]);
         let mut bound = None;
         for (kind, bg, start, end) in &up.draws {
@@ -2332,6 +2655,12 @@ impl WorldGuiPass {
                     Kind::Gui => {
                         let (Some(vb), Some(ib)) = (b0, b1) else { continue };
                         pass.set_pipeline(pipes[0]);
+                        pass.set_vertex_buffer(0, vb.slice(..));
+                        pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                    }
+                    Kind::Surface => {
+                        let (Some(vb), Some(ib)) = (&self.surface.buf, b1) else { continue };
+                        pass.set_pipeline(pipes[4]);
                         pass.set_vertex_buffer(0, vb.slice(..));
                         pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
                     }
@@ -2398,7 +2727,7 @@ impl WorldGuiPass {
             });
             self.record(
                 &mut pass,
-                [&self.pipeline, &self.strip_pipeline, &self.particle_pipeline, &self.sparkles_pipeline],
+                [&self.pipeline, &self.strip_pipeline, &self.particle_pipeline, &self.sparkles_pipeline, &self.surface_pipelines[0]],
                 &up,
             );
         }
@@ -2449,7 +2778,7 @@ impl WorldGuiPass {
         exposure: f32,
     ) {
         let fx_any = fx.is_some_and(|f| !f.draws.is_empty());
-        if !fx_any && batches.iter().all(|b| b.indices.is_empty()) {
+        if !fx_any && batches.iter().all(GuiBatch::is_empty) {
             return;
         }
         let device = &rs.device;
@@ -2516,7 +2845,7 @@ impl WorldGuiPass {
             step("effects", buf, &mut |p| {
                 self.record(
                     p,
-                    [&self.fx_pipeline, &self.strip_pipeline, &self.particle_pipeline, &self.sparkles_pipeline],
+                    [&self.fx_pipeline, &self.strip_pipeline, &self.particle_pipeline, &self.sparkles_pipeline, &self.surface_pipelines[1]],
                     &up,
                 )
             });
@@ -2536,6 +2865,7 @@ impl WorldGuiPass {
                         &self.hdr_strip_pipeline,
                         &self.hdr_particle_pipeline,
                         &self.hdr_sparkles_pipeline,
+                        &self.surface_pipelines[2],
                     ],
                     &up,
                 )
@@ -2548,7 +2878,96 @@ impl WorldGuiPass {
 
 #[cfg(test)]
 mod tests {
-    use super::mip_dirty_rect;
+    use super::{mip_dirty_rect, push_surface, GuiBatch, SurfacePlace, SurfaceStore};
+    use egui::epaint::{Mesh, Vertex};
+    use rbx_dom_weak::types::Ref;
+    use std::sync::Arc;
+
+    fn fan(n: usize, texture: u64) -> Arc<Mesh> {
+        let mut m = Mesh::with_texture(egui::TextureId::Managed(texture));
+        for i in 0..n {
+            m.vertices.push(Vertex { pos: egui::pos2(i as f32, texture as f32), uv: egui::pos2(0.5, 0.5), color: egui::Color32::WHITE });
+        }
+        for i in 1..n as u32 - 1 {
+            m.indices.extend([0, i, i + 1]);
+        }
+        Arc::new(m)
+    }
+
+    /// A SurfaceGui's kept meshes are uploaded the first frame they are
+    /// drawn, once per GUI, and drawn from there with nothing uploaded; a
+    /// frame that draws nothing leaves its new vertices for the next one;
+    /// a full buffer starts over with the frame's meshes alone.
+    #[test]
+    fn kept_surface_meshes_are_uploaded_once() {
+        let mut dom = rbx_dom_weak::WeakDom::new(rbx_dom_weak::InstanceBuilder::new("DataModel"));
+        let a = dom.insert(dom.root_ref(), rbx_dom_weak::InstanceBuilder::new("SurfaceGui"));
+        let b = dom.insert(dom.root_ref(), rbx_dom_weak::InstanceBuilder::new("SurfaceGui"));
+        let place = |k: f32| SurfacePlace { clip: [[k; 4]; 3], rel: [[k; 4]; 3] };
+        let frame = |list: &[(Ref, f32, &Arc<Mesh>)]| {
+            let mut out = Vec::new();
+            for (root, k, m) in list {
+                push_surface(&mut out, *root, place(*k), Arc::clone(m));
+            }
+            out
+        };
+        let indices = |store: &SurfaceStore, batches: &[GuiBatch]| {
+            let mut out = Vec::new();
+            for g in batches {
+                store.indices(g.surface.as_ref().expect("surface"), &mut out);
+            }
+            out
+        };
+        let (m1, m2, m3) = (fan(4, 1), fan(6, 1), fan(5, 2));
+        let mut store = SurfaceStore::default();
+        let mut allocs = Vec::new();
+        // Every mesh new; m1, drawn by both GUIs, kept once for each.
+        let f1 = frame(&[(a, 1.0, &m1), (a, 1.0, &m2), (b, 2.0, &m3), (b, 2.0, &m1)]);
+        assert_eq!(f1.len(), 3);
+        assert!(store.prepare(&f1, |_, n| {
+            allocs.push(n);
+            n
+        }));
+        assert_eq!(allocs, [1 << 16]);
+        assert_eq!((store.write_at, store.pending.len()), (0, 19));
+        assert_eq!(store.places, [place(1.0), place(2.0)]);
+        let first = indices(&store, &f1);
+        let want: Vec<([f32; 2], u32)> = f1
+            .iter()
+            .flat_map(|g| {
+                let s = g.surface.as_ref().unwrap();
+                let slot = u32::from(s.root == b);
+                s.meshes.iter().flat_map(move |m| m.indices.iter().map(move |&i| ([m.vertices[i as usize].pos.x, m.vertices[i as usize].pos.y], slot)))
+            })
+            .collect();
+        let got: Vec<([f32; 2], u32)> = first.iter().map(|&i| (store.pending[i as usize].pos, store.pending[i as usize].slot)).collect();
+        assert_eq!(got, want);
+        store.flushed();
+        // The same meshes, moved: nothing to upload, the same indices.
+        let f2 = frame(&[(a, 3.0, &m1), (a, 3.0, &m2), (b, 2.0, &m3), (b, 2.0, &m1)]);
+        assert!(store.prepare(&f2, |_, _| unreachable!()));
+        assert!(store.pending.is_empty());
+        assert_eq!(indices(&store, &f2), first);
+        assert_eq!(store.places[0], place(3.0));
+        // New meshes go after the kept ones; a frame that drew nothing
+        // (not flushed) leaves its vertices to the next.
+        let (m4, m5) = (fan(7, 1), fan(3, 1));
+        assert!(store.prepare(&frame(&[(a, 1.0, &m1), (a, 1.0, &m4)]), |_, _| unreachable!()));
+        assert_eq!((store.write_at, store.pending.len()), (19, 7));
+        assert!(store.prepare(&frame(&[(a, 1.0, &m5)]), |_, _| unreachable!()));
+        assert_eq!((store.write_at, store.pending.len()), (19, 10));
+        store.flushed();
+        // Full: the frame's meshes alone, from the start.
+        let big = fan(70_000, 1);
+        allocs.clear();
+        assert!(store.prepare(&frame(&[(b, 1.0, &m3), (a, 1.0, &big)]), |_, n| {
+            allocs.push(n);
+            n
+        }));
+        assert_eq!(allocs, [(2 * 70_005usize).next_power_of_two()]);
+        assert_eq!((store.write_at, store.pending.len()), (0, 70_005));
+        assert_eq!((store.pending[0].slot, store.pending[5].slot), (0, 1));
+    }
 
     #[test]
     fn partial_mips_cover_every_bilinear_tap_of_the_dirty_texel() {

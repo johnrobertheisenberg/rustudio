@@ -278,8 +278,14 @@ fn none() -> mlua::Result<MultiValue> {
     Ok(MultiValue::new())
 }
 
+/// `Enum.<e>.<item>`, resolved natively (the item `Enum` indexing gives,
+/// from the same canonical cache); compiling a chunk per read was ~2 % of
+/// a large game's gameplay thread through the chat CoreScripts.
 fn enum_val(lua: &Lua, e: &str, item: &str) -> mlua::Result<Value> {
-    lua.load(format!("return Enum.{e}.{item}")).eval()
+    match crate::ltypes::LEnumItem::from_name(e, item) {
+        Some(it) => crate::ltypes::enum_value(lua, it),
+        None => lua.load(format!("return Enum.{e}.{item}")).eval(),
+    }
 }
 
 fn color(lua: &Lua, r: f32, g: f32, b: f32) -> mlua::Result<Value> {
@@ -1191,6 +1197,70 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
     r.set("side", lua.create_function(|lua, ()| side_name(lua))?)?;
+    // The chat step's per-frame reads, natively (players_chat.luau
+    // `source_of`, `server_sources`): every frame it looked through each
+    // channel's children for each player (an Instance made for every child,
+    // per player), and through all of TextChatService's descendants.
+    // `text_source_of(channel, user_id)`: the first child that IsA
+    // TextSource with that UserId, in child order (`GetChildren`).
+    r.set(
+        "text_source_of",
+        lua.create_function(|lua, (ch, uid): (Value, Value)| {
+            // (`s.UserId == uid`: only a number can equal it)
+            let uid = match uid {
+                Value::Number(n) => n,
+                Value::Integer(n) => n as f64,
+                _ => return Ok(Value::Nil),
+            };
+            let Some(ch) = opt_inst(&ch) else { return Ok(Value::Nil) };
+            let found = {
+                let w = world(lua)?;
+                let d = w.d();
+                d.dom.get_by_ref(ch).and_then(|i| {
+                    i.children().iter().copied().find(|c| {
+                        d.dom.get_by_ref(*c).is_some_and(|ci| rustudio_core::doc::is_a(&ci.class, "TextSource"))
+                            && match d.prop(*c, "UserId") {
+                                Some(Variant::Int64(n)) => n as f64 == uid,
+                                Some(Variant::Int32(n)) => n as f64 == uid,
+                                Some(Variant::Float64(n)) => n == uid,
+                                Some(Variant::Float32(n)) => n as f64 == uid,
+                                // (unset: the property's default, 0)
+                                None => uid == 0.0,
+                                _ => false,
+                            }
+                    })
+                })
+            };
+            match found {
+                Some(r) => inst_value(lua, r),
+                None => Ok(Value::Nil),
+            }
+        })?,
+    )?;
+    // `text_channels(root)`: its descendants that IsA TextChannel, in
+    // `GetDescendants` order.
+    r.set(
+        "text_channels",
+        lua.create_function(|lua, root: Value| {
+            let refs: Vec<Ref> = match opt_inst(&root) {
+                Some(root) => {
+                    let w = world(lua)?;
+                    let d = w.d();
+                    d.dom
+                        .descendants_of(root)
+                        .filter(|i| i.referent() != root && rustudio_core::doc::is_a(&i.class, "TextChannel"))
+                        .map(|i| i.referent())
+                        .collect()
+                }
+                None => Vec::new(),
+            };
+            let t = lua.create_table_with_capacity(refs.len(), 0)?;
+            for (i, r) in refs.into_iter().enumerate() {
+                t.raw_set(i + 1, inst_value(lua, r)?)?;
+            }
+            Ok(t)
+        })?,
+    )?;
     r.set(
         "load_character",
         lua.create_function(|lua, p: Value| {
@@ -1783,6 +1853,10 @@ mod removed_player_tests {
             i.properties.insert("ChatVersion".into(), Variant::Enum(Enum::from_u32(1)));
             i.properties.insert("CreateDefaultTextChannels".into(), Variant::Bool(true));
         }
+        // A game's own channel, a folder down, that adds players as they join
+        // (`server_sources` finds it among the service's descendants).
+        let folder = d.dom.insert(tcs, InstanceBuilder::new("Folder").with_name("Custom"));
+        d.dom.insert(folder, InstanceBuilder::new("TextChannel").with_name("Lobby").with_property("AddPlayersOnJoin", Variant::Bool(true)));
         let rt = Runtime::new().unwrap();
         let mut w = World::new(d, RunMode::Play);
         w.side = Side::Server;
@@ -1796,7 +1870,12 @@ mod removed_player_tests {
             let d = w.d();
             d.dom.descendants().filter(|i| i.class == "TextSource").count()
         };
-        assert_eq!(sources(&rt), 2, "RBXSystem and RBXGeneral sources for the player");
+        assert_eq!(sources(&rt), 3, "RBXSystem, RBXGeneral and Lobby sources for the player");
+        // (found again every frame, never made twice)
+        for _ in 0..5 {
+            rt.step(1.0 / 60.0);
+        }
+        assert_eq!(sources(&rt), 3);
         rt.world_mut().unwrap().dm().dom.destroy(player);
         for _ in 0..5 {
             rt.step(1.0 / 60.0);

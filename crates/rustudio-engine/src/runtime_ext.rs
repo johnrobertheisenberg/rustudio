@@ -341,7 +341,6 @@ pub const METHODS: &[(&str, &str)] = &[
     ("SetCoreGuiEnabled", "StarterGui"),
     ("GetCoreGuiEnabled", "StarterGui"),
     ("SetCore", "StarterGui"),
-    ("GetCore", "StarterGui"),
     ("PreloadAsync", "ContentProvider"),
     ("RegisterKeyframeSequence", "KeyframeSequenceProvider"),
     ("RegisterActiveKeyframeSequence", "KeyframeSequenceProvider"),
@@ -1247,7 +1246,6 @@ struct QueryCache {
     cached_terrain: HashMap<String, CachedTerrain>,
     /// Reusable scratch buffers for incremental journal sync in `query_parts`.
     scratch_touched: rustc_hash::FxHashSet<Ref>,
-    scratch_props: rustc_hash::FxHashMap<Ref, u8>,
     cached_terrain_seq: u64,
     /// Whether a class is a BasePart (a query part when under Workspace):
     /// property marks of other instances (a rig's Bones, Attachments) are
@@ -1255,6 +1253,13 @@ struct QueryCache {
     part_classes: rustc_hash::FxHashMap<rbx_dom_weak::Ustr, bool>,
     /// The same per instance (an instance's class never changes).
     part_refs: rustc_hash::FxHashMap<Ref, bool>,
+    /// A sync's queue of listed parts whose values changed: (index in
+    /// `parts`, changed-property bits), each part once …
+    queued: Vec<(usize, u8)>,
+    /// … by part index: (the sync that queued it, its place in `queued`).
+    queued_at: Vec<(u32, u32)>,
+    /// The current sync (`queued_at`).
+    stamp: u32,
 }
 
 impl QueryCache {
@@ -1276,6 +1281,15 @@ impl QueryCache {
         self.part_refs.insert(r, p);
         p
     }
+
+    /// The listed part `r`, found at `hint` in `parts` when it is still
+    /// there (the grid's cells keep each part's index), else by `index`.
+    fn part(&self, r: Ref, hint: u32) -> Option<&QPart> {
+        match self.parts.get(hint as usize) {
+            Some(p) if p.r == r => Some(p),
+            _ => self.index.get(&r).and_then(|i| self.parts.get(*i)),
+        }
+    }
 }
 
 /// A uniform grid over the query parts (by bounding box) so rays and box
@@ -1283,7 +1297,10 @@ impl QueryCache {
 /// `big` and are always tested.
 #[derive(Default)]
 struct QueryGrid {
-    cells: rustc_hash::FxHashMap<[i32; 3], Vec<Ref>>,
+    /// Each cell's parts, with the part's index in `QueryCache::parts` when
+    /// it went in: a hint a ray checks against `parts` (`QueryCache::part`)
+    /// before looking the part up by Ref (a swap_remove moves one).
+    cells: rustc_hash::FxHashMap<[i32; 3], Vec<(Ref, u32)>>,
     /// Each part's cell range (inclusive).
     of: rustc_hash::FxHashMap<Ref, ([i32; 3], [i32; 3])>,
     /// Parts spanning too many cells, stored with their world AABB `(lo, hi)`
@@ -1320,7 +1337,7 @@ impl QueryGrid {
                     for z in a[2]..=b[2] {
                         let k = [x, y, z];
                         if let Some(v) = self.cells.get_mut(&k) {
-                            v.retain(|x| *x != r);
+                            v.retain(|x| x.0 != r);
                             if v.is_empty() {
                                 self.cells.remove(&k);
                             }
@@ -1350,7 +1367,7 @@ impl QueryGrid {
         }
         for k in hit {
             if let Some(v) = self.cells.get_mut(&k) {
-                v.retain(|x| !rs.contains(x));
+                v.retain(|x| !rs.contains(&x.0));
                 if v.is_empty() {
                     self.cells.remove(&k);
                 }
@@ -1358,9 +1375,9 @@ impl QueryGrid {
         }
     }
 
-    /// A part moved or resized: nothing to do while it stays in the same
-    /// cells (most moving parts, most frames).
-    fn update(&mut self, p: &QPart) {
+    /// A part (at `at` in `parts`) moved or resized: nothing to do while it
+    /// stays in the same cells (most moving parts, most frames).
+    fn update(&mut self, p: &QPart, at: usize) {
         if let Some(range) = self.of.get(&p.r) {
             let (lo, hi) = part_aabb(p);
             if lo.is_finite() && hi.is_finite() && Self::cell_range(lo, hi) == *range {
@@ -1368,10 +1385,24 @@ impl QueryGrid {
             }
         }
         self.remove(p.r);
-        self.insert(p);
+        self.insert(p, at);
     }
 
-    fn insert(&mut self, p: &QPart) {
+    /// `update` for a part whose previous values are `old` (as the grid
+    /// holds it): nothing to look up while it stays in the same cells.
+    fn moved(&mut self, old: &QPart, p: &QPart, at: usize) {
+        let ((ol, oh), (nl, nh)) = (part_aabb(old), part_aabb(p));
+        if ol.is_finite() && oh.is_finite() && nl.is_finite() && nh.is_finite() {
+            let (a, b) = Self::cell_range(nl, nh);
+            let count = Self::cells_in(a, b);
+            if (a, b) == Self::cell_range(ol, oh) && count > 0 && count <= mech::QUERY_GRID_MAX_CELLS as i64 {
+                return;
+            }
+        }
+        self.update(p, at);
+    }
+
+    fn insert(&mut self, p: &QPart, at: usize) {
         let (lo, hi) = part_aabb(p);
         let (a, b) = Self::cell_range(lo, hi);
         let count = Self::cells_in(a, b);
@@ -1385,7 +1416,7 @@ impl QueryGrid {
         for x in a[0]..=b[0] {
             for y in a[1]..=b[1] {
                 for z in a[2]..=b[2] {
-                    self.cells.entry([x, y, z]).or_default().push(p.r);
+                    self.cells.entry([x, y, z]).or_default().push((p.r, at as u32));
                 }
             }
         }
@@ -1394,8 +1425,8 @@ impl QueryGrid {
 
     fn rebuild(&mut self, parts: &[QPart]) {
         *self = QueryGrid::default();
-        for p in parts {
-            self.insert(p);
+        for (at, p) in parts.iter().enumerate() {
+            self.insert(p, at);
         }
     }
 
@@ -1420,7 +1451,7 @@ impl QueryGrid {
             for y in a[1]..=b[1] {
                 for z in a[2]..=b[2] {
                     if let Some(v) = self.cells.get(&[x, y, z]) {
-                        out.extend(v.iter().copied());
+                        out.extend(v.iter().map(|e| e.0));
                     }
                 }
             }
@@ -1428,10 +1459,10 @@ impl QueryGrid {
         Some(out)
     }
 
-    /// `in_box` for rays: the cells' parts without the always-tested big
-    /// ones and without removing repeats (a ray testing a part twice gets
-    /// the same nearest hit), into a reused buffer.
-    fn in_box_into(&self, lo: Vec3, hi: Vec3, out: &mut Vec<Ref>) -> bool {
+    /// `in_box` for rays: the cells' parts (with their index hints) without
+    /// the always-tested big ones and without removing repeats (a ray
+    /// testing a part twice gets the same nearest hit), into a reused buffer.
+    fn in_box_into(&self, lo: Vec3, hi: Vec3, out: &mut Vec<(Ref, u32)>) -> bool {
         let (a, b) = Self::cell_range(lo, hi);
         let count = Self::cells_in(a, b);
         if count > mech::QUERY_GRID_SCAN_CELLS as i64 || count <= 0 {
@@ -1566,9 +1597,21 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
         }
         doc::Marks::Some(m) if !m.is_empty() => {
             let mut touched = std::mem::take(&mut c.scratch_touched);
-            let mut props = std::mem::take(&mut c.scratch_props);
             touched.clear();
-            props.clear();
+            // Property changes of parts already listed: class and place in
+            // the tree are as they were, only these values are read again.
+            // Their place in `parts`, and which of CFrame 1, Size 2,
+            // CanCollide 4, CanQuery 8 changed (`queued`, each part once:
+            // `queued_at` by part index says whether this sync has it).
+            c.stamp = c.stamp.wrapping_add(1);
+            if c.stamp == 0 {
+                c.queued_at.iter_mut().for_each(|e| *e = (0, 0));
+                c.stamp = 1;
+            }
+            let stamp = c.stamp;
+            c.queued.clear();
+            // Work counts for the bench: marks read, parts read again.
+            rustudio_core::bench::add("rq_marks", 0.0, m.len() as u64);
             // (Names compared as interned pointers: a frame of animation
             // writes is thousands of marks, most of other properties.)
             thread_local!(static NAMES: [rbx_dom_weak::Ustr; 6] =
@@ -1590,9 +1633,22 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
                         };
                         // Parts only (a rig's Bones and Attachments are most
                         // of a frame's marks: qpart answers None for them).
+                        // A listed part is one (looked up once: a frame of
+                        // animation is a thousand of these).
                         if bit != 0 {
-                            if c.index.contains_key(&r) {
-                                *props.entry(r).or_default() |= bit;
+                            let listed = c.index.get(&r).copied();
+                            if let Some(i) = listed {
+                                if c.queued_at.len() <= i {
+                                    let n = c.parts.len().max(i + 1);
+                                    c.queued_at.resize(n, (0, 0));
+                                }
+                                let (s, at) = c.queued_at[i];
+                                if s == stamp {
+                                    c.queued[at as usize].1 |= bit;
+                                } else {
+                                    c.queued_at[i] = (stamp, c.queued.len() as u32);
+                                    c.queued.push((i, bit));
+                                }
                             } else if c.is_part(d, r) {
                                 // Not a query part yet: checked in full.
                                 touched.insert(r);
@@ -1614,24 +1670,22 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
                     }
                 }
             }
-            if !props.is_empty() || !touched.is_empty() {
+            // (Nothing to read again: the shared part list isn't copied.)
+            if !c.queued.is_empty() || !touched.is_empty() {
                 let QueryCache {
-                    parts, index, grid, ..
+                    parts, index, grid, queued, ..
                 } = &mut *c;
                 let parts = std::rc::Rc::make_mut(parts);
-                thread_local!(static KEYS: [rbx_dom_weak::Ustr; 4] =
-                    ["CFrame", "Size", "CanCollide", "CanQuery"].map(rbx_dom_weak::ustr));
-                let [k_cf, k_size, k_collide, k_query] = KEYS.with(|k| *k);
-                for (r, bits) in props.drain() {
+                for &(i, bits) in queued.iter() {
+                    let r = parts[i].r;
                     if touched.contains(&r) {
                         continue;
                     }
-                    let Some(&i) = index.get(&r) else {
-                        touched.insert(r);
-                        continue;
-                    };
                     // The instance once, names interned once (stored values;
                     // Document::prop_key for defaults).
+                    thread_local!(static KEYS: [rbx_dom_weak::Ustr; 4] =
+                        ["CFrame", "Size", "CanCollide", "CanQuery"].map(rbx_dom_weak::ustr));
+                    let [k_cf, k_size, k_collide, k_query] = KEYS.with(|k| *k);
                     let Some(inst) = d.dom.get_by_ref(r) else {
                         touched.insert(r);
                         continue;
@@ -1639,13 +1693,23 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
                     let get = |k: rbx_dom_weak::Ustr| {
                         inst.properties.get(&k).cloned().or_else(|| d.prop_key(r, k))
                     };
+                    let old = parts[i];
                     let p = &mut parts[i];
                     if bits & 1 != 0 {
-                        let Some(Variant::CFrame(cf)) = get(k_cf) else {
+                        // (Read in place: a stored CFrame is most of these.)
+                        let cf = match inst.properties.get(&k_cf) {
+                            Some(Variant::CFrame(cf)) => Some(rustudio_core::math::Xform::from_cframe(cf)),
+                            Some(_) => None,
+                            None => match d.prop_key(r, k_cf) {
+                                Some(Variant::CFrame(cf)) => Some(rustudio_core::math::Xform::from_cframe(&cf)),
+                                _ => None,
+                            },
+                        };
+                        let Some(xf) = cf else {
                             touched.insert(r);
                             continue;
                         };
-                        p.xf = rustudio_core::math::Xform::from_cframe(&cf).orthonormalized();
+                        p.xf = xf.orthonormalized();
                     }
                     if bits & 2 != 0 {
                         p.size = rustudio_render::scene::vec3_of(get(k_size)).unwrap_or(Vec3::ONE);
@@ -1657,8 +1721,9 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
                         p.query = !matches!(get(k_query), Some(Variant::Bool(false)));
                     }
                     let p = *p;
-                    grid.update(&p);
+                    grid.moved(&old, &p, i);
                 }
+                rustudio_core::bench::add("rq_parts", 0.0, (queued.len() + touched.len()) as u64);
                 // Out of the grid all at once, then back in (re-read) one by one.
                 if touched.len() > 64 {
                     grid.remove_many(&touched);
@@ -1670,11 +1735,11 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
                     }
                     match (qpart(d, r), index.get(&r).copied()) {
                         (Some(p), Some(i)) => {
-                            grid.insert(&p);
+                            grid.insert(&p, i);
                             parts[i] = p;
                         }
                         (Some(p), None) => {
-                            grid.insert(&p);
+                            grid.insert(&p, parts.len());
                             index.insert(r, parts.len());
                             parts.push(p);
                         }
@@ -1690,7 +1755,6 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
                 }
             }
             c.scratch_touched = touched;
-            c.scratch_props = props;
         }
         _ => {}
     }
@@ -2066,7 +2130,7 @@ fn cast_swept_once(
     let step = mech::QUERY_GRID_CELL * 4.0;
     let mut t0 = 0.0f32;
     let mut scanned_all = false;
-    let mut refs: Vec<Ref> = Vec::new();
+    let mut refs: Vec<(Ref, u32)> = Vec::new();
     let mut big_done = false;
     let ray_lo = origin.min(origin + dir) - grow;
     let ray_hi = origin.max(origin + dir) + grow;
@@ -2091,11 +2155,11 @@ fn cast_swept_once(
                                 && phi.y >= ray_lo.y
                                 && plo.z <= ray_hi.z
                                 && phi.z >= ray_lo.z);
-                        overlap.then_some(*r)
+                        overlap.then_some((*r, u32::MAX))
                     }));
                 }
-                for r in &refs {
-                    if let Some(p) = c.index.get(r).and_then(|i| c.parts.get(*i)) {
+                for &(r, hint) in &refs {
+                    if let Some(p) = c.part(r, hint) {
                         test(p, d, &mut best);
                     }
                 }
@@ -3408,21 +3472,12 @@ fn break_joints(lua: &Lua, r: Ref) -> mlua::Result<()> {
 }
 
 fn model_bounds(lua: &Lua, r: Ref) -> mlua::Result<(Vec3, Vec3)> {
-    let w = world(lua)?;
-    let d = w.d();
-    let mut lo = Vec3::splat(f32::INFINITY);
-    let mut hi = Vec3::splat(f32::NEG_INFINITY);
-    for i in d.dom.descendants_of(r) {
-        if !doc::is_a(&i.class, "BasePart") {
-            continue;
-        }
-        let Some(xf) = rustudio_render::scene::xform_of(d, i.referent()) else {
-            continue;
-        };
-        let size = rustudio_render::scene::vec3_of(d.prop(i.referent(), "Size")).unwrap_or(Vec3::ONE);
-        let xf = geometry_box(d, i.referent(), &i.class, xf, size);
-        let (a, b) = part_aabb(&QPart {
-            r: i.referent(),
+    let boxes = super::model_parts_map(lua, r, |d, p, class| {
+        let xf = rustudio_render::scene::xform_of(d, p)?;
+        let size = rustudio_render::scene::vec3_of(d.prop(p, "Size")).unwrap_or(Vec3::ONE);
+        let xf = geometry_box(d, p, class, xf, size);
+        Some(part_aabb(&QPart {
+            r: p,
             xf,
             size,
             collide: true,
@@ -3431,7 +3486,11 @@ fn model_bounds(lua: &Lua, r: Ref) -> mlua::Result<(Vec3, Vec3)> {
             shape: 0,
             cvx: 0,
             initial: Vec3::ONE,
-        });
+        }))
+    })?;
+    let mut lo = Vec3::splat(f32::INFINITY);
+    let mut hi = Vec3::splat(f32::NEG_INFINITY);
+    for (a, b) in boxes {
         lo = lo.min(a);
         hi = hi.max(b);
     }
@@ -4366,7 +4425,234 @@ fn layer_collector(w: &World, r: Ref) -> Option<Ref> {
     None
 }
 
+/// What every kept box read (`World::abs_memo`) and text measurement
+/// (`World::text_memo`) depends on at once: the view, the simulated device
+/// and the text faces measured with. Another one forgets them all.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct AbsMemoKey {
+    view_size: [u32; 2],
+    device: DeviceInput,
+    text: u64,
+}
+
+/// A box read kept across frames (`abs_now`): what `abs_compute` worked
+/// out and everything it read besides the document under its chain.
+pub(crate) struct AbsMemo {
+    b: AbsBox,
+    /// `World::abs_clock` when it was worked out: a later stamp on one of
+    /// `chain` is a change it may depend on (`stamp_change`).
+    at: u64,
+    /// The `World::abs_epoch` it was last found current in.
+    seen: u64,
+    /// The object and its ancestors up to its LayerCollector.
+    chain: Box<[Ref]>,
+    start: AbsStart,
+    /// Drawn boxes read below the start (a UIPageLayout / UITableLayout
+    /// child, a grid child's AutomaticSize) and whether that child was
+    /// `layout_dirty`.
+    deps: Vec<(Ref, Option<AbsBox>, bool)>,
+    /// ScrollingFrames passed on the way down and the content box each was
+    /// placed in (`ReadLayout::scroll_basis`, set again on a kept read).
+    scroll_bases: Vec<(Ref, [f32; 2])>,
+}
+
+/// Where `abs_compute` builds down from: the chain index of the nearest
+/// drawn ancestor above every change (0: the object's own drawn box, the
+/// answer), its box, the content size its ScrollingFrame children scale
+/// their canvas by, and whether that box is the root's own (`gui_rect`)
+/// rather than a drawn one.
+#[derive(Clone, Copy, PartialEq)]
+struct AbsStart {
+    idx: usize,
+    b: AbsBox,
+    basis: [f32; 2],
+    rect: bool,
+}
+
+/// A TextBounds measured for a read (`text_bounds_kept`), for the box size
+/// it was measured in, kept like `AbsMemo`.
+pub(crate) struct TextMemo {
+    size: [u32; 2],
+    at: u64,
+    t: Option<[f32; 2]>,
+}
+
+/// What `abs_compute` read, for `AbsMemo`.
+#[derive(Default)]
+struct AbsRecord {
+    chain: Vec<Ref>,
+    start: Option<AbsStart>,
+    deps: Vec<(Ref, Option<AbsBox>, bool)>,
+    scroll_bases: Vec<(Ref, [f32; 2])>,
+}
+
+/// Stamps kept before the kept reads start over (a bound on memory, not a
+/// behaviour: a forgotten read is worked out again).
+const ABS_STAMPS_MAX: usize = 1 << 16;
+
+/// Forgets every kept box read and text measurement.
+fn forget_abs_reads(w: &mut World) {
+    w.abs_memo.clear();
+    w.text_memo.clear();
+    w.abs_stamps.clear();
+    w.abs_holders.clear();
+    w.abs_epoch += 1;
+}
+
+/// Brings the kept reads up to date with the view, the device, the text
+/// faces (all forgotten when one changed) and the journal and drawn layout
+/// (a new epoch: each kept read is checked again).
+fn abs_memo_current(w: &mut World) {
+    let key = AbsMemoKey {
+        view_size: w.input.view_size.map(f32::to_bits),
+        device: w.input.device,
+        text: crate::gui::text_measure_gen(),
+    };
+    if w.abs_memo_key != Some(key) || w.abs_stamps.len() > ABS_STAMPS_MAX {
+        forget_abs_reads(w);
+        w.abs_memo_key = Some(key);
+    }
+    let epoch = (w.d().journal_end(), w.input.gui_layout_gen);
+    if w.abs_epoch_key != epoch {
+        w.abs_epoch_key = epoch;
+        w.abs_epoch += 1;
+    }
+}
+
+/// Whether a kept read is still what `abs_compute` would work out: nothing
+/// on its chain changed since (`stamp_change`), it starts from the same
+/// drawn box, and the drawn boxes it read below are the same.
+fn abs_memo_holds(w: &World, m: &AbsMemo) -> bool {
+    m.chain.iter().all(|x| w.abs_stamps.get(x).is_none_or(|&s| s <= m.at))
+        && abs_start(w, &m.chain, m.start.rect.then_some(m.start.b)) == m.start
+        && m.deps.iter().all(|&(x, b, dirty)| drawn_box(w, x) == b && w.layout_dirty.contains(&x) == dirty)
+}
+
+/// A GUI object's box for a script's read (`abs_compute`), kept across
+/// frames while nothing it came from changed (`abs_memo_holds`): a script
+/// polling the same undrawn objects reads each box at the cost of a check
+/// up its ancestors, once a frame. (A drawn layout the host doesn't number,
+/// `gui_layout_gen` 0, is written in place by tests: worked out every
+/// time.)
 pub(crate) fn abs_now(w: &mut World, r: Ref) -> AbsBox {
+    abs_scan(w);
+    if w.input.gui_layout_gen == 0 {
+        return abs_compute(w, r, None);
+    }
+    abs_memo_current(w);
+    let epoch = w.abs_epoch;
+    let kept = match w.abs_memo.get(&r) {
+        Some(m) if m.seen == epoch => Some(false),
+        Some(m) if abs_memo_holds(w, m) => Some(true),
+        _ => None,
+    };
+    if let Some(checked) = kept {
+        let World { abs_memo, read_layout, doc, .. } = w;
+        let m = abs_memo.get_mut(&r).expect("checked above");
+        if checked {
+            // Checked once an epoch; the content boxes of the ScrollingFrames
+            // it was placed in are noted as working it out would note them
+            // (`read_layout` is emptied when the epoch moves).
+            m.seen = epoch;
+            let d = doc.as_ref().expect("checked by World::d");
+            for &(x, basis) in &m.scroll_bases {
+                ReadLayout::entry(read_layout, d, x).scroll_basis = Some(basis);
+            }
+        }
+        let b = m.b;
+        #[cfg(test)]
+        assert_eq!(abs_compute(w, r, None), b, "a kept box read differs from working it out");
+        return b;
+    }
+    let mut rec = AbsRecord::default();
+    #[cfg(test)]
+    ABS_WORKED_OUT.with(|n| n.set(n.get() + 1));
+    let b = abs_compute(w, r, Some(&mut rec));
+    if let Some(start) = rec.start {
+        let d = w.doc.as_ref().expect("checked by World::d");
+        for &x in &rec.chain {
+            if d.dom.get_by_ref(x).is_some_and(|i| !doc::is_a(&i.class, "GuiBase2d")) {
+                w.abs_holders.insert(x);
+            }
+        }
+        w.abs_memo.insert(r, AbsMemo {
+            b,
+            at: w.abs_clock,
+            seen: epoch,
+            chain: rec.chain.into_boxed_slice(),
+            start,
+            deps: rec.deps,
+            scroll_bases: rec.scroll_bases,
+        });
+    }
+    b
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Box reads `abs_now` worked out rather than kept.
+    static ABS_WORKED_OUT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// `gui::text_bounds_now` for a read in a box of `size` (right after
+/// `abs_now` read that box), kept until the object or one of its
+/// UIComponents changes (`stamp_change`) or the faces do (`AbsMemoKey`).
+fn text_bounds_kept(w: &mut World, r: Ref, size: [f32; 2]) -> Option<[f32; 2]> {
+    if w.input.gui_layout_gen == 0 {
+        return crate::gui::text_bounds_now(w.d(), r, size, 1.0);
+    }
+    let key = size.map(f32::to_bits);
+    if let Some(m) = w.text_memo.get(&r) {
+        if m.size == key && w.abs_stamps.get(&r).is_none_or(|&s| s <= m.at) {
+            #[cfg(test)]
+            assert_eq!(crate::gui::text_bounds_now(w.d(), r, size, 1.0), m.t, "a kept TextBounds differs from measuring it");
+            return m.t;
+        }
+    }
+    let t = crate::gui::text_bounds_now(w.d(), r, size, 1.0);
+    w.text_memo.insert(r, TextMemo { size: key, at: w.abs_clock, t });
+    t
+}
+
+/// Where `abs_compute` starts for `chain` (the object, then its ancestors
+/// up to its LayerCollector): the nearest drawn ancestor above every change
+/// since the layout was handed over, else the root's own box.
+fn abs_start(w: &World, chain: &[Ref], root: Option<AbsBox>) -> AbsStart {
+    let dirty_top = if w.abs_all {
+        Some(chain.len() - 1)
+    } else {
+        chain.iter().rposition(|x| w.abs_dirty.contains(x) || w.layout_dirty.contains(x))
+    };
+    let layout = &w.input.gui_layout;
+    let drawn = |x: Ref| layout.get(&x).map(|b| AbsBox { pos: b.pos, size: b.size, rot: b.rot });
+    if dirty_top.is_none() {
+        if let Some(b) = drawn(chain[0]) {
+            return AbsStart { idx: 0, b, basis: b.size, rect: false };
+        }
+    }
+    let from = dirty_top.map_or(1, |k| k + 1);
+    let top = chain.len() - 1;
+    let (idx, b, rect) = match (from..chain.len()).find_map(|k| drawn(chain[k]).map(|b| (k, b))) {
+        Some((k, b)) => (k, b, false),
+        None => {
+            // The root's own box (`gui_rect`) as a kept read found it: it
+            // depends on the view and the device (`AbsMemoKey`), the top
+            // bar (forgotten when that moves) and the root's properties
+            // (stamped), except a dock widget's, which is drawn.
+            let kept = root.filter(|_| !w.d().class_of(chain[top]).is_some_and(|c| doc::is_a(&c, "PluginGui")));
+            let b = kept.unwrap_or_else(|| {
+                let (pos, size) = gui_rect(w, chain[top], 0);
+                AbsBox { pos, size, rot: 0.0 }
+            });
+            (top, b, true)
+        }
+    };
+    let basis = layout.get(&chain[idx]).and_then(|b| b.canvas_fit).map(|f| f.basis).unwrap_or(b.size);
+    AbsStart { idx, b, basis, rect }
+}
+
+/// Lays `r` out from `abs_start` down; `rec` notes what it read.
+fn abs_compute(w: &mut World, r: Ref, mut rec: Option<&mut AbsRecord>) -> AbsBox {
     abs_scan(w);
     let d = w.doc.as_ref().expect("checked by World::d");
     let mut chain: Vec<Ref> = Vec::with_capacity(16);
@@ -4382,34 +4668,25 @@ pub(crate) fn abs_now(w: &mut World, r: Ref) -> AbsBox {
         let (pos, size) = gui_rect(w, r, 0);
         return AbsBox { pos, size, rot: 0.0 };
     }
-    let dirty_top = if w.abs_all {
-        Some(chain.len() - 1)
-    } else {
-        chain.iter().rposition(|x| w.abs_dirty.contains(x) || w.layout_dirty.contains(x))
-    };
+    let start = abs_start(w, &chain, None);
+    if let Some(rec) = rec.as_deref_mut() {
+        rec.start = Some(start);
+    }
+    if start.idx == 0 {
+        if let Some(rec) = rec {
+            rec.chain = chain;
+        }
+        return start.b;
+    }
     let layout = &w.input.gui_layout;
     let drawn = |x: Ref| layout.get(&x).map(|b| AbsBox { pos: b.pos, size: b.size, rot: b.rot });
-    if dirty_top.is_none() {
-        if let Some(b) = drawn(r) {
-            return b;
-        }
-    }
-    // Start from the nearest drawn ancestor above every change (or the root).
-    let from = dirty_top.map_or(1, |k| k + 1);
-    let top = chain.len() - 1;
-    let (base_idx, mut cur) = match (from..chain.len()).find_map(|k| drawn(chain[k]).map(|b| (k, b))) {
-        Some(x) => x,
-        None => {
-            let (pos, size) = gui_rect(w, chain[top], 0);
-            (top, AbsBox { pos, size, rot: 0.0 })
-        }
-    };
+    let (base_idx, mut cur) = (start.idx, start.b);
     // UIScale above: offsets of the objects below grow with it.
     let mut scale: f32 = chain[base_idx..].iter()
         .map(|&r| ReadLayout::entry(&mut w.read_layout, d, r).own_scale)
         .product();
     let mut cur_ref = chain[base_idx];
-    let mut scroll_basis = layout.get(&cur_ref).and_then(|b| b.canvas_fit).map(|f| f.basis).unwrap_or(cur.size);
+    let mut scroll_basis = start.basis;
     for k in (0..base_idx).rev() {
         let x = chain[k];
         let Some(class) = d.class_of(x) else { break };
@@ -4464,10 +4741,16 @@ pub(crate) fn abs_now(w: &mut World, r: Ref) -> AbsBox {
         let child_layout = ReadLayout::entry(&mut w.read_layout, d, x);
         if class == "ScrollingFrame" {
             child_layout.scroll_basis = Some(csize);
+            if let Some(rec) = rec.as_deref_mut() {
+                rec.scroll_bases.push((x, csize));
+            }
         }
         let own = child_layout.own_scale;
         // Page and table placement still comes from their drawn boxes.
         if placed.is_none() && w.read_layout[&cur_ref].drawn_only {
+            if let Some(rec) = rec.as_deref_mut() {
+                rec.deps.push((x, drawn(x), w.layout_dirty.contains(&x)));
+            }
             if let Some(b) = drawn(x) {
                 cur = b;
                 cur_ref = x;
@@ -4529,12 +4812,14 @@ pub(crate) fn abs_now(w: &mut World, r: Ref) -> AbsBox {
         }
         // (negative sizes are reported as they are, as in Studio)
         size = [size[0] * own, size[1] * own];
-        let anchor = match d.prop(x, "AnchorPoint") {
-            Some(Variant::Vector2(v)) => [v.x, v.y],
-            _ => [0.0, 0.0],
-        };
+        let anchor = crate::gui::anchor_point(d, x);
         let (left, top) = if let Some((slot, grid)) = placed {
             size = [slot.width(), slot.height()];
+            if grid && auto != 0 {
+                if let Some(rec) = rec.as_deref_mut() {
+                    rec.deps.push((x, drawn(x), w.layout_dirty.contains(&x)));
+                }
+            }
             if grid && auto != 0 && (drawn(x).is_none() || w.layout_dirty.contains(&x)) {
                 size = crate::gui::grow_axes(d, x, size, scale, auto, size[0]);
             }
@@ -4551,11 +4836,15 @@ pub(crate) fn abs_now(w: &mut World, r: Ref) -> AbsBox {
         let (sn, cs) = cur.rot.to_radians().sin_cos();
         let (dx, dy) = (cx - pcx, cy - pcy);
         let (tx, ty) = (pcx + cs * dx - sn * dy, pcy + sn * dx + cs * dy);
-        let rot = rustudio_render::scene::f32_of(d.prop(x, "Rotation")).unwrap_or(0.0);
+        // (a UIListLayout / UIGridLayout's child doesn't turn: gui_walk)
+        let rot = if placed.is_some() { 0.0 } else { rustudio_render::scene::f32_of(d.prop(x, "Rotation")).unwrap_or(0.0) };
         cur = AbsBox { pos: [tx - size[0] * 0.5, ty - size[1] * 0.5], size, rot: cur.rot + rot };
         cur_ref = x;
         scroll_basis = csize;
         scale *= own;
+    }
+    if let Some(rec) = rec {
+        rec.chain = chain;
     }
     cur
 }
@@ -4643,10 +4932,173 @@ fn layout_ancestor_dirty(d: &Document, roots: &rustc_hash::FxHashSet<Ref>, mut r
     false
 }
 
+/// `layout_ancestor_dirty` for many refs against one `roots` while the tree
+/// doesn't change: every ref a walk passes keeps the walk's answer.
+#[derive(Default)]
+struct AncestorDirty {
+    memo: rustc_hash::FxHashMap<Ref, bool>,
+    path: Vec<Ref>,
+}
+
+impl AncestorDirty {
+    fn check(&mut self, d: &Document, roots: &rustc_hash::FxHashSet<Ref>, r: Ref) -> bool {
+        if roots.is_empty() {
+            return false;
+        }
+        self.path.clear();
+        let mut cur = r;
+        let found = loop {
+            if let Some(&known) = self.memo.get(&cur) {
+                break known;
+            }
+            let Some(instance) = d.dom.get_by_ref(cur) else { break false };
+            if roots.contains(&cur) {
+                break true;
+            }
+            self.path.push(cur);
+            cur = instance.parent();
+        };
+        for &p in &self.path {
+            self.memo.insert(p, found);
+        }
+        found
+    }
+}
+
+/// Every ref `layout_ancestor_dirty` finds dirty: the roots in the tree and
+/// everything under them. None once more than `limit` are found.
+fn under_roots(d: &Document, roots: &rustc_hash::FxHashSet<Ref>, limit: usize) -> Option<rustc_hash::FxHashSet<Ref>> {
+    let mut out = rustc_hash::FxHashSet::default();
+    let mut stack: Vec<Ref> = Vec::new();
+    for &x in roots {
+        stack.push(x);
+        while let Some(r) = stack.pop() {
+            let Some(i) = d.dom.get_by_ref(r) else { continue };
+            // (already found: its subtree was pushed then)
+            if !out.insert(r) {
+                continue;
+            }
+            if out.len() > limit {
+                return None;
+            }
+            stack.extend_from_slice(i.children());
+        }
+    }
+    Some(out)
+}
+
+/// Every r with `d.is_ancestor(r, x)` for some x of `of`: each chain is
+/// walked up only until it meets one already walked.
+fn strict_ancestors(d: &Document, of: impl Iterator<Item = Ref>) -> rustc_hash::FxHashSet<Ref> {
+    let mut out = rustc_hash::FxHashSet::default();
+    for x in of {
+        let mut cur = d.dom.get_by_ref(x).map(|i| i.parent());
+        while let Some(p) = cur {
+            if p.is_none() || !out.insert(p) {
+                break;
+            }
+            cur = d.dom.get_by_ref(p).map(|i| i.parent());
+        }
+    }
+    out
+}
+
 fn layout_needs_read(w: &World, r: Ref) -> bool {
     w.abs_all
         || layout_ancestor_dirty(w.d(), &w.abs_dirty, r)
         || layout_ancestor_dirty(w.d(), &w.layout_dirty, r)
+}
+
+/// Notes on `stamps` that `x` changed at `clock`: its box, its text, or what
+/// it holds; and, up from it, what that changes (`stamp_parent`). A kept
+/// read (`AbsMemo`) depends on nothing else under its LayerCollector than
+/// the objects on its chain and what they lay out.
+fn stamp_change(d: &Document, stamps: &mut rustc_hash::FxHashMap<Ref, u64>, clock: u64, x: Ref) {
+    stamps.insert(x, clock);
+    match d.dom.get_by_ref(x) {
+        Some(i) if !doc::is_a(&i.class, "LayerCollector") => stamp_parent(d, stamps, clock, i.parent()),
+        _ => {}
+    }
+}
+
+/// A child of `p` changed: stamps `p` when its children's boxes depend on
+/// their siblings (a UIListLayout / UIGridLayout / UIPageLayout /
+/// UITableLayout, a ScrollingFrame's AutomaticCanvasSize) or its own box
+/// on its children (AutomaticSize, a Folder or other holder in between),
+/// and goes on up from a box that changed.
+fn stamp_parent(d: &Document, stamps: &mut rustc_hash::FxHashMap<Ref, u64>, clock: u64, mut p: Ref) {
+    use rustudio_render::scene::enum_u32;
+    for _ in 0..64 {
+        let Some(pi) = d.dom.get_by_ref(p) else { return };
+        if !doc::is_a(&pi.class, "GuiBase2d") {
+            stamps.insert(p, clock);
+            p = pi.parent();
+            continue;
+        }
+        let grows = doc::is_a(&pi.class, "GuiObject") && enum_u32(d.prop(p, "AutomaticSize")).unwrap_or(0) != 0;
+        let lays_out = grows
+            || (pi.class == "ScrollingFrame" && enum_u32(d.prop(p, "AutomaticCanvasSize")).unwrap_or(0) != 0)
+            || pi.children().iter().any(|&k| {
+                d.dom.get_by_ref(k).is_some_and(|k| {
+                    matches!(k.class.as_str(), "UIListLayout" | "UIGridLayout" | "UIPageLayout" | "UITableLayout")
+                })
+            });
+        if lays_out {
+            stamps.insert(p, clock);
+        }
+        if !grows {
+            return;
+        }
+        p = pi.parent();
+    }
+}
+
+/// Stamps what the journal's marks since `from` changed, for the kept
+/// reads (`stamp_change`); forgets them all when the journal lost track.
+fn stamp_marks(w: &mut World, from: u64) {
+    if w.abs_memo.is_empty() && w.text_memo.is_empty() {
+        return;
+    }
+    if w.d().marks_since(from).is_none() {
+        forget_abs_reads(w);
+        return;
+    }
+    w.abs_clock += 1;
+    let World { doc, abs_stamps, abs_clock, abs_holders, .. } = w;
+    let d = doc.as_ref().expect("checked by World::d");
+    let clock = *abs_clock;
+    let gui_holder = |r: Ref| d.dom.get_by_ref(r).is_some_and(|i| doc::is_a(&i.class, "GuiBase2d") || i.class == "Folder");
+    let props = layout_props();
+    for mark in d.marks_since(from).unwrap_or_default() {
+        match *mark {
+            doc::Mark::Prop(r, name) if props.contains(&name) => {
+                let Some(i) = d.dom.get_by_ref(r) else { continue };
+                if doc::is_a(&i.class, "UIComponent") {
+                    if i.parent().is_some() {
+                        stamp_change(d, abs_stamps, clock, i.parent());
+                    }
+                } else if doc::is_a(&i.class, "GuiBase2d") {
+                    stamp_change(d, abs_stamps, clock, r);
+                }
+            }
+            doc::Mark::Tree(r) => {
+                let Some(i) = d.dom.get_by_ref(r) else { continue };
+                if doc::is_a(&i.class, "UIComponent") {
+                    abs_stamps.insert(r, clock);
+                    if i.parent().is_some() {
+                        stamp_change(d, abs_stamps, clock, i.parent());
+                    }
+                } else if doc::is_a(&i.class, "GuiBase2d")
+                    || i.class == "Folder"
+                    || abs_holders.contains(&r)
+                    || gui_holder(i.parent())
+                {
+                    stamp_change(d, abs_stamps, clock, r);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Reads the journal since the last look and notes what scripts changed
@@ -4656,6 +5108,8 @@ fn abs_scan(w: &mut World) {
     if end == w.abs_scan {
         return;
     }
+    let from = w.abs_scan;
+    stamp_marks(w, from);
     let World { doc, abs_dirty, abs_scan, abs_all, layout_dirty, read_layout, .. } = w;
     let d = doc.as_ref().expect("checked by World::d");
     if let Some(marks) = d.marks_since(*abs_scan) {
@@ -4685,10 +5139,36 @@ fn abs_scan(w: &mut World) {
     *abs_scan = end;
 }
 
-pub(crate) fn invalidate_layout_parent(w: &mut World, parent: Ref) {
+/// A GUI child left `parent` (`whole`: one that may have shaped `parent`'s
+/// own box or content, a UIComponent).
+pub(crate) fn invalidate_layout_parent(w: &mut World, parent: Ref, whole: bool) {
     let World { doc, layout_dirty, read_layout, .. } = w;
     if let Some(d) = doc {
         invalidate_layout_ancestors(d, layout_dirty, read_layout, parent);
+    }
+    note_child_left(w, parent, whole);
+    // (`layout_dirty` grew: kept reads are checked again)
+    w.abs_epoch += 1;
+}
+
+/// A child left `parent`: the kept reads its siblings' boxes or `parent`'s
+/// may depend on are checked again (`stamp_change`; `whole`: `parent`
+/// itself changed).
+pub(crate) fn note_child_left(w: &mut World, parent: Ref, whole: bool) {
+    if w.abs_memo.is_empty() && w.text_memo.is_empty() {
+        return;
+    }
+    let World { doc, abs_stamps, abs_clock, abs_holders, .. } = w;
+    let Some(d) = doc else { return };
+    if d.dom.get_by_ref(parent).is_some_and(|p| {
+        doc::is_a(&p.class, "GuiBase2d") || p.class == "Folder" || abs_holders.contains(&parent)
+    }) {
+        *abs_clock += 1;
+        if whole {
+            stamp_change(d, abs_stamps, *abs_clock, parent);
+        } else {
+            stamp_parent(d, abs_stamps, *abs_clock, parent);
+        }
     }
 }
 
@@ -4880,6 +5360,10 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
         let mut layout_marks = Vec::new();
         let need_marks = !all && !(w.gui_listening.is_empty() && w.layout_listening.is_empty());
         let props = layout_props();
+        // The kept reads note what changed since the last look first (the
+        // Layout reader holds those marks until it reads them below).
+        let from = w.abs_scan;
+        stamp_marks(&mut w, from);
         let ok = w.dm().visit_marks_for(doc::Reader::Layout, |m| {
             if !need_marks {
                 return;
@@ -4895,11 +5379,13 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
         }
         // The delivered drawing covers the journal up to this pass. Later
         // script reads still detect any mutations that happen after it.
+        // (The kept reads are checked again against the cleared marks.)
         w.abs_scan = w.d().journal_end();
         w.abs_dirty.clear();
         w.layout_dirty.clear();
         w.read_layout.clear();
         w.abs_all = false;
+        w.abs_epoch += 1;
         let mut roots = rustc_hash::FxHashSet::default();
         if !all && !layout_marks.is_empty() {
             mark_layout_roots(w.d(), &layout_marks, &mut roots);
@@ -4917,6 +5403,19 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
         let listen_new = std::mem::take(&mut w.listen_new);
         let mut boxes = Vec::new();
         let mut laid = std::mem::take(&mut w.abs_laid);
+        // Undrawn listened GUIs (a game's hidden menus and stored templates:
+        // ~3,000 GUIs listened in a large game) are checked against the
+        // refs under this pass's layout roots, walked down from the roots;
+        // walking up from each GUI read every one of its ancestors from the
+        // tree (13 % of that game's gameplay thread). Roots too large to walk
+        // within that many refs fall back to shared upward walks.
+        let under = if all || roots.is_empty() {
+            None
+        } else {
+            under_roots(w.d(), &roots, w.gui_listening.len())
+        };
+        let mut dirty_memo = AncestorDirty::default();
+        rustudio_core::bench::add("count: abs_listening", w.gui_listening.len() as f64, 1);
         for &r in &w.gui_listening {
             if let Some(now) = drawn_box(&w, r) {
                 laid.insert(r);
@@ -4925,7 +5424,14 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
                 }
             } else {
                 let was_laid = laid.remove(&r);
-                if all || was_laid || listen_new.contains(&r) || layout_ancestor_dirty(w.d(), &roots, r) {
+                if all
+                    || was_laid
+                    || listen_new.contains(&r)
+                    || match &under {
+                        Some(under) => under.contains(&r),
+                        None => dirty_memo.check(w.d(), &roots, r),
+                    }
+                {
                     boxes.push((r, None));
                 }
             }
@@ -4963,9 +5469,14 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
         // or the frame's own box changes either derived size (DeveloperFramework's
         // Grid / MaterialGrid resizes its wrapper from AbsoluteCanvasSize).
         // Skip ScrollingFrames untouched by this frame's layout/journal changes.
+        // Strict ancestors of every layout root and changed box, built at most
+        // once (testing each ScrollingFrame against each of them walked
+        // ancestor chains per pair: scroll frames × changed boxes).
+        let mut above: Option<rustc_hash::FxHashSet<Ref>> = None;
         let scroll_frames: Vec<Ref> = w.gui_listening.iter().copied()
             .filter(|r| {
-                if w.d().class_of(*r).as_deref() != Some("ScrollingFrame") {
+                // (the class read only for the listened ScrollingFrames)
+                if !w.scroll_listening.contains(r) || w.d().class_of(*r).as_deref() != Some("ScrollingFrame") {
                     return false;
                 }
                 if all
@@ -4986,8 +5497,9 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
                     return true;
                 }
                 let d = w.d();
-                roots.iter().any(|x| d.is_ancestor(*r, *x))
-                    || changed_boxes.iter().any(|x| d.is_ancestor(*r, *x))
+                above
+                    .get_or_insert_with(|| strict_ancestors(d, roots.iter().chain(changed_boxes.iter()).copied()))
+                    .contains(r)
             })
             .collect();
         for r in scroll_frames {
@@ -5306,10 +5818,7 @@ fn gui_rect(w: &World, r: Ref, depth: usize) -> ([f32; 2], [f32; 2]) {
             size = grown;
         }
     }
-    let anchor = match d.prop(r, "AnchorPoint") {
-        Some(Variant::Vector2(v)) => [v.x, v.y],
-        _ => [0.0, 0.0],
-    };
+    let anchor = crate::gui::anchor_point(d, r);
     let pos = [
         ppos[0] + p[0] * psize[0] + p[1] - anchor[0] * size[0],
         ppos[1] + p[2] * psize[1] + p[3] - anchor[1] * size[1],
@@ -5463,6 +5972,22 @@ fn device_prop(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option
                 Some(x) => inst_value(lua, x)?,
                 None => Value::Nil,
             }))
+        }
+        (_, "MeshSize") if doc::is_a(class, "TriangleMeshPart") => {
+            // Neither saved nor replicated (API dump: NotReplicated, CanLoad
+            // false): it reads InitialSize, the size the mesh or union was
+            // made at [verified: Studio 0.747 TriangleMeshPartProp.cpp
+            // registers MeshSize with TriangleMeshPartProp::getInitialSize;
+            // a map's resized unions read MeshSize 19.375 long at Size 9.86
+            // to 25]. rustudio's own mesh parts keep a MeshSize; with neither,
+            // Size (an estimate). Scripts read 0, 0, 0 for every union.
+            let w = world(lua)?;
+            let d = w.d();
+            let v = |k: &str| rustudio_render::scene::vec3_of(d.prop(r, k)).filter(|v| v.max_element() > 0.0);
+            let s = v("MeshSize").or_else(|| v("InitialSize")).or_else(|| v("Size")).unwrap_or(Vec3::ZERO);
+            drop(d);
+            drop(w);
+            Ok(Some(vec3_value(lua, s)?))
         }
         (_, "Mass" | "AssemblyMass") if doc::is_a(class, "BasePart") => {
             // Plastic density × volume; a character's assembly is its whole
@@ -5632,7 +6157,7 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                     // Not drawn with this text / box yet: measured now, as
                     // Studio does on the read.
                     let b = abs_now(&mut w, r);
-                    crate::gui::text_bounds_now(w.d(), r, b.size, 1.0).or(drawn)
+                    text_bounds_kept(&mut w, r, b.size).or(drawn)
                 }
             }
         };
@@ -6072,6 +6597,26 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
         }
         _ => Ok(false),
     }
+}
+
+/// StarterGui:GetCore for a name no CoreScript registered (services.luau
+/// LM.GetCore asks the registry first): the top bar's state, the chat's
+/// settings, else nil.
+pub fn get_core_native(lua: &Lua, key: &Value) -> mlua::Result<Value> {
+    let Value::String(k) = key else { return Ok(Value::Nil) };
+    let Ok(ks) = k.to_str() else { return Ok(Value::Nil) };
+    let ks = ks.to_string();
+    if ks == "TopbarEnabled" {
+        return Ok(Value::Boolean(!world(lua)?.topbar_off));
+    }
+    if ks.starts_with("Chat") {
+        if let Ok(f) = lua.globals().get::<Function>("__rs_pc_get_core") {
+            if let Ok(v) = f.call::<Value>(ks) {
+                return Ok(v);
+            }
+        }
+    }
+    Ok(Value::Nil)
 }
 
 /// Engine methods from METHODS; None when `name` isn't one of them.
@@ -6760,6 +7305,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             }
             if w.topbar_inset.is_none() && chat_was_off != w.core_gui_off.contains("Chat") {
                 w.abs_all = true;
+                w.abs_memo.clear();
             }
             w.fire(this, "CoreGuiChangedSignal", vec![ty_enum, Value::Boolean(on)]);
             none()
@@ -7046,30 +7592,6 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
         }
         "IsMouseButtonPressed" => one(Value::Boolean(false)),
         "GetKeysPressed" => one(Value::Table(lua.create_table()?)),
-        "GetCore" => {
-            if let Value::String(k) = arg(args, 1) {
-                if let Ok(ks) = k.to_str() {
-                    let ks = ks.to_string();
-                    if let Ok(f) = lua.globals().get::<Function>("__rs_core_get_core") {
-                        let (found, v): (bool, Value) = f.call(ks.clone())?;
-                        if found {
-                            return one(v);
-                        }
-                    }
-                    if ks == "TopbarEnabled" {
-                        return one(Value::Boolean(!world(lua)?.topbar_off));
-                    }
-                    if ks.starts_with("Chat") {
-                        if let Ok(f) = lua.globals().get::<Function>("__rs_pc_get_core") {
-                            if let Ok(v) = f.call::<Value>(ks) {
-                                return one(v);
-                            }
-                        }
-                    }
-                }
-            }
-            one(Value::Nil)
-        }
         "RemoveDefaultLoadingScreen" => none(),
         "RegisterKeyframeSequence" | "RegisterActiveKeyframeSequence" => {
             // A temporary content id for the sequence (Studio hands out a hash id).
@@ -7435,6 +7957,43 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The shared-walk helpers answer exactly as the per-ref walks they
+    /// replace (`layout_ancestor_dirty`, `Document::is_ancestor`), in any
+    /// order of asking, including refs outside the tree.
+    #[test]
+    fn ancestor_walk_helpers_match_the_per_ref_walks() {
+        use rbx_dom_weak::InstanceBuilder;
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let a = d.dom.insert(root, InstanceBuilder::new("Folder"));
+        let b = d.dom.insert(a, InstanceBuilder::new("Folder"));
+        let c = d.dom.insert(b, InstanceBuilder::new("Frame"));
+        let e = d.dom.insert(b, InstanceBuilder::new("Frame"));
+        let f = d.dom.insert(root, InstanceBuilder::new("Folder"));
+        let g = d.dom.insert(f, InstanceBuilder::new("Frame"));
+        let gone = d.dom.insert(g, InstanceBuilder::new("Frame"));
+        d.dom.destroy(gone);
+        let all = [c, e, g, b, a, f, root, gone, Ref::none()];
+        for roots in [vec![], vec![b], vec![f, c], vec![root], vec![gone]] {
+            let set: rustc_hash::FxHashSet<Ref> = roots.iter().copied().collect();
+            let mut memo = AncestorDirty::default();
+            for &r in all.iter().chain(all.iter().rev()) {
+                assert_eq!(memo.check(&d, &set, r), layout_ancestor_dirty(&d, &set, r), "{r:?} under {roots:?}");
+            }
+            let above = strict_ancestors(&d, roots.iter().copied());
+            for &r in &all {
+                assert_eq!(above.contains(&r), roots.iter().any(|x| d.is_ancestor(r, *x)), "{r:?} above {roots:?}");
+            }
+            let under = under_roots(&d, &set, usize::MAX).expect("no limit");
+            for &r in &all {
+                assert_eq!(under.contains(&r), layout_ancestor_dirty(&d, &set, r), "{r:?} under {roots:?}");
+            }
+        }
+        // Past its limit it gives up (the caller walks upward instead).
+        let set: rustc_hash::FxHashSet<Ref> = [root].into_iter().collect();
+        assert!(under_roots(&d, &set, 3).is_none());
+    }
 
     // The native GetDescendants gives the same Instances, in the same
     // breadth-first order, as walking GetChildren; empty and one-element
@@ -8228,6 +8787,145 @@ mod tests {
         "#).exec().unwrap();
     }
 
+    /// Box reads and TextBounds of undrawn objects are kept across frames
+    /// (`abs_now`, `text_bounds_kept`): read again with nothing changed, or
+    /// after a change elsewhere, they are not worked out again; a change on
+    /// an ancestor, on a sibling in the same UIListLayout, on the object's
+    /// own Text or Font, on the view size, or on a drawn box above is in the
+    /// next read. (Every kept read is also checked against working it out
+    /// in tests.)
+    #[test]
+    fn kept_box_reads_follow_what_they_depend_on() {
+        crate::gui::prime_text_measure();
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(Document::new_place(), RunMode::Play);
+        w.side = crate::runtime::Side::Client;
+        w.input.view_size = [1000.0, 600.0];
+        // (a host-numbered drawn layout, as Play hands over)
+        w.input.gui_layout_gen = 1;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        let lua = &rt.lua;
+        let exec = |source: &str| lua.load(source).exec().unwrap();
+        // A new frame: the host hands over the boxes it drew.
+        let frame = |drawn: &[(&str, [f32; 4])]| {
+            {
+                let mut w = world(lua).unwrap();
+                w.input.gui_layout_gen += 1;
+                w.input.gui_layout.clear();
+                for (name, b) in drawn {
+                    let r = opt_inst(&lua.globals().get::<Value>(*name).unwrap()).unwrap();
+                    w.input.gui_layout.insert(r, crate::gui::GuiBox {
+                        pos: [b[0], b[1]],
+                        size: [b[2], b[3]],
+                        ..Default::default()
+                    });
+                }
+            }
+            fire_layout_changes(lua).unwrap();
+            rt.dispatch();
+        };
+        let worked_out = || ABS_WORKED_OUT.with(|n| n.replace(0));
+        exec(r#"
+            screen = Instance.new("ScreenGui", workspace)
+            outer = Instance.new("Frame", screen)
+            outer.Size = UDim2.new(0.5, 0, 0, 300)
+            outer.Position = UDim2.fromOffset(10, 20)
+            list = Instance.new("Frame", outer)
+            list.Size = UDim2.fromScale(1, 1)
+            local layout = Instance.new("UIListLayout", list)
+            layout.SortOrder = Enum.SortOrder.LayoutOrder
+            a = Instance.new("TextLabel", list)
+            a.Size = UDim2.new(1, 0, 0, 30)
+            a.LayoutOrder = 1
+            a.Text = "A"
+            b = Instance.new("TextLabel", list)
+            b.Size = UDim2.new(1, 0, 0, 50)
+            b.LayoutOrder = 2
+            b.Text = "Hello"
+            other = Instance.new("Frame", screen)
+            other.Size = UDim2.fromOffset(10, 10)
+            function snap(o)
+                return tostring(o.AbsolutePosition) .. " " .. tostring(o.AbsoluteSize) .. " " .. tostring(o.TextBounds)
+            end
+            s0 = snap(b)
+            assert(b.AbsoluteSize.X == 500, s0)
+            assert(b.AbsolutePosition.Y == a.AbsolutePosition.Y + 30, s0)
+            assert(b.TextBounds.X > 0, s0)
+        "#);
+        frame(&[]);
+        worked_out();
+        exec("assert(snap(b) == s0, snap(b))");
+        assert_eq!(worked_out(), 0, "kept across a frame");
+        // A change beside it, outside any layout: still kept.
+        exec("other.Position = UDim2.fromOffset(5, 5)");
+        frame(&[]);
+        worked_out();
+        exec("assert(snap(b) == s0, snap(b))");
+        assert_eq!(worked_out(), 0, "kept after an unrelated change");
+        // An ancestor: in the read right after it, and after the frame.
+        exec(r#"
+            outer.Size = UDim2.new(0.5, 100, 0, 300)
+            assert(b.AbsoluteSize.X == 600, snap(b))
+        "#);
+        frame(&[]);
+        exec("assert(b.AbsoluteSize.X == 600, snap(b))");
+        assert!(worked_out() > 0);
+        // A sibling in the same UIListLayout moves below it.
+        exec(r#"
+            y = b.AbsolutePosition.Y
+            a.LayoutOrder = 3
+        "#);
+        frame(&[]);
+        exec("assert(b.AbsolutePosition.Y == y - 30, snap(b))");
+        // Its own Text, then its Font: measured again (equal to a fresh
+        // label's measurement with the same font).
+        exec(r#"
+            t = b.TextBounds
+            b.Text = "Hello there, world"
+        "#);
+        frame(&[]);
+        exec("assert(b.TextBounds.X > t.X, tostring(b.TextBounds))");
+        let kept_text = || {
+            let b = opt_inst(&lua.globals().get::<Value>("b").unwrap()).unwrap();
+            world(lua).unwrap().text_memo.get(&b).map(|m| m.at)
+        };
+        let measured = kept_text();
+        assert!(measured.is_some());
+        exec("b.Font = Enum.Font.Arcade");
+        frame(&[]);
+        exec(r#"
+            local twin = Instance.new("TextLabel")
+            twin.Size = b.Size
+            twin.Text = b.Text
+            twin.Font = Enum.Font.Arcade
+            twin.Parent = other
+            assert(b.TextBounds == twin.TextBounds, tostring(b.TextBounds) .. " / " .. tostring(twin.TextBounds))
+            twin:Destroy()
+        "#);
+        assert_ne!(kept_text(), measured, "measured again after its Font changed");
+        // The view size: `outer` is half the screen wide.
+        exec("x = b.AbsoluteSize.X");
+        world(lua).unwrap().input.view_size = [800.0, 600.0];
+        frame(&[]);
+        exec("assert(b.AbsoluteSize.X == x - 100, snap(b))");
+        // A drawn box above it, then the same box drawn elsewhere.
+        frame(&[("outer", [30.0, 40.0, 700.0, 300.0])]);
+        exec(r#"
+            assert(b.AbsoluteSize.X == 700 and b.AbsolutePosition.X == 30, snap(b))
+            y = b.AbsolutePosition.Y
+        "#);
+        frame(&[("outer", [30.0, 60.0, 700.0, 300.0])]);
+        exec("assert(b.AbsolutePosition.Y == y + 20, snap(b))");
+        // Moved under another parent.
+        exec(r#"
+            b.Parent = other
+            b.Position = UDim2.new()
+        "#);
+        frame(&[("outer", [30.0, 60.0, 700.0, 300.0])]);
+        exec("assert(b.AbsolutePosition == other.AbsolutePosition, snap(b) .. ' / ' .. tostring(other.AbsolutePosition))");
+    }
+
     #[test]
     fn layout_notifications_coalesce_writes_and_follow_removed_children() {
         let rt = crate::runtime::Runtime::new().unwrap();
@@ -8415,6 +9113,29 @@ mod tests {
             print(table.concat(s, " "))
         "#);
         assert!(out.iter().any(|l| l.starts_with("P Q nil PQ nil PQ nil PQ nilQnilQP nil  ")), "{out:?}");
+    }
+
+    /// The grid's index hints: a part moved to another place in the list
+    /// (a removal's swap) and a new part taking its old place are both
+    /// still found by rays.
+    #[test]
+    fn query_grid_hints_survive_list_swaps() {
+        let (out, _) = run(r#"
+            local function part(name, x)
+                local p = Instance.new("Part") p.Name = name p.Anchored = true p.Size = Vector3.new(4, 1, 4)
+                p.Position = Vector3.new(x, 10, 600) p.Parent = workspace
+                return p
+            end
+            local function ray(x) local r = workspace:Raycast(Vector3.new(x, 20, 600), Vector3.new(0, -20, 0)) return r and r.Instance.Name or "nil" end
+            local a, b, c = part("A", 300), part("B", 350), part("C", 400)
+            local s = { ray(300), ray(350), ray(400) }
+            a:Destroy()
+            table.insert(s, ray(300) .. ray(350) .. ray(400))
+            part("D", 450)
+            table.insert(s, ray(350) .. ray(400) .. ray(450))
+            print(table.concat(s, " "))
+        "#);
+        assert!(out.iter().any(|l| l.starts_with("A B C nilBC BCD  ")), "{out:?}");
     }
 
     /// A part far out saturates its cell indices; the width must not wrap

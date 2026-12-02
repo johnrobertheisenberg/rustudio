@@ -1,7 +1,8 @@
 //! Server → client replication for Play, following Roblox's documented
 //! model: everything except ServerStorage and ServerScriptService contents
-//! replicates to the client; property changes, creations, reparents and
-//! destroys stream over; client changes stay on the client.
+//! and Cameras (with what they hold, `NEVER_REPLICATED`) replicates to the
+//! client; property changes, creations, reparents and destroys stream over;
+//! client changes stay on the client.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use rustudio_core::time::{Duration, Instant};
@@ -17,6 +18,26 @@ pub use crate::replicate_streaming::StreamRequest;
 
 /// Services whose contents never reach the client.
 pub const SERVER_ONLY: &[&str] = &["ServerStorage", "ServerScriptService"];
+
+/// Classes that never replicate, and so neither does anything under them
+/// (its parent never exists on the client). Each client makes its own
+/// Workspace.CurrentCamera instead. [verified: Studio 0.747
+/// `MegaReplicator::crashIfQueueingNoReplicateObject` aborts with "Queueing
+/// never replicate instance!" when the class descriptor's flag word (+0x1bc,
+/// copied from the class's registration attributes) has neither bit 0x2 nor
+/// 0x4; Camera registers 0x119 (neither), as ServerStorage 0x109 does, while
+/// Folder, Part, Workspace, ViewportFrame and ObjectValue register 0x11b and
+/// PlayerGui 0x105. API dump: Camera is tagged NotReplicated.]
+pub const NEVER_REPLICATED: &[&str] = &["Camera"];
+
+/// Properties that never replicate: the client keeps its own value (a
+/// server Camera would be unknown there anyway). [verified: API dump tags
+/// Workspace.CurrentCamera and ViewportFrame.CurrentCamera NotReplicated]
+const NOT_REPLICATED_PROPS: &[(&str, &str)] = &[("Workspace", "CurrentCamera"), ("ViewportFrame", "CurrentCamera")];
+
+fn never_replicated(dom: &WeakDom, r: Ref) -> bool {
+    dom.get_by_ref(r).is_some_and(|i| NEVER_REPLICATED.contains(&i.class.as_str()))
+}
 
 /// Deduplication key for queued per-instance updates (properties, attributes
 /// and tags share separate namespaces so an attribute named "Name" never
@@ -260,6 +281,9 @@ pub fn replicated(server: &Document, r: Ref) -> bool {
         let Some(i) = server.dom.get_by_ref(cur) else {
             return false;
         };
+        if NEVER_REPLICATED.contains(&i.class.as_str()) {
+            return false;
+        }
         let parent = i.parent();
         if parent.is_none() {
             return false;
@@ -318,6 +342,9 @@ fn copy_one(
         return None;
     }
     let i = src.get_by_ref(r)?;
+    if NEVER_REPLICATED.contains(&i.class.as_str()) {
+        return None;
+    }
     let retained = map.streaming.as_mut().and_then(|s| {
         let c = s.parked.remove(&r)?;
         s.parked_client.remove(&c);
@@ -743,6 +770,23 @@ fn arrive(
     seq: u64,
     created: &mut Vec<Ref>,
 ) -> bool {
+    // The client made its own PlayerGui as it joined (Roblox: the join's
+    // Preloaded::loadFromBuffer runs Player::createPlayerGui on the local
+    // player before ReplicatedFirst starts). The server's, when it arrives,
+    // becomes that one: its children come in under it [estimate: how a
+    // Roblox client reconciles the two was not found].
+    let own = server.dom.get_by_ref(r).filter(|i| i.class == "PlayerGui").and_then(|_| {
+        let w = client.world_mut()?;
+        let d = w.d();
+        d.dom.get_by_ref(cp)?.children().iter().copied().find(|k| {
+            !map.c2s.contains_key(k) && d.dom.get_by_ref(*k).is_some_and(|i| i.class == "PlayerGui")
+        })
+    });
+    if let Some(c) = own {
+        map.link(r, c);
+        map.queue.push_front(Pending { seq, at: Instant::now(), kind: PendingKind::Attach { s: r, next: 0 } });
+        return true;
+    }
     let atomic = map.streaming.as_ref().is_some_and(|state| state.atomic(r));
     let parked = map.streaming.as_ref().is_some_and(|state| state.parked.contains_key(&r));
     let big = !whole && !atomic && !parked && server.dom.descendants_of(r).nth(PIECE).is_some();
@@ -840,7 +884,7 @@ fn attach(
     while k < kids.len() {
         let sc = kids[k];
         k += 1;
-        if map.s2c.contains_key(&sc) || !map.allowed(sc) {
+        if map.s2c.contains_key(&sc) || !map.allowed(sc) || never_replicated(&server.dom, sc) {
             continue;
         }
         if did && over(map) {
@@ -895,6 +939,9 @@ fn apply_op(
             let Some(c) = map.s2c.get(&r).copied() else {
                 return;
             };
+            if server.class_of(r).is_some_and(|k| NOT_REPLICATED_PROPS.contains(&(k.as_str(), name.as_str()))) {
+                return;
+            }
             let Some(v) = server
                 .dom
                 .get_by_ref(r)
@@ -1635,6 +1682,35 @@ mod tests {
         assert_eq!(kids(first), ["Desert1", "Desert2"]);
     }
 
+    /// A PlayerGui the client made itself on joining stays the one: the
+    /// server's, arriving later, brings its children into it, no second
+    /// PlayerGui appears and scripts holding the client's keep a working one.
+    #[test]
+    fn server_player_gui_arrives_as_the_clients_own() {
+        let (s, c, mut map) = pair();
+        s.lua.load("local f = Instance.new('Folder') f.Name = 'Me' f.Parent = workspace").exec().unwrap();
+        sync(&s, &c, &mut map, false);
+        let (sme, cme) = {
+            let w = s.world_mut().unwrap();
+            let sme = w.d().find_named(w.d().workspace().unwrap(), "Me").unwrap();
+            (sme, map.s2c[&sme])
+        };
+        let own = c.world_mut().unwrap().dm().dom.insert(cme, InstanceBuilder::new("PlayerGui").with_name("PlayerGui"));
+        {
+            let mut w = s.world_mut().unwrap();
+            let g = w.dm().dom.insert(sme, InstanceBuilder::new("PlayerGui").with_name("PlayerGui")
+                .with_child(InstanceBuilder::new("ScreenGui").with_name("Hud")));
+            w.record(RepOp::Parent(g));
+        }
+        sync(&s, &c, &mut map, false);
+        let w = c.world_mut().unwrap();
+        let d = w.d();
+        let guis: Vec<Ref> = d.dom.get_by_ref(cme).unwrap().children().iter().copied()
+            .filter(|k| d.dom.get_by_ref(*k).is_some_and(|i| i.class == "PlayerGui")).collect();
+        assert_eq!(guis, vec![own], "one PlayerGui, the client's");
+        assert!(d.find_child(own, "ScreenGui").is_some(), "the server's children came into it");
+    }
+
     /// Attributes replicate one name at a time: client-local attributes
     /// survive server sets and clears, a server write to the same name wins,
     /// and a newly replicated instance still arrives with all its attributes.
@@ -1750,6 +1826,31 @@ mod tests {
         assert_eq!(res, "1|two|true");
     }
 
+    /// A string attribute holding raw bytes (`buffer.tostring` output, a
+    /// game's packed CFrame) reaches the client byte for byte, so the
+    /// client's `buffer.fromstring` reads what the server wrote.
+    #[test]
+    fn binary_string_attributes_replicate_byte_exact() {
+        let (s, c, mut map) = pair();
+        s.lua.load(r#"
+            local p = Instance.new("Part")
+            p.Name = "Packed"
+            local b = buffer.create(96)
+            for i = 0, 11 do buffer.writef64(b, i * 8, i - 5.25) end
+            p:SetAttribute("Orientation", buffer.tostring(b))
+            p.Parent = workspace
+        "#).exec().unwrap();
+        sync(&s, &c, &mut map, false);
+        let res: String = c.lua.load(r#"
+            local s = workspace.Packed:GetAttribute("Orientation")
+            local b = buffer.fromstring(s)
+            local out = { tostring(#s) }
+            for i = 0, 11 do table.insert(out, tostring(buffer.readf64(b, i * 8))) end
+            return table.concat(out, ",")
+        "#).eval().unwrap();
+        assert_eq!(res, "96,-5.25,-4.25,-3.25,-2.25,-1.25,-0.25,0.75,1.75,2.75,3.75,4.75,5.75");
+    }
+
     /// CollectionService tags replicate per tag: client-local tags survive
     /// server AddTag / RemoveTag, and signals + GetTagged stay in sync.
     #[test]
@@ -1799,5 +1900,174 @@ mod tests {
             }, "|")
         "#).eval().unwrap();
         assert_eq!(res, "true|false|true|0|1|1");
+    }
+
+    /// Where Cameras named `name` (and Parts named `name .. "Part"`) are
+    /// on one side, as "Parent.Name" paths ("" when none).
+    fn camera_paths(rt: &Runtime, name: &str) -> String {
+        rt.lua.load(format!(r#"
+            local out = {{}}
+            for _, d in game:GetDescendants() do
+                if (d:IsA("Camera") and d.Name == "{name}") or d.Name == "{name}Part" then
+                    table.insert(out, d.Parent.Name .. "." .. d.Name)
+                end
+            end
+            table.sort(out)
+            return table.concat(out, ",")
+        "#)).eval().unwrap()
+    }
+
+    /// A server Camera never reaches the client, nor what it holds: not in
+    /// the join copy, not created later, not reparented into a replicated
+    /// container (`NEVER_REPLICATED`) [user report; verified: Studio 0.747
+    /// Camera class descriptor flags].
+    #[test]
+    fn server_cameras_never_reach_the_client() {
+        let mut sd = Document::new_place();
+        sd.ensure_services();
+        let root = sd.dom.root_ref();
+        let ws = sd.workspace().unwrap();
+        let rs = sd.find_child(root, "ReplicatedStorage").unwrap();
+        for parent in [ws, rs] {
+            let cam = sd.dom.insert(parent, InstanceBuilder::new("Camera").with_name("Joined"));
+            sd.dom.insert(cam, InstanceBuilder::new("Part").with_name("JoinedPart"));
+        }
+        // The server's own Workspace.Camera stays on the server too.
+        let server_cam = match sd.prop(ws, "CurrentCamera") {
+            Some(Variant::Ref(c)) if sd.exists(c) => c,
+            _ => {
+                let c = sd.dom.insert(ws, InstanceBuilder::new("Camera").with_name("Camera"));
+                sd.dom.get_by_ref_mut(ws).unwrap().properties.insert(ustr("CurrentCamera"), Variant::Ref(c));
+                c
+            }
+        };
+        let (cd, mut map) = initial_client(&sd, "c".into());
+        assert!(!map.s2c.contains_key(&server_cam));
+        assert!(!cd.dom.descendants_of(cd.dom.root_ref()).any(|i| i.class == "Camera"), "the join copy holds no Camera");
+        let s = Runtime::new().unwrap();
+        let mut sw = World::new(sd, RunMode::Run);
+        sw.has_peer = true;
+        s.enter(sw);
+        s.bind_globals().unwrap();
+        let c = Runtime::new().unwrap();
+        let mut cw = World::new(cd, RunMode::Run);
+        cw.side = Side::Client;
+        cw.has_peer = true;
+        c.enter(cw);
+        c.bind_globals().unwrap();
+        assert_eq!(camera_paths(&s, "Joined"), "Joined.JoinedPart,Joined.JoinedPart,ReplicatedStorage.Joined,Workspace.Joined");
+        assert_eq!(camera_paths(&c, "Joined"), "");
+
+        s.lua.load(r#"
+            for _, parent in {workspace, game:GetService("ReplicatedStorage")} do
+                local cam = Instance.new("Camera")
+                cam.Name = "Made"
+                local p = Instance.new("Part")
+                p.Name = "MadePart"
+                p.Parent = cam
+                cam.Parent = parent
+            end
+            local moved = Instance.new("Camera")
+            moved.Name = "Moved"
+            local p = Instance.new("Part")
+            p.Name = "MovedPart"
+            p.Parent = moved
+            moved.Parent = game:GetService("ServerStorage")
+            local out = Instance.new("Part")
+            out.Name = "LeavesPart"
+            out.Parent = workspace
+        "#).exec().unwrap();
+        sync(&s, &c, &mut map, true);
+        assert_eq!(camera_paths(&c, "Made"), "");
+        assert_eq!(camera_paths(&c, "Leaves"), "Workspace.LeavesPart");
+
+        // Into a replicated container, and a replicated Part into a Camera.
+        s.lua.load(r#"
+            game:GetService("ServerStorage").Moved.Parent = workspace
+            workspace.LeavesPart.Parent = workspace.Made
+        "#).exec().unwrap();
+        sync(&s, &c, &mut map, false);
+        assert_eq!(camera_paths(&s, "Moved"), "Moved.MovedPart,Workspace.Moved");
+        assert_eq!(camera_paths(&c, "Moved"), "");
+        assert_eq!(camera_paths(&c, "Leaves"), "");
+        let cameras: i64 = c.lua.load(r#"
+            local n = 0
+            for _, d in game:GetDescendants() do if d:IsA("Camera") then n += 1 end end
+            return n
+        "#).eval().unwrap();
+        assert_eq!(cameras, 0);
+    }
+
+    /// A server Camera is unknown on the client, so what points at it reads
+    /// nil there: a ViewportFrame's CurrentCamera (NotReplicated besides:
+    /// the client's own choice survives the server's) and an ObjectValue
+    /// [user report; estimate for ObjectValue: an unknown referent is nil,
+    /// as `remap_refs` does for every never-replicated target].
+    #[test]
+    fn references_to_server_cameras_read_nil_on_the_client() {
+        let (s, c, mut map) = pair();
+        s.lua.load(r#"
+            local rs = game:GetService("ReplicatedStorage")
+            local gui = Instance.new("ScreenGui")
+            gui.Name = "Gui"
+            local vf = Instance.new("ViewportFrame")
+            vf.Name = "View"
+            local cam = Instance.new("Camera")
+            cam.Parent = vf
+            vf.CurrentCamera = cam
+            vf.Parent = gui
+            local ov = Instance.new("ObjectValue")
+            ov.Name = "Points"
+            ov.Value = cam
+            ov.Parent = rs
+            gui.Parent = rs
+        "#).exec().unwrap();
+        sync(&s, &c, &mut map, false);
+        let got: String = c.lua.load(r#"
+            local rs = game:GetService("ReplicatedStorage")
+            return tostring(rs.Gui.View.CurrentCamera) .. "|" .. tostring(rs.Points.Value) .. "|" .. #rs.Gui.View:GetChildren()
+        "#).eval().unwrap();
+        assert_eq!(got, "nil|nil|0");
+
+        // Later changes: the ObjectValue stays nil, and the client's own
+        // ViewportFrame camera is kept.
+        c.lua.load(r#"
+            local vf = game:GetService("ReplicatedStorage").Gui.View
+            local mine = Instance.new("Camera")
+            mine.Name = "Mine"
+            mine.Parent = vf
+            vf.CurrentCamera = mine
+        "#).exec().unwrap();
+        s.lua.load(r#"
+            local rs = game:GetService("ReplicatedStorage")
+            local other = Instance.new("Camera")
+            other.Parent = workspace
+            rs.Gui.View.CurrentCamera = other
+            rs.Points.Value = other
+        "#).exec().unwrap();
+        sync(&s, &c, &mut map, false);
+        let got: String = c.lua.load(r#"
+            local rs = game:GetService("ReplicatedStorage")
+            return tostring(rs.Gui.View.CurrentCamera) .. "|" .. tostring(rs.Points.Value)
+        "#).eval().unwrap();
+        assert_eq!(got, "Mine|nil");
+    }
+
+    /// A Camera the client makes stays on the client (client changes never
+    /// replicate up) [user report].
+    #[test]
+    fn client_cameras_stay_on_the_client() {
+        let (s, c, mut map) = pair();
+        c.lua.load(r#"
+            local cam = Instance.new("Camera")
+            cam.Name = "Local"
+            local p = Instance.new("Part")
+            p.Name = "LocalPart"
+            p.Parent = cam
+            cam.Parent = workspace
+        "#).exec().unwrap();
+        sync(&s, &c, &mut map, false);
+        assert_eq!(camera_paths(&c, "Local"), "Local.LocalPart,Workspace.Local");
+        assert_eq!(camera_paths(&s, "Local"), "");
     }
 }

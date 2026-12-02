@@ -140,6 +140,16 @@ do
 		fail("Error is not a valid member")
 	end
 end
+-- StarterGui:GetCore runs on the caller's thread (it yields while a
+-- CoreScript handler does: services_core.luau __rs_core_get_core); a name no
+-- handler registered gets the engine's answer (rs.get_core).
+function LM.GetCore(self, name)
+	if type(name) == "string" then
+		local found, value = __rs_core_get_core(name)
+		if found then return value end
+	end
+	return rs.get_core(name)
+end
 function LM.GetLogHistoryAsync(self, user)
 	if user == nil then fail("Argument 1 missing or nil") end
 	-- The User object belongs to the experience's own log upload backend,

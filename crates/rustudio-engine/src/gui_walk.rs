@@ -1,6 +1,7 @@
 //! Laying out and drawing one GUI's objects into canvas-space shapes.
 
 use egui::epaint::TextShape;
+use egui::epaint::text::{GlyphOutline, OutlineJoin};
 use egui::text::{Fonts, LayoutJob, TextFormat};
 use egui::{FontId, Shape, Stroke};
 use rustudio_core::time::{Duration, Instant};
@@ -1769,7 +1770,7 @@ impl<M: AutoText> Sizer<'_, M> {
             for k in kids {
                 let s = self.auto_child_size(k, inner, kid_room, scale, auto, depth + 1);
                 let p = udim2(d, k, "Position");
-                let anchor = vec2(d, k, "AnchorPoint", [0.0, 0.0]);
+                let anchor = anchor_point(d, k);
                 let at = egui::vec2(
                     p[0] * inner.width() + p[1] * scale,
                     p[2] * inner.height() + p[3] * scale,
@@ -1950,7 +1951,7 @@ impl<M: AutoText> Sizer<'_, M> {
         let auto = enum_u32(d.prop(r, "AutomaticSize")).unwrap_or(0);
         if auto != 0 && depth < 24 {
             let px = udim2(d, r, "Position");
-            let anchor = vec2(d, r, "AnchorPoint", [0.0, 0.0]);
+            let anchor = anchor_point(d, r);
             let pos_x = px[0] * parent.width() + px[1] * scale;
             // In a parent growing on X, the room is what it may grow to (a
             // game details page's title: an AutomaticSize XY label in an
@@ -2119,7 +2120,7 @@ impl Walk<'_, '_> {
             Some(l) => l,
             None => {
                 let p = udim2(d, r, "Position");
-                let anchor = vec2(d, r, "AnchorPoint", [0.0, 0.0]);
+                let anchor = anchor_point(d, r);
                 let at = Pos2::new(
                     parent.left() + p[0] * parent.width() + p[1] * dn.scale,
                     parent.top() + p[2] * parent.height() + p[3] * dn.scale,
@@ -2130,7 +2131,11 @@ impl Walk<'_, '_> {
                 )
             }
         };
-        let rot = num(d, r, "Rotation", 0.0);
+        // An object a UIListLayout / UIGridLayout places doesn't turn
+        // [verified: Studio, AbsoluteRotation 0 for a Rotation 45 child of a
+        // list or grid, 45 for its unlaid sibling; a game's overhead
+        // streak icon stood tilted].
+        let rot = if laid.is_some() { 0.0 } else { num(d, r, "Rotation", 0.0) };
         let mut me = dn;
         me.scale *= child_of_class(d, r, "UIScale")
             .map(|s| num(d, s, "Scale", 1.0))
@@ -2160,7 +2165,7 @@ impl Walk<'_, '_> {
         let (abs_min, abs_size) = match laid {
             Some(_) => (rect.min, rect.size()),
             None => {
-                let anchor = vec2(d, r, "AnchorPoint", [0.0, 0.0]);
+                let anchor = anchor_point(d, r);
                 let shift = egui::vec2(
                     anchor[0] * (size.x - signed.x),
                     anchor[1] * (size.y - signed.y),
@@ -2247,20 +2252,25 @@ impl Walk<'_, '_> {
             bg_t = 1.0;
         }
         let text_class = matches!(class.as_str(), "TextLabel" | "TextButton" | "TextBox");
-        // UIStroke: around the box (Border), or around the text (Contextual, on text objects).
-        let stroke = child_of_class(d, r, "UIStroke");
-        let stroke_on_text = stroke.is_some_and(|s| {
-            text_class && enum_u32(d.prop(s, "ApplyStrokeMode")).unwrap_or(0) == 0
-        });
-        let border_stroke = stroke.filter(|_| !stroke_on_text).and_then(|s| {
-            let th = if enum_u32(d.prop(s, "StrokeSizingMode")).unwrap_or(0) == 1 {
-                num(d, s, "Thickness", 0.05) * rect.width().min(rect.height()).max(0.0)
-            } else {
-                num(d, s, "Thickness", 1.0) * me.scale
-            };
-            let st = num(d, s, "Transparency", 0.0);
-            (th > 0.0 && st < 1.0).then_some((s, th, st))
-        });
+        // UIStrokes [verified: Studio 0.747 MultiBorderStrokeModifier,
+        // TextStrokeModifier]: a text object's first Contextual stroke
+        // outlines its text; every other stroke borders the box (any number
+        // of them, ZIndex ascending). Enabled ones with Transparency < 1 draw.
+        let mut text_stroke = None;
+        let mut border_strokes: Vec<BorderStroke> = Vec::new();
+        for s in children(d, r) {
+            if d.class_of(s).is_none_or(|k| k != "UIStroke") || !boolp(d, s, "Enabled", true) {
+                continue;
+            }
+            if text_class && enum_u32(d.prop(s, "ApplyStrokeMode")).unwrap_or(0) == 0 {
+                text_stroke.get_or_insert(s);
+                continue;
+            }
+            if let Some(b) = BorderStroke::read(d, s, rect, me.scale) {
+                border_strokes.push(b);
+            }
+        }
+        border_strokes.sort_by_key(|b| b.z);
         let feather = 1.0 / self.ctx.pixels_per_point().max(1e-3);
         let has_corner = corner.is_some_and(|c| c >= 0.5);
         if !culled && bg_t < 1.0 && rect.width() > 0.0 && rect.height() > 0.0 {
@@ -2268,11 +2278,14 @@ impl Walk<'_, '_> {
             let tint = me.tint;
             // When an opaque outer UIStroke borders the fill, extend the fill under the stroke's
             // inner AA edge by half a pixel so the backdrop never bleeds through the seam.
-            let seam_overlap = match border_stroke {
-                Some((_, th, st)) if st <= 0.01 && (has_corner || !me.aff.is_id()) => {
-                    (0.5 * feather).min(th * 0.5)
-                }
-                _ => 0.0,
+            let seam_overlap = if has_corner || !me.aff.is_id() {
+                border_strokes
+                    .iter()
+                    .filter(|b| b.transparency <= 0.01 && (b.shift - b.th * 0.5).abs() < 0.01)
+                    .map(|b| (0.5 * feather).min(b.th * 0.5))
+                    .fold(0.0, f32::max)
+            } else {
+                0.0
             };
             let mut fill_rect = if seam_overlap > 0.0 { rect.expand(seam_overlap) } else { rect };
             let mut bg_me = me;
@@ -2382,18 +2395,6 @@ impl Walk<'_, '_> {
                 }
             }
         }
-        if let Some((s, th, st)) = border_stroke {
-            let c = rgba(color(d, s, "Color", [0.0, 0.0, 0.0]), (1.0 - st) * me.alpha);
-            let stroke_feather = if has_corner || !me.aff.is_id() || th < 1.0 { feather } else { 0.0 };
-            let mesh = match child_of_class(d, s, "UIGradient") {
-                Some(g) => {
-                    let gl = GradLut::new(d, g, rect);
-                    stroke_rounded_aa_mesh(rect, corner, th, stroke_feather, &|p| gl.tint(p, c))
-                }
-                None => stroke_rounded_aa_mesh(rect, corner, th, stroke_feather, &|_| c),
-            };
-            self.push(Shape::Mesh(mesh.into()), &me);
-        }
         if !culled && matches!(class.as_str(), "ImageLabel" | "ImageButton") {
             self.image(r, rect, &me, gradient, corner);
         }
@@ -2413,13 +2414,19 @@ impl Walk<'_, '_> {
             // or its own UIGradient's).
             let fill_grad = gradient.map(|g| GradLut::new(d, g, rect));
             let drawn_before = self.items.len();
-            let (tb, fits) = self.text(r, &class, text_rect, &me, stroke.filter(|_| stroke_on_text), fill_grad, rect);
+            let (tb, fits) = self.text(r, &class, text_rect, &me, text_stroke, fill_grad, rect);
             // (laid out for its TextBounds, not drawn)
             if culled {
                 self.items.truncate(drawn_before);
             }
             gb.text = tb;
             gb.text_fits = fits;
+        }
+        // Border strokes go over the object's own content (image, text)
+        // and under its children [verified: Studio 0.747 TextLabel /
+        // ImageLabel::render2d end with render2dUIStrokesOnTop].
+        for b in &border_strokes {
+            self.border_stroke(b, rect, corner.unwrap_or(0.0), feather, &me);
         }
         // ParticleEmitter2D children, over the object, under its children.
         self.particles(r, rect, &me);
@@ -2692,6 +2699,31 @@ impl Walk<'_, '_> {
             Some(Variant::Ref(r)) if d.exists(r) => Some((r, false)),
             _ => None,
         }
+    }
+
+    /// One Border UIStroke around `rect` (corner: its UICorner radius).
+    fn border_stroke(&mut self, b: &BorderStroke, rect: Rect, corner: f32, feather: f32, me: &Down) {
+        let d = self.input.doc;
+        let (inner, outer) = stroke_band(rect, corner, b.th, b.shift, b.join, b.outside);
+        let crisp = me.aff.is_id();
+        let tint = me.tint;
+        let col = [b.color[0] * tint[0], b.color[1] * tint[1], b.color[2] * tint[2]];
+        let a = (1.0 - b.transparency) * me.alpha;
+        let mesh = match child_of_class(d, b.stroke, "UIGradient") {
+            // Its UIGradient spans the stroke's outer box [verified: Studio
+            // 0.747 renderBorderStroke: GradientModifier::update on the box
+            // grown by the centre shift + th/2].
+            Some(g) => {
+                let gr = Grad::new(d, g, rect.expand(b.shift + b.th * 0.5));
+                let f = |p: Pos2| {
+                    let (c, t) = gr.at(p);
+                    rgba([col[0] * c[0], col[1] * c[1], col[2] * c[2]], a * (1.0 - t))
+                };
+                gr.mesh(stroke_band_mesh(inner, outer, feather, crisp, Color32::WHITE), &f)
+            }
+            None => stroke_band_mesh(inner, outer, feather, crisp, rgba(col, a)),
+        };
+        self.push(Shape::Mesh(mesh.into()), me);
     }
 
     /// Draws the keyboard / gamepad selection cursor around `r`, honoring
@@ -3321,37 +3353,76 @@ impl Walk<'_, '_> {
                 }
             }
         }
-        let mut outline: Option<(f32, Color32)> = None;
-        let mut outline_grad: Option<GradLut> = None;
-        let stroke_t = num(d, r, "TextStrokeTransparency", 1.0);
-        if stroke_t < 1.0 {
-            outline = Some((
-                me.scale.max(1.0),
-                rgba(
-                    color(d, r, "TextStrokeColor3", [0.0, 0.0, 0.0]),
-                    (1.0 - stroke_t) * (1.0 - tt) * me.alpha,
-                ),
-            ));
-        }
-        if let Some(s) = ui_stroke {
-            let th = if enum_u32(d.prop(s, "StrokeSizingMode")).unwrap_or(0) == 1 {
-                num(d, s, "Thickness", 0.05) * box_rect.width().min(box_rect.height()).max(0.0)
-            } else {
-                num(d, s, "Thickness", 1.0) * me.scale
-            };
+        // A Contextual UIStroke: every glyph's outline stroked Thickness to
+        // each side, drawn under the text, in its own transparency
+        // (TextTransparency 1 leaves hollow letters) and joins. It takes
+        // the place of TextStrokeColor3 / TextStrokeTransparency.
+        // [verified: Studio 0.747 TextStrokeModifier::buildTextStrokeInfo,
+        // TextRender::applyCompiledStrokeData, GlyphRenderer::getGlyphUVs;
+        // Roblox docs: UIStroke.Transparency]
+        let ui = ui_stroke.and_then(|s| {
             let st = num(d, s, "Transparency", 0.0);
-            if th > 0.0 && st < 1.0 {
-                outline = Some((
-                    th,
-                    rgba(
-                        color(d, s, "Color", [0.0, 0.0, 0.0]),
-                        (1.0 - st) * (1.0 - tt) * me.alpha,
-                    ),
-                ));
-                outline_grad = child_of_class(d, s, "UIGradient").map(|g| GradLut::new(d, g, box_rect));
+            // ScaledSize: Thickness × the text size (at most 100); FixedSize:
+            // pixels, grown by UIScale.
+            let th = num(d, s, "Thickness", 1.0)
+                * if enum_u32(d.prop(s, "StrokeSizingMode")).unwrap_or(0) == 1 { size.min(100.0) } else { me.scale };
+            (th > 0.0 && st < 1.0).then_some((s, th, st))
+        });
+        if let Some((s, th, st)) = ui {
+            let join = match StrokeJoin::from_enum(enum_u32(d.prop(s, "LineJoinMode")).unwrap_or(0)) {
+                StrokeJoin::Round => OutlineJoin::Round,
+                StrokeJoin::Bevel => OutlineJoin::Bevel,
+                StrokeJoin::Miter => OutlineJoin::Miter,
+            };
+            let sc = color(d, s, "Color", [0.0, 0.0, 0.0]);
+            let sc = [sc[0] * tint[0], sc[1] * tint[1], sc[2] * tint[2]];
+            // Each section's run: a RichText run's own stroke transparency,
+            // and none on a run that is fully transparent.
+            let mut run_starts = Vec::with_capacity(runs.len());
+            let mut at = 0;
+            for run in &runs {
+                run_starts.push(at);
+                at += run.text.len();
             }
-        }
-        if let Some((th, c)) = outline {
+            let mut job = (*galley.job).clone();
+            for sec in &mut job.sections {
+                let run = run_starts
+                    .partition_point(|&b| b <= sec.byte_range.start.0)
+                    .checked_sub(1)
+                    .and_then(|k| runs.get(k));
+                let a = match run {
+                    Some(run) if run.transparency.is_some_and(|t| t >= 1.0) => 0.0,
+                    Some(run) => 1.0 - run.stroke_transparency.unwrap_or(st),
+                    None => 1.0 - st,
+                };
+                let f = &mut sec.format;
+                f.color = rgba(sc, a * alpha);
+                f.outline = Some(GlyphOutline { radius: th, join });
+                f.underline = Stroke::NONE;
+                f.strikethrough = Stroke::NONE;
+                f.background = Color32::TRANSPARENT;
+            }
+            match self.gui.text_fit.layout(ctx, job) {
+                Some(ring) => {
+                    // Its UIGradient spans the object's box.
+                    let ring = match child_of_class(d, s, "UIGradient") {
+                        Some(g) => {
+                            let gl = GradLut::new(d, g, box_rect);
+                            recolor_galley(&ring, pos, None, |p, c| gl.tint(p, c))
+                        }
+                        None => ring,
+                    };
+                    self.push(Shape::Text(TextShape::new(pos, ring, rgba(sc, (1.0 - st) * alpha))), &text_down);
+                }
+                None => self.gui.no_cache = Some("text deferred"),
+            }
+        } else if num(d, r, "TextStrokeTransparency", 1.0) < 1.0 {
+            let stroke_t = num(d, r, "TextStrokeTransparency", 1.0);
+            let th = me.scale.max(1.0);
+            let c = rgba(
+                color(d, r, "TextStrokeColor3", [0.0, 0.0, 0.0]),
+                (1.0 - stroke_t) * (1.0 - tt) * me.alpha,
+            );
             let skip_transparent = rich
                 && runs
                     .iter()
@@ -3360,15 +3431,9 @@ impl Walk<'_, '_> {
                 .rows
                 .iter()
                 .any(|pr| !pr.row.visuals.color_glyph_vertex_starts.is_empty());
-            let tinted = if outline_grad.is_some() || skip_transparent || has_color_glyphs {
-                Some(recolor_galley(&galley, pos, Some(Color32::TRANSPARENT), |p, orig| {
-                    if skip_transparent && orig.a() == 0 {
-                        Color32::TRANSPARENT
-                    } else if let Some(gl) = &outline_grad {
-                        gl.tint(p, c)
-                    } else {
-                        c
-                    }
+            let tinted = if skip_transparent || has_color_glyphs {
+                Some(recolor_galley(&galley, pos, Some(Color32::TRANSPARENT), |_, orig| {
+                    if skip_transparent && orig.a() == 0 { Color32::TRANSPARENT } else { c }
                 }))
             } else {
                 None
@@ -3572,6 +3637,31 @@ mod tests {
     }
 
     use super::*;
+
+    /// A GlyphOutline glyph is the glyph's outline stroked `radius` to each
+    /// side: `radius` bigger all round, laid out at the same place.
+    #[test]
+    fn outlined_glyphs_are_the_glyph_grown_by_the_radius() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |_| {
+            let job = |outline| {
+                let mut job = LayoutJob::simple_singleline("Ao".into(), FontId::proportional(40.0), egui::Color32::WHITE);
+                job.sections[0].format.outline = outline;
+                job
+            };
+            let plain = ctx.fonts_mut(|f| f.layout_job(job(None)));
+            let ring = ctx.fonts_mut(|f| f.layout_job(job(Some(GlyphOutline { radius: 3.0, join: OutlineJoin::Round }))));
+            assert_eq!(plain.size(), ring.size(), "laid out alike");
+            for (p, r) in plain.rows[0].row.glyphs.iter().zip(&ring.rows[0].row.glyphs) {
+                assert_eq!(p.pos, r.pos);
+                let grow = r.uv_rect.size - p.uv_rect.size;
+                assert!((grow.x - 6.0).abs() <= 1.5 && (grow.y - 6.0).abs() <= 1.5, "{:?} grew {grow:?}", p.chr);
+                let shift = r.uv_rect.offset - p.uv_rect.offset;
+                assert!((shift.x + 3.0).abs() <= 1.0 && (shift.y + 3.0).abs() <= 1.0, "{:?} moved {shift:?}", p.chr);
+            }
+        });
+        output.textures_delta.clear();
+    }
 
     #[test]
     fn text_fit_matches_wrapped_probes() {
@@ -3954,6 +4044,65 @@ mod layout_tests {
             let a = m.vertices.iter().map(|v| v.color.a()).max().unwrap();
             assert!((a as i32 - 128).abs() <= 2, "half transparent at the fullest: {a}");
             assert!(m.vertices.iter().any(|v| v.color.a() == 0), "faded out at the edge");
+        });
+        out.textures_delta.clear();
+    }
+
+    /// UIStrokes on a TextLabel: the Border ones go round the box over the
+    /// label's own text, ZIndex ascending, each as thick as it says; the
+    /// Contextual one outlines the text under it, in its own transparency
+    /// even with TextTransparency 1; a disabled one draws nothing.
+    #[test]
+    fn ui_strokes_on_a_text_label() {
+        use rbx_dom_weak::types::Color3;
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let page = doc.dom.insert(root, InstanceBuilder::new("Frame"));
+        let label = doc.dom.insert(page, InstanceBuilder::new("TextLabel")
+            .with_property("Text", "Hi")
+            .with_property("TextTransparency", 1.0f32)
+            .with_property("BackgroundTransparency", 1.0f32)
+            .with_property("Position", UDim2::new(UDim::new(0.0, 50), UDim::new(0.0, 50)))
+            .with_property("Size", UDim2::new(UDim::new(0.0, 100), UDim::new(0.0, 50))));
+        let border = |th: f32, z: i32, enabled: bool| InstanceBuilder::new("UIStroke")
+            .with_property("ApplyStrokeMode", Enum::from_u32(1))
+            .with_property("Thickness", th)
+            .with_property("ZIndex", z)
+            .with_property("Enabled", enabled);
+        doc.dom.insert(label, border(4.0, 2, true).with_property("Color", Color3::new(1.0, 0.0, 0.0)));
+        doc.dom.insert(label, border(10.0, 1, true).with_property("Color", Color3::new(0.0, 0.0, 1.0)));
+        doc.dom.insert(label, border(30.0, 0, false));
+        doc.dom.insert(label, InstanceBuilder::new("UIStroke")
+            .with_property("Thickness", 2.0f32)
+            .with_property("Color", Color3::new(0.0, 1.0, 0.0)));
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        let cam = Camera::default();
+        let mut store = AssetStore::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(200.0, 200.0));
+        let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+            walk.children(page, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
+            let bounds = |it: &Item| it.shape.visual_bounding_rect();
+            let ring = |out: f32| {
+                walk.items.iter().find(|it| {
+                    let b = bounds(it);
+                    // (a round corner's feathered edge reaches half a pixel further)
+                    matches!(it.shape, Shape::Mesh(_)) && (b.min.x - (50.0 - out)).abs() < 0.6 && (b.max.y - (100.0 + out)).abs() < 0.6
+                })
+            };
+            let red = ring(4.0).expect("the 4 px stroke");
+            let blue = ring(10.0).expect("the 10 px stroke");
+            assert!(blue.seq < red.seq, "ZIndex 1 under ZIndex 2");
+            assert!(walk.items.iter().all(|it| bounds(it).min.x > 30.0), "the disabled 30 px stroke draws nothing");
+            let texts: Vec<&Item> = walk.items.iter().filter(|it| matches!(it.shape, Shape::Text(_))).collect();
+            assert_eq!(texts.len(), 2, "the outline and the text");
+            let Shape::Text(outline) = &texts[0].shape else { unreachable!() };
+            let f = &outline.galley.job.sections[0].format;
+            assert_eq!(f.outline.map(|o| o.radius), Some(2.0));
+            assert_eq!(f.color, Color32::from_rgb(0, 255, 0), "opaque under transparent text");
+            assert!(texts[0].seq < texts[1].seq && texts[1].seq < blue.seq, "outline, text, then the border strokes");
         });
         out.textures_delta.clear();
     }
@@ -4658,6 +4807,94 @@ mod layout_tests {
         out.textures_delta.clear();
         assert!(gui.layout.contains_key(&game_frame));
         assert!(gui.layout.contains_key(&topbar_frame), "CoreGui frame should return when re-enabled");
+    }
+
+    /// A place with a local player's PlayerGui, and one frame of drawing it.
+    fn player_gui_doc() -> (Document, Ref) {
+        use rbx_dom_weak::InstanceBuilder;
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let players = doc.find_child(root, "Players").unwrap_or_else(|| doc.dom.insert(root, InstanceBuilder::new("Players")));
+        let lp = doc.dom.insert(players, InstanceBuilder::new("Player").with_name("Local"));
+        doc.dom.get_by_ref_mut(players).unwrap().properties.insert("LocalPlayer".into(), Variant::Ref(lp));
+        let pg = doc.dom.insert(lp, InstanceBuilder::new("PlayerGui").with_name("PlayerGui"));
+        (doc, pg)
+    }
+
+    fn draw_once(gui: &mut Gui, doc: &Document) {
+        let ctx = egui::Context::default();
+        let cam = Camera::default();
+        let mut store = AssetStore::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let painter = ui.painter_at(rect);
+            gui.draw(ui.ctx(), &painter, DrawIn {
+                render_state: None,
+                doc,
+                cam: &cam,
+                rect,
+                store: &mut store,
+                doc_dir: None,
+                playing: true,
+                fixed_step: true,
+                roots: Roots::View,
+            });
+        });
+        out.textures_delta.clear();
+    }
+
+    /// AnchorPoint places as if clamped to [0, 1]: a crosshair pip with
+    /// AnchorPoint (2, 1) sits where (1, 1) puts it, as in a Roblox client.
+    #[test]
+    fn anchor_point_past_one_places_as_one() {
+        use rbx_dom_weak::InstanceBuilder;
+        use rbx_dom_weak::types::{UDim, UDim2, Vector2};
+        let (mut doc, pg) = player_gui_doc();
+        let sg = doc.dom.insert(pg, InstanceBuilder::new("ScreenGui"));
+        let pip = doc.dom.insert(sg, InstanceBuilder::new("Frame")
+            .with_property("Position", UDim2::new(UDim::new(0.0, 50), UDim::new(0.0, 100)))
+            .with_property("Size", UDim2::new(UDim::new(0.0, 15), UDim::new(0.0, 2)))
+            .with_property("AnchorPoint", Vector2::new(2.0, 1.0)));
+        let mut gui = Gui::default();
+        draw_once(&mut gui, &doc);
+        let b = gui.layout.get(&pip).expect("pip laid out");
+        assert!((b.pos[0] - 35.0).abs() < 0.01, "left edge {} (AnchorPoint X 2 as 1: 50 - 15)", b.pos[0]);
+    }
+
+    /// A UIListLayout's child doesn't turn by its Rotation; its unlaid
+    /// sibling does (Studio: AbsoluteRotation 0 and 45).
+    #[test]
+    fn a_layout_child_does_not_turn() {
+        use rbx_dom_weak::InstanceBuilder;
+        use rbx_dom_weak::types::{UDim, UDim2};
+        let (mut doc, pg) = player_gui_doc();
+        let sg = doc.dom.insert(pg, InstanceBuilder::new("ScreenGui"));
+        let row = doc.dom.insert(sg, InstanceBuilder::new("Frame")
+            .with_property("Size", UDim2::new(UDim::new(0.0, 200), UDim::new(0.0, 50))));
+        doc.dom.insert(row, InstanceBuilder::new("UIListLayout"));
+        let size = UDim2::new(UDim::new(0.0, 20), UDim::new(0.0, 20));
+        let laid = doc.dom.insert(row, InstanceBuilder::new("ImageLabel").with_property("Size", size).with_property("Rotation", 45.0f32));
+        let free = doc.dom.insert(sg, InstanceBuilder::new("ImageLabel").with_property("Size", size).with_property("Rotation", 45.0f32));
+        let mut gui = Gui::default();
+        draw_once(&mut gui, &doc);
+        assert_eq!(gui.layout.get(&laid).expect("laid").rot, 0.0);
+        assert!((gui.layout.get(&free).expect("free").rot - 45.0).abs() < 1e-3);
+    }
+
+    /// ScreenGuis of one DisplayOrder: the one enabled last draws on top, even
+    /// when it came into the PlayerGui first (a game's menu over its HUD).
+    #[test]
+    fn screen_gui_enabled_last_draws_on_top_of_its_display_order() {
+        use rbx_dom_weak::InstanceBuilder;
+        let (mut doc, pg) = player_gui_doc();
+        let menu = doc.dom.insert(pg, InstanceBuilder::new("ScreenGui").with_name("Menu").with_property("Enabled", false));
+        let hud = doc.dom.insert(pg, InstanceBuilder::new("ScreenGui").with_name("Hud"));
+        let mut gui = Gui::default();
+        draw_once(&mut gui, &doc);
+        doc.dom.get_by_ref_mut(menu).unwrap().properties.insert("Enabled".into(), Variant::Bool(true));
+        draw_once(&mut gui, &doc);
+        let at = |r: Ref| gui.layout_roots.iter().position(|g| *g == r).expect("drawn");
+        assert!(at(menu) > at(hud), "menu under the HUD: {:?}", gui.layout_roots);
     }
 
     #[test]

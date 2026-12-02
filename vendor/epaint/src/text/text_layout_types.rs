@@ -527,6 +527,11 @@ pub struct TextFormat {
     /// on soft-wrapped rows.
     #[cfg_attr(feature = "serde", serde(default))]
     pub studio_text_size: Option<f32>,
+
+    /// rustudio: when set, each glyph is drawn as its outline stroked
+    /// instead of filled (a `UIStroke` on text; see [`GlyphOutline`]).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub outline: Option<GlyphOutline>,
 }
 
 impl Default for TextFormat {
@@ -545,7 +550,37 @@ impl Default for TextFormat {
             strikethrough: Stroke::NONE,
             valign: Align::BOTTOM,
             studio_text_size: None,
+            outline: None,
         }
+    }
+}
+
+/// rustudio: how [`TextFormat::outline`] strokes a glyph's outline.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
+pub struct GlyphOutline {
+    /// How far the stroke reaches to each side of the outline, in points
+    /// (the band is twice this wide; the filled glyph drawn over it leaves
+    /// this much showing outside).
+    pub radius: f32,
+    pub join: OutlineJoin,
+}
+
+/// rustudio: the corners of a [`GlyphOutline`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
+pub enum OutlineJoin {
+    Round,
+    Bevel,
+    /// Mitred up to a miter length of twice the stroke width, bevelled past that.
+    Miter,
+}
+
+impl core::hash::Hash for GlyphOutline {
+    #[inline]
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        emath::OrderedFloat(self.radius).hash(state);
+        self.join.hash(state);
     }
 }
 
@@ -565,6 +600,7 @@ impl core::hash::Hash for TextFormat {
             strikethrough,
             valign,
             studio_text_size,
+            outline,
         } = self;
         font_id.hash(state);
         emath::OrderedFloat(*extra_letter_spacing).hash(state);
@@ -580,6 +616,7 @@ impl core::hash::Hash for TextFormat {
         strikethrough.hash(state);
         valign.hash(state);
         studio_text_size.map(emath::OrderedFloat).hash(state);
+        outline.hash(state);
     }
 }
 

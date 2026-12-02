@@ -912,6 +912,20 @@ impl Audio {
         decoder(&Arc::new(bytes.to_vec())).ok().and_then(length_of)
     }
 
+    /// `length` of a buffer this mixer plays, remembered with it (the length
+    /// `play` and its scan find): a sound played again doesn't copy its bytes
+    /// and build a decoder to read the length (measured: 1.4 % of the game
+    /// thread in a game that plays sounds every few frames).
+    pub fn length_cached(&mut self, bytes: &Arc<Vec<u8>>) -> Option<f64> {
+        let cell = self.length_cell(bytes);
+        if let Some(l) = cell.secs.get() {
+            return Some(*l);
+        }
+        let l = decoder(bytes).ok().and_then(length_of)?;
+        let _ = cell.secs.set(l);
+        Some(l)
+    }
+
     /// Keys of sounds that reached their end (not looped) since the last call, for
     /// Sound.Ended. Finished sounds are dropped, so they read as stopped afterwards.
     pub fn poll_finished(&mut self) -> Vec<u64> {

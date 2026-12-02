@@ -475,6 +475,7 @@ impl RichText {
                 valign,
                 expand_bg,
                 studio_text_size: None,
+                outline: None,
             },
         )
     }

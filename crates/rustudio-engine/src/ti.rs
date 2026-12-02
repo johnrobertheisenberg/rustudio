@@ -236,4 +236,5 @@ pub fn install(ctx: &egui::Context) {
         .or_default()
         .extend(prop);
     ctx.set_fonts(defs);
+    crate::gui::text_fonts_changed();
 }

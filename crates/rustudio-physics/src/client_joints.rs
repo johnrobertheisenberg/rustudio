@@ -46,6 +46,12 @@ struct RigPoseScratch {
     heads: rustc_hash::FxHashMap<Ref, usize>,
     placed: rustc_hash::FxHashSet<Ref>,
     queue: VecDeque<(Ref, Xform)>,
+    /// `reads` already listed for the rig being posed.
+    seen: rustc_hash::FxHashSet<Ref>,
+    /// What the rig being posed reads (tracked rigs), and the rigs a
+    /// frame's marks reached (`rig_marks`).
+    reads: Vec<Ref>,
+    hit: Vec<Ref>,
     writes: Vec<(Ref, Xform)>,
     /// Per write: from a rig kept as posed (RUSTUDIO_CJ_CHECK only).
     kept: Vec<bool>,
@@ -81,15 +87,31 @@ pub struct ClientJoints {
     joint_rig: rustc_hash::FxHashMap<Ref, Ref>,
     pose_scratch: RigPoseScratch,
     /// Rigs whose parts hold the pose `pose_rigs` last computed for them
-    /// (model → root it was posed from): nothing it read has changed since,
-    /// so posing them again would only find every part where it is. A large test place
+    /// (model → root it was posed from, …): nothing it read has changed
+    /// since, so posing them again would only find every part where it is. A large test place
     /// had ~1,400 rig joints re-read every frame for ~240 parts that moved.
-    posed: rustc_hash::FxHashMap<Ref, Ref>,
+    posed: rustc_hash::FxHashMap<Ref, Posed>,
     /// Everything a posed rig's pose was read from (its root, joints, their
-    /// parts and attachments) → the rigs read from it; a journal mark on
-    /// any of them poses those rigs again.
-    read_by: rustc_hash::FxHashMap<Ref, Vec<Ref>>,
-    reads_of: rustc_hash::FxHashMap<Ref, Vec<Ref>>,
+    /// parts and attachments) → the (rig, pose) that read it; a journal mark
+    /// on any of them poses those rigs again. An entry whose pose is no
+    /// longer the rig's in `posed` is stale and skipped: dropping a rig
+    /// leaves its entries (removing them walked every list it was in, long
+    /// ones too: ~5 % of a large game's gameplay thread), and they are swept
+    /// once they outnumber the live ones.
+    read_by: rustc_hash::FxHashMap<Ref, Vec<(Ref, u64)>>,
+    /// Entries in `read_by`, and how many of them are live.
+    read_entries: usize,
+    read_live: usize,
+    last_pose: u64,
+    /// Each rig's reads as its last tracked pose registered them in
+    /// `read_by` (once each, in joint order), with that pose's number. A rig posed
+    /// again with the same reads (most re-poses: a Transform changed, not a
+    /// joint's parts) takes that number back: its entries are live again,
+    /// with nothing pushed. A rig dirtied every few frames re-pushed its
+    /// ~5 reads per joint each time, and the stale entries were swept
+    /// over the whole map: a third of the rig posing in a large lobby.
+    /// Dropped by a sweep (it removes the entries of poses not live).
+    last_reads: rustc_hash::FxHashMap<Ref, (u64, Vec<Ref>)>,
     /// `rig_controllers` as last walked, and whether a tree change since
     /// then had a Humanoid / AnimationController in it.
     controllers: Vec<Ref>,
@@ -108,6 +130,15 @@ pub struct ClientJoints {
     /// of these (and no tree mark arrives), `solve_rest` is an O(1) no-op.
     rest_reads: HashSet<Ref>,
     rest_solved: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Posed {
+    root: Ref,
+    /// Its `read_by` entries carry this number.
+    pose: u64,
+    /// How many entries it has there.
+    reads: usize,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -237,19 +268,17 @@ impl ClientJoints {
         }
     }
 
-    /// Drops a posed rig: its next frame poses it again.
+    /// Drops a posed rig: its next frame poses it again. (Its `read_by`
+    /// entries go stale.)
     fn unpose(&mut self, model: Ref) {
-        self.posed.remove(&model);
-        if let Some(reads) = self.reads_of.remove(&model) {
-            for r in reads {
-                if let Some(v) = self.read_by.get_mut(&r) {
-                    v.retain(|m| *m != model);
-                    if v.is_empty() {
-                        self.read_by.remove(&r);
-                    }
-                }
-            }
+        if let Some(p) = self.posed.remove(&model) {
+            self.read_live -= p.reads;
         }
+    }
+
+    /// Whether a `read_by` entry is the rig's current pose.
+    fn live(posed: &rustc_hash::FxHashMap<Ref, Posed>, (model, pose): (Ref, u64)) -> bool {
+        posed.get(&model).is_some_and(|p| p.pose == pose)
     }
 
     fn solve_rest(&mut self, cd: &mut Document, c2s: &rustudio_core::RefMap, marks: doc::Marks) {
@@ -452,7 +481,8 @@ impl ClientJoints {
                 self.posed.clear();
                 self.posed_once.clear();
                 self.read_by.clear();
-                self.reads_of.clear();
+                self.last_reads.clear();
+                (self.read_entries, self.read_live) = (0, 0);
                 return;
             }
         };
@@ -460,18 +490,18 @@ impl ClientJoints {
             return;
         }
         if !self.posed.is_empty() {
-            let mut to_unpose = Vec::new();
+            let mut hit = std::mem::take(&mut self.pose_scratch.hit);
             for m in list {
                 let (doc::Mark::Prop(r, _) | doc::Mark::Tree(r)) = *m;
-                if let Some(models) = self.read_by.get(&r) {
-                    to_unpose.extend_from_slice(models);
+                if let Some(entries) = self.read_by.get(&r) {
+                    let posed = &self.posed;
+                    hit.extend(entries.iter().filter(|e| Self::live(posed, **e)).map(|e| e.0));
                 }
             }
-            for model in to_unpose {
-                if self.posed.contains_key(&model) {
-                    self.unpose(model);
-                }
+            for model in hit.drain(..) {
+                self.unpose(model);
             }
+            self.pose_scratch.hit = hit;
         }
         let drop_rig = |me: &mut Self, model: Ref| {
             me.unpose(model);
@@ -572,7 +602,7 @@ impl ClientJoints {
             }
             #[cfg(not(target_arch = "wasm32"))]
             let _ = rig_idx;
-            let kept = self.posed.get(&model) == Some(&root);
+            let kept = self.posed.get(&model).map(|p| p.root) == Some(root);
             if kept {
                 kept_count += 1;
                 if let Some(t) = self.tracks.get_mut(&model) {
@@ -620,7 +650,8 @@ impl ClientJoints {
             }
             scratch.edges.clear();
             joint_count += scratch.joints.len() as u64;
-            let mut reads: Vec<Ref> = Vec::with_capacity(if track { scratch.joints.len() * 3 + 1 } else { 0 });
+            let reads = &mut scratch.reads;
+            reads.clear();
             if track {
                 reads.push(root);
             }
@@ -674,11 +705,52 @@ impl ClientJoints {
                 }
             }
             if track {
-                for &r in &reads {
-                    self.read_by.entry(r).or_default().push(model);
+                // Once each: a part is read by every joint at it (a torso by
+                // several). In joint order, so the same rig reading the same
+                // parts lists them alike (`last_reads`).
+                scratch.seen.clear();
+                reads.retain(|r| scratch.seen.insert(*r));
+                let revived = match self.last_reads.get(&model) {
+                    Some((pose, last)) if last == reads => Some(*pose),
+                    _ => None,
+                };
+                let pose = match revived {
+                    // Its entries are still in `read_by` (no sweep since:
+                    // a sweep drops `last_reads` of rigs not posed).
+                    Some(pose) => pose,
+                    None => {
+                        self.last_pose += 1;
+                        let pose = self.last_pose;
+                        for &r in reads.iter() {
+                            self.read_by.entry(r).or_default().push((model, pose));
+                        }
+                        self.read_entries += reads.len();
+                        match self.last_reads.get_mut(&model) {
+                            Some(e) => {
+                                e.0 = pose;
+                                e.1.clear();
+                                e.1.extend_from_slice(reads);
+                            }
+                            None => {
+                                self.last_reads.insert(model, (pose, reads.clone()));
+                            }
+                        }
+                        pose
+                    }
+                };
+                self.read_live += reads.len();
+                if let Some(old) = self.posed.insert(model, Posed { root, pose, reads: reads.len() }) {
+                    self.read_live -= old.reads;
                 }
-                self.reads_of.insert(model, reads);
-                self.posed.insert(model, root);
+                if self.read_entries > self.read_live * 2 + 1024 {
+                    let posed = &self.posed;
+                    self.read_by.retain(|_, v| {
+                        v.retain(|e| Self::live(posed, *e));
+                        !v.is_empty()
+                    });
+                    self.last_reads.retain(|m, (pose, _)| Self::live(posed, (*m, *pose)));
+                    self.read_entries = self.read_live;
+                }
             }
             scratch.placed.clear();
             scratch.placed.insert(root);
@@ -863,6 +935,45 @@ mod tests {
         d.mark_prop(joint, ustr("Transform"));
         joints.solve(&mut d, &replicated);
         assert_eq!(cframe(&d, limb, ukey!("CFrame")).unwrap().pos, Vec3::new(2.0, 5.0, 0.0));
+    }
+
+    /// A rig posed again with the same reads (a Transform changed) takes its
+    /// last pose's `read_by` entries back instead of pushing new ones, and
+    /// the next change to one of them still poses it again.
+    #[test]
+    fn reposed_rig_reuses_its_reads() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let model = d.dom.insert(ws, InstanceBuilder::new("Model"));
+        d.dom.insert(model, InstanceBuilder::new("Humanoid"));
+        let root = d.dom.insert(
+            model,
+            InstanceBuilder::new("Part").with_name("HumanoidRootPart").with_property("CFrame", at(0.0, 5.0, 0.0)),
+        );
+        let limb = d.dom.insert(model, InstanceBuilder::new("Part").with_property("CFrame", at(0.0, 0.0, 0.0)));
+        let joint = d.dom.insert(
+            limb,
+            InstanceBuilder::new("Motor6D")
+                .with_property("Part0", limb)
+                .with_property("Part1", root)
+                .with_property("Transform", at(-1.0, 0.0, 0.0)),
+        );
+        let replicated = [root, limb, joint].into_iter().map(|r| (r, r)).collect();
+        d.mark_all();
+        let mut joints = ClientJoints::default();
+        joints.solve(&mut d, &replicated);
+        let entries = joints.read_entries;
+        assert!(entries > 0);
+        // (Four dirty poses in a row pose a rig untracked for a while: three
+        // changes stay tracked.)
+        for x in [2.0, 3.0, 4.0] {
+            d.dom.get_by_ref_mut(joint).unwrap().properties.insert(ustr("Transform"), Variant::CFrame(at(-x, 0.0, 0.0)));
+            d.mark_prop(joint, ustr("Transform"));
+            joints.solve(&mut d, &replicated);
+            assert_eq!(cframe(&d, limb, ukey!("CFrame")).unwrap().pos, Vec3::new(x, 5.0, 0.0));
+            assert_eq!(joints.read_entries, entries, "no new entries for the same reads");
+            assert_eq!(joints.read_live, entries);
+        }
     }
 
     /// A client script's aura part, welded to the character's (server-owned,

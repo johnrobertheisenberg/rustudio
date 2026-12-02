@@ -511,6 +511,26 @@ pub mod gpu_check {
             ..scene.parts[0].draw
         };
         r.set_item(Ref::new(), vec![empty_draw]);
+        // A Texture over a block's top face, as game_view.rs builds it: the
+        // decal depth, colour and low-profile decal pipelines.
+        let up = [Vec3::Y; 6];
+        let quad = [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)];
+        let plane = r.add_mesh(
+            &device,
+            &quad.map(|(x, z)| Vec3::new(x, 0.5, z)),
+            &up,
+            &quad.map(|(x, z)| glam::Vec2::new(x + 0.5, z + 0.5)),
+        );
+        let host = PartDraw {
+            xf: Xform { pos: Vec3::new(0.0, 0.5, 0.0), rot: glam::Mat3::IDENTITY },
+            size: Vec3::new(8.0, 1.0, 8.0),
+            mesh: MeshKind::Block,
+            custom_mesh: None,
+            alpha: 1.0,
+            ..scene.parts[0].draw
+        };
+        let texture = PartDraw { custom_mesh: Some(plane), texture: Some(0), tex_mode: TexMode::Decal, cast_shadow: false, ..host };
+        r.set_item(Ref::new(), vec![host, texture]);
         let test_lights: Vec<LightRaw> = (0..70)
             .map(|i| LightRaw {
                 pos_range: [i as f32, 4.0, 0.0, 12.0],
@@ -660,6 +680,23 @@ mod gpu_tests {
         }
         for index in [0usize, MeshKind::Ball as usize, MeshKind::Cylinder as usize] {
             assert!(meshes[index].iter().all(|v| v.projection[0] == 0.0));
+        }
+    }
+
+    /// A Decal / Texture is never a shadow caster: every caster list (the
+    /// sun's cascades, local lights, the static batches) takes Pass::Opaque
+    /// and Pass::Cutout draws only, and its CastShadow bit is off.
+    #[test]
+    fn decals_are_never_shadow_casters() {
+        let mut doc = rustudio_core::doc::Document::new_place();
+        let mut scene = crate::scene::Scene::default();
+        scene.sync(&mut doc);
+        let host = PartDraw { alpha: 1.0, mesh: MeshKind::Block, custom_mesh: None, ..scene.parts[0].draw };
+        assert_eq!(pass_of(&host), Some(Pass::Opaque));
+        for alpha in [1.0, 0.5] {
+            let decal = PartDraw { custom_mesh: Some(0), texture: Some(0), tex_mode: TexMode::Decal, cast_shadow: false, alpha, ..host };
+            assert_eq!(pass_of(&decal), None, "a decal at alpha {alpha} in a caster pass");
+            assert_ne!(to_raw(&decal, 0.0).extra[1] as u32 & NO_SHADOW_BIT, 0);
         }
     }
 
@@ -1035,6 +1072,137 @@ mod sky_env_tests {
 }
 
 #[cfg(test)]
+mod cull_tests {
+    use super::*;
+
+    /// The renderer on this machine's GPU and egui's render state for it
+    /// (None without an adapter), and a solid block to copy draws from.
+    fn setup() -> Option<(Renderer, egui_wgpu::RenderState, PartDraw)> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok()?;
+        let limits = crate::gpu_caps::required_limits(&adapter.limits());
+        let desc = wgpu::DeviceDescriptor { required_limits: limits, ..Default::default() };
+        let (device, queue) = pollster::block_on(adapter.request_device(&desc)).ok()?;
+        let caps = crate::gpu_caps::GpuCaps::of_adapter(&adapter, &device);
+        let mut r = Renderer::with_caps(&device, &queue, &caps);
+        let rs = egui_wgpu::RenderState {
+            adapter: adapter.clone(),
+            available_adapters: vec![adapter.clone()],
+            instance,
+            device: device.clone(),
+            queue,
+            target_format: wgpu::TextureFormat::Rgba8Unorm,
+            renderer: std::sync::Arc::new(egui::mutex::RwLock::new(egui_wgpu::Renderer::new(
+                &device,
+                wgpu::TextureFormat::Rgba8Unorm,
+                Default::default(),
+            ))),
+            surface_config: egui_wgpu::SurfaceConfig::LOW_LATENCY,
+        };
+        let mut doc = rustudio_core::doc::Document::new_place();
+        let mut scene = crate::scene::Scene::default();
+        scene.sync(&mut doc);
+        let block = PartDraw {
+            alpha: 1.0,
+            cast_shadow: true,
+            custom_mesh: None,
+            texture: None,
+            tex_mode: TexMode::None,
+            mesh: MeshKind::Block,
+            ..scene.parts[0].draw
+        };
+        // One empty frame first: the first frame builds the targets and
+        // pipelines, which under a loaded test run can take longer than
+        // DYNAMIC_SETTLE_S, and a part moved before it would then count as
+        // settled (requeue_quiet) and be batched by the frame under test.
+        draw(&mut r, &rs, Vec3::ZERO, -Vec3::Z);
+        Some((r, rs, block))
+    }
+
+    fn part(block: PartDraw, mesh: MeshKind, pos: Vec3, size: Vec3) -> PartDraw {
+        PartDraw { xf: Xform { pos, rot: glam::Mat3::IDENTITY }, size, mesh, ..block }
+    }
+
+    /// One frame from `cam` looking along `dir`, the sun straight overhead.
+    fn draw(r: &mut Renderer, rs: &egui_wgpu::RenderState, cam: Vec3, dir: Vec3) -> RenderStats {
+        let view = Mat4::look_to_rh(cam, dir, Vec3::Y);
+        let proj = Mat4::perspective_rh(1.0, 16.0 / 9.0, 0.1, 1000.0);
+        let mut globals: Globals = bytemuck::Zeroable::zeroed();
+        globals.view_proj = (proj * view).to_cols_array_2d();
+        globals.cam_pos = [cam.x, cam.y, cam.z, 0.0];
+        let cascades = crate::sun_shadow::cascades(cam, dir, [0.5 * 16.0 / 9.0, 0.5], Vec3::Y, 0.2);
+        let frame = Frame {
+            globals,
+            postfx: Default::default(),
+            quality: None,
+            cull_view_proj: proj * view,
+            fov_y: 1.0,
+            lights: &[],
+            shadows: true,
+            sun_cascades: cascades,
+            overlay: &[],
+            lines: &[],
+            sky: false,
+            water: Default::default(),
+            clouds: None,
+            probe: None,
+        };
+        r.render(rs, [320, 180], &frame);
+        r.finish_frame(rs);
+        crate::render_thread::wait();
+        r.stats.clone()
+    }
+
+    /// A moving part above the view (the camera looks down at the floor
+    /// under it) is not drawn, but its shadow falls in view: it is drawn
+    /// into the sun's cascades all the same.
+    #[test]
+    fn moving_caster_outside_the_view_still_casts_into_it() {
+        let Some((mut r, rs, block)) = setup() else {
+            eprintln!("no GPU adapter here: skipped");
+            return;
+        };
+        let cam = Vec3::new(0.0, 5.0, 30.0);
+        let dir = (Vec3::ZERO - cam).normalize();
+        r.set_item(Ref::new(), vec![part(block, MeshKind::Block, Vec3::new(0.0, -0.5, 0.0), Vec3::new(200.0, 1.0, 200.0))]);
+        let roof = part(block, MeshKind::Block, Vec3::new(0.0, 80.0, 0.0), Vec3::new(10.0, 2.0, 10.0));
+        let caster = Ref::new();
+        r.set_item(caster, vec![roof]);
+        // (moved: drawn per frame, not batched)
+        let moved = Xform { pos: roof.xf.pos + Vec3::X * 0.5, rot: roof.xf.rot };
+        assert!(r.move_item(caster, roof.xf, moved));
+        let stats = draw(&mut r, &rs, cam, dir);
+        assert!(!sphere_visible(&frustum(Mat4::perspective_rh(1.0, 16.0 / 9.0, 0.1, 1000.0) * Mat4::look_to_rh(cam, dir, Vec3::Y)), moved.pos, radius_of(&roof)));
+        assert_eq!(stats.shadow_only, 1, "{stats:?}");
+        assert!(stats.shadow_casters >= 1, "{stats:?}");
+    }
+
+    /// Culling is decided on the frame's own camera: a part behind a wall,
+    /// or out of view, is drawn in the very frame the camera moves to see it.
+    #[test]
+    fn part_revealed_by_camera_motion_is_drawn_that_frame() {
+        let Some((mut r, rs, block)) = setup() else {
+            eprintln!("no GPU adapter here: skipped");
+            return;
+        };
+        r.set_item(Ref::new(), vec![part(block, MeshKind::Block, Vec3::new(0.0, 0.0, -25.0), Vec3::new(100.0, 100.0, 4.0))]);
+        r.set_item(Ref::new(), vec![part(block, MeshKind::Ball, Vec3::new(40.0, 0.0, -50.0), Vec3::splat(4.0))]);
+        // Behind the wall: the ball's batch is occluded.
+        let hidden = draw(&mut r, &rs, Vec3::ZERO, -Vec3::Z);
+        assert_eq!(hidden.drawn_instances, 1, "{hidden:?}");
+        assert!(hidden.culled_batches >= 1, "{hidden:?}");
+        // Stepped past the wall's edge: wall and ball, this frame.
+        let seen = draw(&mut r, &rs, Vec3::new(70.0, 0.0, 0.0), -Vec3::Z);
+        assert_eq!(seen.drawn_instances, 2, "{seen:?}");
+        // Turned away, then back: out of view, then drawn again at once.
+        let away = draw(&mut r, &rs, Vec3::new(70.0, 0.0, 0.0), Vec3::Z);
+        assert_eq!(away.drawn_instances, 0, "{away:?}");
+        let back = draw(&mut r, &rs, Vec3::new(70.0, 0.0, 0.0), -Vec3::Z);
+        assert_eq!(back.drawn_instances, 2, "{back:?}");
+    }
+}
+
+#[cfg(test)]
 mod caster_tests {
     use super::*;
 
@@ -1280,6 +1448,11 @@ pub struct RenderStats {
     pub draw_calls: usize,
     pub culled_batches: usize,
     pub lod_skipped: usize,
+    /// Moving shadow casters the view didn't draw (out of view, too far or
+    /// too small on screen) kept for the shadow maps.
+    pub shadow_only: usize,
+    /// Moving instances drawn into the sun cascades redrawn this frame.
+    pub shadow_casters: usize,
     pub rebuilds: u64,
 }
 
@@ -1319,6 +1492,47 @@ fn aabb_of(p: &PartDraw) -> (Vec3, Vec3) {
     let h = p.size * 0.5;
     let ext = r.x_axis.abs() * h.x + r.y_axis.abs() * h.y + r.z_axis.abs() * h.z;
     (p.xf.pos - ext, p.xf.pos + ext)
+}
+
+/// Culling stages switched off, for diagnosis: RUSTUDIO_CULL_OFF=LIST, and
+/// RUSTUDIO_CULL_OFF_FILE=PATH, the same list read from PATH each frame
+/// while it exists (one view compared with and without a stage in one
+/// run). LIST: occlusion, frustum, lod, distance, or all.
+/// RUSTUDIO_NO_OCCLUSION=1 is `occlusion`.
+#[derive(Clone, Copy, Default)]
+struct CullOff {
+    occlusion: bool,
+    frustum: bool,
+    lod: bool,
+    distance: bool,
+}
+
+impl CullOff {
+    fn now() -> Self {
+        static ENV: std::sync::LazyLock<(String, Option<std::path::PathBuf>)> = std::sync::LazyLock::new(|| {
+            let mut list = std::env::var("RUSTUDIO_CULL_OFF").unwrap_or_default();
+            if std::env::var_os("RUSTUDIO_NO_OCCLUSION").is_some() {
+                list.push_str(",occlusion");
+            }
+            (list, std::env::var_os("RUSTUDIO_CULL_OFF_FILE").map(Into::into))
+        });
+        let (list, file) = &*ENV;
+        let mut off = Self::default();
+        let mut take = |s: &str| {
+            for w in s.split([',', ' ', '\n']) {
+                let all = w == "all";
+                off.occlusion |= all || w == "occlusion";
+                off.frustum |= all || w == "frustum";
+                off.lod |= all || w == "lod";
+                off.distance |= all || w == "distance";
+            }
+        };
+        take(list);
+        if let Some(text) = file.as_ref().and_then(|p| std::fs::read_to_string(p).ok()) {
+            take(&text);
+        }
+        off
+    }
 }
 
 /// Frustum planes (normal, d) from a view-projection matrix (depth 0..1).
@@ -2375,6 +2589,15 @@ struct ViewportPipelines {
     transparent: wgpu::RenderPipeline,
     decal_depth: wgpu::RenderPipeline,
     decal_depth_culled: wgpu::RenderPipeline,
+    /// Decals and Textures (Studio's decal technique: on the face's own
+    /// plane, winning its depth test by a depth bias): their opaque-texel
+    /// depth [two-sided, cull back], and their colour [linear, encoded]
+    /// [two-sided, cull back].
+    decal_depth_biased: [wgpu::RenderPipeline; 2],
+    decal_color: [[wgpu::RenderPipeline; 2]; 2],
+    /// Decals on parts opaque_low draws, lit as that face (shader.wgsl
+    /// shade_decal_low): [no shadow map, shadow map] [linear, encoded].
+    decal_low: Option<[[wgpu::RenderPipeline; 2]; 2]>,
     lines: wgpu::RenderPipeline,
     ssao_layout: wgpu::BindGroupLayout,
     ssao_down: wgpu::RenderPipeline,
@@ -2413,6 +2636,7 @@ impl ViewportPipelines {
         terrain_bgl: &wgpu::BindGroupLayout,
         samples: u32,
         reduced: bool,
+        bias_clamp: bool,
         storage_lights: bool,
         full_mat: bool,
     ) -> Self {
@@ -2463,10 +2687,11 @@ impl ViewportPipelines {
                     depth_write: bool,
                     depth_compare: wgpu::CompareFunction,
                     blend: Option<wgpu::BlendState>,
-                    constants: &[(&str, f64)]| {
+                    constants: &[(&str, f64)],
+                    bias: wgpu::DepthBiasState| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
-                layout: Some(if fs.starts_with("fs_part") || fs == "fs_decal_depth" { &part_layout } else { &layout }),
+                layout: Some(if fs.starts_with("fs_part") || fs.starts_with("fs_decal") { &part_layout } else { &layout }),
                 vertex: wgpu::VertexState {
                     module: &shader,
                     entry_point: Some(vs),
@@ -2483,7 +2708,7 @@ impl ViewportPipelines {
                     depth_write_enabled: Some(depth_write),
                     depth_compare: Some(depth_compare),
                     stencil: Default::default(),
-                    bias: Default::default(),
+                    bias,
                 }),
                 multisample: ms,
                 fragment: Some(wgpu::FragmentState {
@@ -2509,7 +2734,7 @@ impl ViewportPipelines {
                     depth_write: bool,
                     depth_compare: wgpu::CompareFunction,
                     blend: Option<wgpu::BlendState>| {
-            make_c(label, vs, fs, buffers, topology, cull, depth_write, depth_compare, blend, &[])
+            make_c(label, vs, fs, buffers, topology, cull, depth_write, depth_compare, blend, &[], Default::default())
         };
         use wgpu::CompareFunction as C;
         use wgpu::PrimitiveTopology as T;
@@ -2622,6 +2847,41 @@ impl ViewportPipelines {
         let decal_depth_culled = make("decal opaque texel depth culled", "vs_part", "fs_decal_depth",
             &[Some(vertex_layout.clone()), Some(instance_layout.clone())],
             T::TriangleList, Some(wgpu::Face::Back), true, C::Greater, None);
+        // Decals and Textures lie on their face's own plane and win its
+        // depth test by Studio's decal depth bias: its decal technique's
+        // RasterizerState carries depthBias 16 (MaterialGenerator::
+        // createDecalMaterial), which its Metal device sets as
+        // setDepthBias:16 slopeScale:16/32 clamp:16·2^-19 and its GL device
+        // as glPolygonOffset(16/32, 16); with reversed Z that is toward the
+        // camera. Being relative to the depth's own precision, it holds at any
+        // distance and grazing angle, where a fixed lift off the face did not.
+        let decal_bias = {
+            let units = rustudio_core::mech::DECAL_DEPTH_BIAS;
+            wgpu::DepthBiasState {
+                constant: units,
+                slope_scale: units as f32 * rustudio_core::mech::DEPTH_BIAS_SLOPE_PER_UNIT,
+                clamp: if bias_clamp { units as f32 * rustudio_core::mech::DEPTH_BIAS_CLAMP_PER_UNIT } else { 0.0 },
+            }
+        };
+        let part_buffers = [Some(vertex_layout.clone()), Some(instance_layout.clone())];
+        let decal_depth_biased = [None, Some(wgpu::Face::Back)].map(|cull| {
+            make_c("decal opaque texel depth (biased)", "vs_part", "fs_decal_depth", &part_buffers,
+                T::TriangleList, cull, true, C::Greater, None, &[], decal_bias)
+        });
+        let decal_color = ["fs_part", "fs_part_enc"].map(|fs| {
+            [None, Some(wgpu::Face::Back)].map(|cull| {
+                make_c("decal colour", "vs_part", fs, &part_buffers, T::TriangleList, cull, false, C::GreaterEqual,
+                    Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), &[], decal_bias)
+            })
+        });
+        let decal_low = (samples == 1).then(|| {
+            [["fs_decal_low", "fs_decal_low_enc"], ["fs_decal_low_shadowed", "fs_decal_low_shadowed_enc"]].map(|pair| {
+                pair.map(|fs| {
+                    make_c(fs, "vs_decal_low", fs, &part_buffers, T::TriangleList, None, false, C::GreaterEqual,
+                        Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), &[], decal_bias)
+                })
+            })
+        });
         let transparent = make(
             "parts-transparent",
             "vs_part",
@@ -2888,6 +3148,9 @@ impl ViewportPipelines {
             transparent,
             decal_depth,
             decal_depth_culled,
+            decal_depth_biased,
+            decal_color,
+            decal_low,
             lines,
             ssao_layout,
             ssao_down,
@@ -3158,6 +3421,10 @@ pub struct Renderer {
     /// alone (bindings 0, 2, 3), so the clouds' 8 textures fit in 16.
     sky_globals: Option<(wgpu::BindGroupLayout, wgpu::BindGroup)>,
     lights_buf: wgpu::Buffer,
+    /// The local lights listed per world cell (light_cells.rs), and this
+    /// frame's listing (written only when it changes).
+    light_cells_buf: wgpu::Buffer,
+    light_cells: Vec<u32>,
     /// The depth map the sun's cascades are drawn into, one at a time.
     shadow_view: wgpu::TextureView,
     /// The sun's shadow cascades: the atlas the shaders read (sun_shadow.rs).
@@ -3274,6 +3541,8 @@ struct CullScratch {
     water: Vec<((usize, usize), InstanceRaw)>,
     overlay: Vec<((usize, usize), InstanceRaw)>,
     raw: Vec<InstanceRaw>,
+    shadow_opaque: Vec<((usize, usize), InstanceRaw, f32)>,
+    shadow_cutout: Vec<((usize, usize), InstanceRaw, f32)>,
 }
 
 impl Renderer {
@@ -3465,6 +3734,15 @@ impl Renderer {
                         min_binding_size: None,
                     },
                 ),
+                // The lights per world cell (light_cells.rs).
+                frag(
+                    23,
+                    wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                ),
             ], |e| e.binding),
         });
         let shadow_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -3489,6 +3767,18 @@ impl Renderer {
                 wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST
             } else {
                 wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST
+            },
+            mapped_at_creation: false,
+        });
+        // (zeroed: a header with no grid, every light walked; bound only
+        // with the full bindings, which have storage buffers)
+        let light_cells_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("light cells"),
+            size: (crate::light_cells::capacity_words() * 4) as u64,
+            usage: if reduced {
+                wgpu::BufferUsages::COPY_DST
+            } else {
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST
             },
             mapped_at_creation: false,
         });
@@ -3618,6 +3908,7 @@ impl Renderer {
             &bgl,
             &probe.globals_buf,
             &lights_buf,
+            &light_cells_buf,
             &sky_view,
             &sky_sampler,
             &sun.atlas_view,
@@ -3639,6 +3930,7 @@ impl Renderer {
             &bgl,
             &globals_buf,
             &lights_buf,
+            &light_cells_buf,
             &sky_view,
             &sky_sampler,
             &sun.atlas_view,
@@ -4058,6 +4350,8 @@ impl Renderer {
             sky_globals,
             globals_layout: bgl,
             lights_buf,
+            light_cells_buf,
+            light_cells: Vec::new(),
             shadow_view,
             sun,
             clouds: [None, None, None],
@@ -4144,12 +4438,13 @@ impl Renderer {
             && std::env::var_os("RUSTUDIO_NO_PIPELINE_PREBUILD").is_none()
         {
             let (device, queue) = (device.clone(), queue.clone());
-            let (g, t, gl, tr, reduced, storage_lights, full_mat) = (
+            let (g, t, gl, tr, reduced, clamp, storage_lights, full_mat) = (
                 r.globals_layout.clone(),
                 r.tex_layout.clone(),
                 r.glass_layout.clone(),
                 r.terrain_layout.clone(),
                 r.reduced,
+                r.caps.depth_bias_clamp(),
                 r.caps.storage_buffers(),
                 full_mat_params(&r.caps),
             );
@@ -4157,7 +4452,7 @@ impl Renderer {
             let spawned = std::thread::Builder::new().name("rustudio-pipelines".into()).spawn(move || {
                 let Some(_gpu) = crate::render_thread::gpu_work() else { return };
                 let (device, queue, g, t, gl, tr, tx) = (device, queue, g, t, gl, tr, tx);
-                let _ = tx.send(ViewportPipelines::new(&device, &queue, &g, &t, &gl, &tr, 1, reduced, storage_lights, full_mat));
+                let _ = tx.send(ViewportPipelines::new(&device, &queue, &g, &t, &gl, &tr, 1, reduced, clamp, storage_lights, full_mat));
             });
             if spawned.is_ok() {
                 r.lower_pending = Some(rx);
@@ -4608,6 +4903,7 @@ impl Renderer {
         layout: &wgpu::BindGroupLayout,
         globals: &wgpu::Buffer,
         lights: &wgpu::Buffer,
+        light_cells: &wgpu::Buffer,
         sky: &wgpu::TextureView,
         sky_sampler: &wgpu::Sampler,
         shadow: &wgpu::TextureView,
@@ -4636,6 +4932,10 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 1,
                     resource: lights.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 23,
+                    resource: light_cells.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
@@ -4864,6 +5164,7 @@ impl Renderer {
             &self.globals_layout,
             &self.globals_buf,
             &self.lights_buf,
+            &self.light_cells_buf,
             &self.sky_view,
             &self.sky_sampler,
             &self.sun.atlas_view,
@@ -4885,6 +5186,7 @@ impl Renderer {
             &self.globals_layout,
             &self.probe.globals_buf,
             &self.lights_buf,
+            &self.light_cells_buf,
             &self.sky_view,
             &self.sky_sampler,
             &self.sun.atlas_view,
@@ -5350,8 +5652,8 @@ impl Renderer {
                 let t0 = Instant::now();
                 let made = ViewportPipelines::new(
                     &rs.device, &rs.queue, &self.globals_layout, &self.tex_layout, &self.glass_layout,
-                    &self.terrain_layout, samples, self.reduced, self.caps.storage_buffers(),
-                    full_mat_params(&self.caps),
+                    &self.terrain_layout, samples, self.reduced, self.caps.depth_bias_clamp(),
+                    self.caps.storage_buffers(), full_mat_params(&self.caps),
                 );
                 if rustudio_core::load_trace::startup_trace() {
                     eprintln!("[startup] viewport pipelines for {samples} sample(s) a pixel built in {} ms", t0.elapsed().as_millis());
@@ -5824,7 +6126,8 @@ impl Renderer {
             frame.globals.cam_pos[1],
             frame.globals.cam_pos[2],
         );
-        let planes = frustum(frame.cull_view_proj);
+        let off = CullOff::now();
+        let planes = if off.frustum { [glam::Vec4::W; 5] } else { frustum(frame.cull_view_proj) };
         let tan_half_fov = (frame.fov_y * 0.5).tan();
         let mesh_lod_view = MeshLodView::new(cam, tan_half_fov);
         let scene_lod = |key: (usize, usize), instances: &[InstanceRaw]| {
@@ -5833,12 +6136,10 @@ impl Renderer {
         // A part whose bounding radius covers less than LOD_MIN_PX pixels is skipped.
         let focal = size[1] as f32 * 0.5 / tan_half_fov.max(1e-3);
         let lod_px = frame.quality.map_or(rustudio_core::mech::LOD_MIN_PX, |p| p.lod_radius_pixels(size[1]));
-        let lod_k = lod_px / focal;
-        let draw_distance = frame.quality.map_or(f32::INFINITY, |p| p.distance());
+        let lod_k = if off.lod { 0.0 } else { lod_px / focal };
+        let draw_distance = if off.distance { f32::INFINITY } else { frame.quality.map_or(f32::INFINITY, |p| p.distance()) };
 
-        static NO_OCCLUSION: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let occlusion_enabled = !*NO_OCCLUSION.get_or_init(|| std::env::var_os("RUSTUDIO_NO_OCCLUSION").is_some());
-        if occlusion_enabled {
+        if !off.occlusion {
             let _occ_scope = rustudio_core::bench::scope("r_occlusion");
             let mut dyn_occluders: Vec<crate::occlusion::OccluderBox> = Vec::new();
             for r in &self.dyn_occluders {
@@ -5982,12 +6283,63 @@ impl Renderer {
         scratch.water.clear();
         scratch.overlay.clear();
         scratch.raw.clear();
+        scratch.shadow_opaque.clear();
+        scratch.shadow_cutout.clear();
         let dyn_opaque = &mut scratch.dyn_opaque;
         let dyn_cutout = &mut scratch.dyn_cutout;
         let dyn_decal = &mut scratch.dyn_decal;
         let blended = &mut scratch.blended;
         let surface_decals = &mut scratch.surface_decals;
         let water = &mut scratch.water;
+        // Moving casters the view leaves out (out of view, past the draw
+        // distance or too small on screen) that can still cast into a sun
+        // cascade or a shadowed light's range: drawn into those shadow maps
+        // only. Studio culls casters by each shadow view's own volume, never
+        // by the camera's [verified: Studio 0.748
+        // ShadowCascadeDispatchView::cullJob queries the octree with the
+        // cascade's light frustum (Frustum::expandCameraWithBorderAndExtendDepth),
+        // ShadowFrustumDispatchView::cullJob a light's].
+        let shadow_opaque = &mut scratch.shadow_opaque;
+        let shadow_cutout = &mut scratch.shadow_cutout;
+        let shadow_cull = frame.quality.unwrap_or(crate::quality::Profile::at(21)).shadow_cull_texels();
+        // Each cascade's caster box and its smallest caster radius (studs).
+        let cascade_reach: Vec<([glam::Vec4; 5], f32)> = if frame.shadows {
+            frame
+                .sun_cascades
+                .iter()
+                .map(|c| (frustum(c.caster_view_proj()), shadow_cull * 2.0 * c.radius / c.tile.min(SHADOW_SIZE).max(1) as f32))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        // Each shadowed light's position and reach (its range around the
+        // whole emitting rectangle, as its shadow pass below).
+        let lit_reach: Vec<(Vec3, f32)> = if self.reduced {
+            Vec::new()
+        } else {
+            frame.lights[..frame.lights.len().min(rustudio_core::mech::MAX_LIGHTS)]
+                .iter()
+                .filter(|l| l.extra[3] >= 0.0 && (l.extra[3] as usize) < rustudio_core::mech::LSHADOW_MAX_LIGHTS)
+                .map(|l| (Vec3::from_slice(&l.pos_range[..3]), l.pos_range[3] + l.extra[0].hypot(l.extra[1])))
+                .collect()
+        };
+        let any_shadow = !cascade_reach.is_empty() || !lit_reach.is_empty();
+        // A caster out of view casts into it only if its shadow, the
+        // sphere swept SUN_SHADOW_SWEEP studs the way the light travels,
+        // reaches the view [verified: Studio 0.748
+        // ShadowCascadeDispatchView::shouldVisitNode tests the node swept
+        // 2000 studs along the light against the camera's planes].
+        let sweep = frame.sun_cascades[0].travel * rustudio_core::mech::SUN_SHADOW_SWEEP;
+        let shadow_in_view = |c: Vec3, r: f32| {
+            planes.iter().all(|p| {
+                let n = p.truncate();
+                n.dot(c).max(n.dot(c + sweep)) + p.w >= -r
+            })
+        };
+        let casts_into = |c: Vec3, r: f32| {
+            (shadow_in_view(c, r) && cascade_reach.iter().any(|(p, r_min)| r >= *r_min && sphere_visible(p, c, r)))
+                || lit_reach.iter().any(|(p, reach)| (c - *p).length() <= reach + r)
+        };
         // Terrain water's whole box is in view (its pieces may all be culled):
         // the frame still takes the water path, as with the water drawn whole.
         let mut water_seen = false;
@@ -6001,7 +6353,21 @@ impl Renderer {
             });
             for d in &item.draws {
                 let rad = radius_of(d);
-                if !shows(d) || !sphere_visible(&planes, d.xf.pos, rad) {
+                if !shows(d) {
+                    continue;
+                }
+                let in_view = sphere_visible(&planes, d.xf.pos, rad);
+                let dist = (d.xf.pos - cam).length();
+                if !in_view || dist - rad > draw_distance || rad < lod_k * (dist - rad).max(0.0) {
+                    stats.lod_skipped += usize::from(in_view);
+                    let pass = pass_of(d);
+                    if any_shadow && d.cast_shadow && matches!(pass, Some(Pass::Opaque | Pass::Cutout)) {
+                        // (a skinned mesh's vertices can leave its box: kept)
+                        if self.meshes.get(mesh_slot(d)).is_some_and(|m| m.storage) || casts_into(d.xf.pos, rad) {
+                            let list = if pass == Some(Pass::Opaque) { &mut *shadow_opaque } else { &mut *shadow_cutout };
+                            list.push((draw_key(d), to_raw(d, item.bias), rad));
+                        }
+                    }
                     continue;
                 }
                 // A piece of terrain water: frustum-culled and occlusion-culled by its own box
@@ -6022,11 +6388,6 @@ impl Renderer {
                         }
                         false
                     });
-                let dist = (d.xf.pos - cam).length();
-                if dist - rad > draw_distance || rad < lod_k * (dist - rad).max(0.0) {
-                    stats.lod_skipped += 1;
-                    continue;
-                }
                 let raw = to_raw(d, item.bias);
                 // (a skinned mesh's vertices can leave its box)
                 let see_bound = |b: &mut SeeBounds| {
@@ -6080,6 +6441,8 @@ impl Renderer {
         sort_stable_by(dyn_opaque, |a, b| a.0.cmp(&b.0));
         sort_stable_by(dyn_cutout, |a, b| a.0.cmp(&b.0));
         sort_stable_by(dyn_decal, |a, b| a.0.cmp(&b.0));
+        sort_stable_by(shadow_opaque, |a, b| a.0.cmp(&b.0));
+        sort_stable_by(shadow_cutout, |a, b| a.0.cmp(&b.0));
         // Glass samples the opaque scene and must precede other transparents.
         // Preserve the existing back-to-front distance order within each group.
         sort_stable_by(blended, |a, b| transparent_order(a.2.extra[0], a.0, b.2.extra[0], b.0));
@@ -6108,7 +6471,9 @@ impl Renderer {
                 + surface_decals.len()
                 + blended.len()
                 + overlay.len()
-                + water.len(),
+                + water.len()
+                + shadow_opaque.len()
+                + shadow_cutout.len(),
         );
         raw.extend(dyn_opaque.iter().map(|e| e.1));
         raw.extend(dyn_cutout.iter().map(|e| e.1));
@@ -6117,6 +6482,8 @@ impl Renderer {
         raw.extend(blended.iter().map(|e| e.2));
         raw.extend(overlay.iter().map(|e| e.1));
         raw.extend(water.iter().map(|e| e.1));
+        raw.extend(shadow_opaque.iter().map(|e| e.1));
+        raw.extend(shadow_cutout.iter().map(|e| e.1));
         if raw.len() > self.instance_cap {
             self.instance_cap = raw.len().next_power_of_two();
             self.instance_buf = Self::make_buf(
@@ -6159,6 +6526,9 @@ impl Renderer {
         let overlay_runs = runs(&mut overlay.iter().map(|e| e.0), base);
         base += overlay.len() as u32;
         let water_runs = runs(&mut water.iter().map(|e| e.0), base);
+        // (the shadow-only casters follow the water)
+        let shadow_only_base = base + water.len() as u32;
+        stats.shadow_only = shadow_opaque.len() + shadow_cutout.len();
         let has_glass = glass_count > 0;
         // See-through Neon blends against the opaque snapshot too
         // (shader.wgsl neon_over_scene).
@@ -6172,7 +6542,9 @@ impl Renderer {
             .iter()
             .map(|r| (r.3 - r.2) as usize)
             .sum::<usize>()
-            + raw_len;
+            + raw_len
+            - shadow_opaque.len()
+            - shadow_cutout.len();
         if frame.lines.len() > self.line_cap {
             self.line_cap = frame.lines.len().next_power_of_two();
             self.line_buf = Self::make_buf(
@@ -6193,12 +6565,20 @@ impl Renderer {
         };
         let n_lights = frame.lights.len().min(max_lights);
         self.gui_n_lights = n_lights as u32;
+        rustudio_core::bench::add("count: lights", n_lights as f64, 1);
         if n_lights > 0 {
-            queue.write_buffer(
-                &self.lights_buf,
-                0,
-                bytemuck::cast_slice(&frame.lights[..n_lights]),
-            );
+            queue.write_buffer(&self.lights_buf, 0, bytemuck::cast_slice(&frame.lights[..n_lights]));
+        }
+        // The lights per world cell around the camera (light_cells.rs).
+        {
+            let mut cells = std::mem::take(&mut self.light_cells);
+            let before = cells.clone();
+            let cam = frame.globals.cam_pos;
+            crate::light_cells::build(&frame.lights[..n_lights], [cam[0], cam[1], cam[2]], &mut cells);
+            if cells != before {
+                queue.write_buffer(&self.light_cells_buf, 0, bytemuck::cast_slice(&cells));
+            }
+            self.light_cells = cells;
         }
 
         // The sun's shadow cascades (sun_shadow.rs): which to redraw.
@@ -6211,7 +6591,11 @@ impl Renderer {
             self.sun.upload(queue, &frame.sun_cascades);
             // Grass shadow casters pass wind=false (static), so grass chunks
             // do not force continuous shadow redraws while idle.
-            self.sun.plan(&frame.sun_cascades, scene_gen, !opaque_runs.is_empty() || !cutout_runs.is_empty())
+            self.sun.plan(
+                &frame.sun_cascades,
+                scene_gen,
+                !opaque_runs.is_empty() || !cutout_runs.is_empty() || !shadow_opaque.is_empty() || !shadow_cutout.is_empty(),
+            )
         } else {
             self.sun.forget();
             [false; crate::sun_shadow::CASCADES]
@@ -6291,15 +6675,18 @@ impl Renderer {
             // (trimmed like the view), plus this frame's moving opaque parts.
             let sp = frustum(cascade.caster_view_proj());
             // This frame's moving casters that can reach the cascade's box
-            // (a skinned mesh's vertices can leave its box: kept). Each box
-            // holds only part of the view, cascade 0 the nearest studs (in a
-            // crowded scene twice as many shadow draws as view draws). Cutout
-            // instances follow the opaque ones in instance_buf.
+            // and cover enough of its texels (a skinned mesh's vertices can
+            // leave its box: kept), whether the view drew them or not. Each
+            // box holds only part of the view, cascade 0 the nearest studs
+            // (in a crowded scene twice as many shadow draws as view draws).
+            // Cutout instances follow the opaque ones in instance_buf, the
+            // shadow-only ones the water.
+            let r_min = cascade_reach.get(ci).map_or(0.0, |c| c.1);
             let moving = |list: &[((usize, usize), InstanceRaw, f32)], base: u32| {
                 let mut ranges: Vec<((usize, usize), u32, u32)> = Vec::new();
                 for (i, (key, raw, rad)) in list.iter().enumerate() {
                     let (centre, rad) = raw_sphere(raw, *rad);
-                    if !sphere_visible(&sp, centre, rad) && !self.meshes.get(key.0).is_some_and(|m| m.storage) {
+                    if (rad < r_min || !sphere_visible(&sp, centre, rad)) && !self.meshes.get(key.0).is_some_and(|m| m.storage) {
                         continue;
                     }
                     let at = base + i as u32;
@@ -6310,8 +6697,11 @@ impl Renderer {
                 }
                 ranges
             };
-            let moving_ranges = moving(&dyn_opaque, 0);
-            let moving_cutout_ranges = moving(&dyn_cutout, dyn_opaque.len() as u32);
+            let mut moving_ranges = moving(&dyn_opaque, 0);
+            moving_ranges.extend(moving(&shadow_opaque, shadow_only_base));
+            let mut moving_cutout_ranges = moving(&dyn_cutout, dyn_opaque.len() as u32);
+            moving_cutout_ranges.extend(moving(&shadow_cutout, shadow_only_base + shadow_opaque.len() as u32));
+            stats.shadow_casters += moving_ranges.iter().chain(&moving_cutout_ranges).map(|r| (r.2 - r.1) as usize).sum::<usize>();
             let mut shadow_ranges: Vec<((usize, usize), u32, u32)> = Vec::new();
             let mut shadow_cutout_ranges: Vec<((usize, usize), u32, u32)> = Vec::new();
             // Small casters are trimmed by their distance from the camera. At
@@ -6543,7 +6933,8 @@ impl Renderer {
         let r_scope = rustudio_core::bench::scope("r_scene_encode");
         // Local light shadow maps (Studio's Future path): the lights the
         // light list gave a slot (LightRaw.extra.w), each storing EVSM
-        // moments; redrawn only when those lights or the static scene change.
+        // moments; redrawn only when those lights, the static scene or the
+        // moving casters they reach change.
         {
             let slots: Vec<_> = frame.lights[..n_lights]
                 .iter()
@@ -6551,6 +6942,31 @@ impl Renderer {
                 .map(|light| (light.extra[3] as usize, light))
                 .filter(|(slot, _)| *slot < rustudio_core::mech::LSHADOW_MAX_LIGHTS)
                 .collect();
+            // This frame's moving casters (drawn or shadow-only) a shadowed
+            // light reaches: (instance, key, cutout, sphere centre, radius).
+            // Studio culls a light's casters by the light's own frustums
+            // [verified: ShadowFrustumDispatchView::cullJob]; that it redraws
+            // the map when one of them moves is an estimate.
+            let lit_movers: Vec<(u32, (usize, usize), bool, Vec3, f32)> = if slots.is_empty() || self.reduced {
+                Vec::new()
+            } else {
+                let lists: [(&[((usize, usize), InstanceRaw, f32)], u32, bool); 4] = [
+                    (&dyn_opaque, 0, false),
+                    (&dyn_cutout, dyn_opaque.len() as u32, true),
+                    (&shadow_opaque, shadow_only_base, false),
+                    (&shadow_cutout, shadow_only_base + shadow_opaque.len() as u32, true),
+                ];
+                let mut out = Vec::new();
+                for (list, base, cutout) in lists {
+                    for (i, (key, raw, rad)) in list.iter().enumerate() {
+                        let (c, r) = raw_sphere(raw, *rad);
+                        if raw.extra[1] as u32 & NO_SHADOW_BIT == 0 && lit_reach.iter().any(|(p, reach)| (c - *p).length() <= reach + r) {
+                            out.push((base + i as u32, *key, cutout, c, r));
+                        }
+                    }
+                }
+                out
+            };
             let key = {
                 use std::hash::{Hash, Hasher};
                 let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -6562,6 +6978,11 @@ impl Renderer {
                     light.dir.map(f32::to_bits).hash(&mut h);
                     light.surface_u[3].to_bits().hash(&mut h);
                     light.surface_v.map(f32::to_bits).hash(&mut h);
+                }
+                for (at, key, _, _, _) in &lit_movers {
+                    let raw = &raw[*at as usize];
+                    key.hash(&mut h);
+                    [raw.r0, raw.r1, raw.r2, raw.size].map(|a| a.map(f32::to_bits)).hash(&mut h);
                 }
                 h.finish()
             };
@@ -6654,6 +7075,7 @@ impl Renderer {
                         let (x, y) = ((k % cols) * face_px, (k / cols) * face_px);
                         pass.set_viewport(x as f32, y as f32, face_px as f32, face_px as f32, 0.0, 1.0);
                         pass.set_scissor_rect(x, y, face_px, face_px);
+                        pass.set_vertex_buffer(1, self.static_buf.slice(..));
                         pass.set_pipeline(&self.lshadow_pipe);
                         pass.set_bind_group(1, &self.lshadow.face_bg, &[k * LSHADOW_FACE_STRIDE as u32]);
                         for b in &near {
@@ -6684,6 +7106,33 @@ impl Renderer {
                                 if let Some(mesh) = self.meshes.get(b.key.0) {
                                     rustudio_core::bench::perf::draw(rustudio_core::bench::perf::SHADOW, 1, (mesh.count / 3) as u64 * b.count as u64);
                                     mesh.draw_bound(&mut pass, b.start..b.start + b.count, &lbound);
+                                }
+                            }
+                        }
+                        // The moving casters this light reaches, per instance.
+                        if !lit_movers.is_empty() {
+                            pass.set_vertex_buffer(1, self.instance_buf.slice(..));
+                            for cutout in [false, true] {
+                                let mut started = false;
+                                let mut bound_t = usize::MAX;
+                                for (at, key, _, c, r) in lit_movers.iter().filter(|m| m.2 == cutout) {
+                                    if (*c - pos).length() > range + r || !sphere_visible(&face_planes, *c, *r) {
+                                        continue;
+                                    }
+                                    if !started {
+                                        pass.set_pipeline(if cutout { &self.lshadow_cutout_pipe } else { &self.lshadow_pipe });
+                                        pass.set_bind_group(1, &self.lshadow.face_bg, &[k * LSHADOW_FACE_STRIDE as u32]);
+                                        started = true;
+                                    }
+                                    if cutout && bound_t != key.1 {
+                                        let Some(bg) = self.textures.get(key.1) else { continue };
+                                        pass.set_bind_group(2, bg, &[]);
+                                        bound_t = key.1;
+                                    }
+                                    if let Some(mesh) = self.meshes.get(key.0) {
+                                        rustudio_core::bench::perf::draw(rustudio_core::bench::perf::SHADOW, 1, (mesh.count / 3) as u64);
+                                        mesh.draw_bound(&mut pass, *at..*at + 1, &lbound);
+                                    }
                                 }
                             }
                         }
@@ -6857,10 +7306,19 @@ impl Renderer {
                 || !overlay_runs.is_empty()
                 || static_ranges.iter().any(|r| r.0 == Pass::Decal));
         let pipes = if encoded { &viewport.see_pipes } else { &linear_pipes };
+        let enc = usize::from(encoded);
+        // A Decal / Texture on a solid host is lit as the face under it is
+        // drawn (opaque_pipe): with opaque_low's light at a low profile,
+        // else with fs_part's.
+        let surface_decal_pipe = frame
+            .quality
+            .filter(|profile| profile.detail() < 2.0)
+            .zip(viewport.decal_low.as_ref())
+            .map_or(&viewport.decal_color[enc][0], |(profile, low)| &low[usize::from(profile.shadow_tile_divisor() != 0)][enc]);
         let surface_decals = |pass: &mut wgpu::RenderPass, calls: &mut usize| {
             if !surface_decal_runs.is_empty() {
                 unbind();
-                pass.set_pipeline(&pipes.transparent);
+                pass.set_pipeline(surface_decal_pipe);
                 pass.set_vertex_buffer(1, self.instance_buf.slice(..));
                 for r in &surface_decal_runs {
                     draw_scene_dynamic(pass, r.0, r.1..r.2, calls);
@@ -6912,6 +7370,8 @@ impl Renderer {
             for r in &blend_runs {
                 pass.set_pipeline(if r.1 < glass_end {
                     if self.culls_back(r.0 .0) { &pipes.glass_culled } else { &pipes.glass }
+                } else if raw[r.1 as usize].extra[3] == DECAL_TEX_MODE {
+                    &viewport.decal_color[enc][usize::from(self.culls_back(r.0 .0))]
                 } else if self.culls_back(r.0 .0) {
                     &pipes.transparent_culled
                 } else {
@@ -7205,17 +7665,13 @@ impl Renderer {
                 }
             }
             pass.set_vertex_buffer(1, self.instance_buf.slice(..));
-            pass.set_pipeline(&viewport.decal_depth);
+            pass.set_pipeline(&viewport.decal_depth_biased[0]);
             for r in &surface_decal_runs {
                 draw_dynamic_uncounted(&mut pass, r.0, r.1..r.2);
             }
             for r in &blend_runs {
                 if raw[r.1 as usize..r.2 as usize].iter().any(|part| part.extra[3] == DECAL_TEX_MODE) {
-                    pass.set_pipeline(if self.culls_back(r.0.0) {
-                        &viewport.decal_depth_culled
-                    } else {
-                        &viewport.decal_depth
-                    });
+                    pass.set_pipeline(&viewport.decal_depth_biased[usize::from(self.culls_back(r.0.0))]);
                     draw_dynamic_uncounted(&mut pass, r.0, r.1..r.2);
                 }
             }
@@ -8686,11 +9142,12 @@ pub const UNIFORM_MAX_LIGHTS: usize = 64;
 
 /// shader.wgsl with the measured constants from mech.rs put in front.
 /// Globals bindings the reduced set leaves out: the local light shadow
-/// atlas (15), local light shadow slots (17), the BRDF table (14) and
-/// the scene probe's blend target (21). With them the part pass binds
-/// 10 + 3 + 2 textures, post 10 + 3 + 3: OpenGL's 16 texture units per
-/// pipeline, and zero storage buffers on OpenGL 4.0 / WebGL2.
-pub const REDUCED_BINDINGS: [u32; 4] = [14, 15, 17, 21];
+/// atlas (15), local light shadow slots (17), the BRDF table (14), the
+/// scene probe's blend target (21) and the lights per cell (23; every
+/// light is walked there). With them the part pass binds 10 + 3 + 2
+/// textures, post 10 + 3 + 3: OpenGL's 16 texture units per pipeline, and
+/// zero storage buffers on OpenGL 4.0 / WebGL2.
+pub const REDUCED_BINDINGS: [u32; 5] = [14, 15, 17, 21, 23];
 
 fn reduce_bindings<T>(reduced: bool, mut entries: Vec<T>, binding: impl Fn(&T) -> u32) -> Vec<T> {
     if reduced {

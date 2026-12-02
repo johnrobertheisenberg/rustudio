@@ -41,6 +41,17 @@ impl Profile {
         let cutoff = (8.0 + (1.0 - 8.0) * f32::from(self.0) / f32::from(MAX_LEVEL)).max(0.05);
         0.5 * cutoff * height as f32 / 1080.0
     }
+    /// Small-caster cull radius in shadow-map texels: a caster whose
+    /// bounding radius covers fewer texels of a sun cascade's tile is not
+    /// drawn into it. [verified: Studio 0.748
+    /// `FrameRateManager::getCullPixelsOverTargetHeightShadowMap(chart)` =
+    /// `max(0.05, 8 + (2 - 8) * level / 21) / chart`, built-in
+    /// CullPixelsShadowMapLow 8 and High 2, called with the cascade's
+    /// atlas chart size by `ShadowCascadeDispatchView::reset`]; halved
+    /// into a radius as lod_radius_pixels does (an estimate, as there).
+    pub fn shadow_cull_texels(self) -> f32 {
+        0.5 * (8.0 + (2.0 - 8.0) * f32::from(self.0) / f32::from(MAX_LEVEL)).max(0.05)
+    }
     pub fn detail(self) -> f32 {
         match self.0 {
             1..=6 => 0.0,

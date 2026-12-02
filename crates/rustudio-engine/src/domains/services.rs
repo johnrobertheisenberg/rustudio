@@ -161,6 +161,14 @@ pub const METHODS: &[(&str, &str)] = &[
     // AppUpdateService
     ("CheckForUpdate", "AppUpdateService"),
     ("CanPerformBinaryUpdate", "AppUpdateService"),
+    // ScriptProfilerService (the Developer Console's Script Profiler tab)
+    ("ClientStart", "ScriptProfilerService"),
+    ("ClientStop", "ScriptProfilerService"),
+    ("ClientRequestData", "ScriptProfilerService"),
+    ("ServerStart", "ScriptProfilerService"),
+    ("ServerStop", "ScriptProfilerService"),
+    ("ServerRequestData", "ScriptProfilerService"),
+    ("DeserializeJSON", "ScriptProfilerService"),
     // PolicyService / SafetyService / PermissionsService / UserGameSettings
     ("GetPolicyInfoForServerRobloxOnlyAsync", "PolicyService"),
     ("DecodeAvatarMovementProto", "SafetyService"),
@@ -553,6 +561,7 @@ pub const LUA_METHODS: &[(&str, &str)] = &[
     ("Error", "LogService"),
     ("Error", "Logger"),
     ("GetLogHistoryAsync", "LogService"),
+    ("GetCore", "StarterGui"),
     ("SavePlace", "DataModel"),
     ("RequestLimitedAsync", "HttpRbxApiService"),
     ("GetAsync", "HttpRbxApiService"),
@@ -581,6 +590,8 @@ pub const EVENTS: &[(&str, &str)] = &[
     ("MessageOut", "Logger"),
     // LocalStorageService:SetItem (services_core.luau).
     ("ItemWasSet", "LocalStorageService"),
+    // ScriptProfilerService:ClientRequestData / ServerRequestData (services_core.luau).
+    ("OnNewData", "ScriptProfilerService"),
     // StarterGui:SetCoreGuiEnabled (runtime_ext.rs).
     ("CoreGuiChangedSignal", "StarterGui"),
     ("OnUserLayerLoadingStatusChanged", "IXPService"),
@@ -925,7 +936,7 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
             | "VideoCaptureService" | "CoreGui" | "EventIngestService" | "SocialService"
             | "GroupService" | "AvatarCreationService" | "MarketplaceService"
             | "PlayerScripts" | "TelemetryService" | "AudioFocusService" | "SoundService"
-            | "MaterialService", _) => core_members::call(lua, owner, name, args),
+            | "MaterialService" | "ScriptProfilerService", _) => core_members::call(lua, owner, name, args),
         ("DataModel", "OpenScreenshotsFolder")
         | ("RenderSettings", "GetMaxQualityLevel")
         | ("HttpService", "RequestInternal" | "GetHttpEnabled" | "SetHttpEnabled" | "GetUserAgent" | "JSONDecodeAsync" | "JSONEncodeAsync")
@@ -2312,6 +2323,12 @@ pub fn write_acts(class: &str, key: &str) -> bool {
 pub fn install(lua: &Lua) -> mlua::Result<()> {
     lua.set_app_data(State::default());
     let rs = lua.create_table()?;
+    // StarterGui:GetCore's engine answers (runtime_ext.rs get_core_native),
+    // after services.luau LM.GetCore found no registered handler.
+    rs.set(
+        "get_core",
+        lua.create_function(|lua, key: Value| crate::runtime::ext::get_core_native(lua, &key))?,
+    )?;
     rs.set(
         "fire_sync",
         lua.create_function(|lua, args: MultiValue| {

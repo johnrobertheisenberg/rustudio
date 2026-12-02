@@ -63,6 +63,48 @@ struct Light {
 //#else
 @group(0) @binding(1) var<uniform> lights: array<Light, 64>;
 //#endif
+
+//#if FULL_BINDINGS
+// The lights per world cell around the camera (light_cells.rs): a header
+// (box corner, cell size, cells per axis), each cell's start, the end, then
+// the light indices.
+@group(0) @binding(23) var<storage, read> light_cells: array<u32>;
+//#endif
+
+/// The lights a surface walks: its cell's listing (`listed`), or every
+/// light (the reduced bindings, no grid, or outside the box).
+struct LightSpan { start: u32, end: u32, listed: bool };
+fn light_span(world: vec3<f32>) -> LightSpan {
+    var s: LightSpan;
+    s.start = 0u;
+    s.listed = false;
+//#if STORAGE_LIGHTS
+    s.end = u32(g.params.x);
+//#else
+    s.end = min(u32(g.params.x), 64u);
+//#endif
+//#if FULL_BINDINGS
+    let size = bitcast<f32>(light_cells[3]);
+    if (size > 0.0) {
+        let origin = vec3<f32>(bitcast<f32>(light_cells[0]), bitcast<f32>(light_cells[1]), bitcast<f32>(light_cells[2]));
+        let dims = vec3<i32>(i32(light_cells[4]), i32(light_cells[5]), i32(light_cells[6]));
+        let c = vec3<i32>(floor((world - origin) / size));
+        if (all(c >= vec3<i32>(0)) && all(c < dims)) {
+            let at = 8u + u32(c.x + dims.x * (c.y + dims.y * c.z));
+            s.start = light_cells[at];
+            s.end = light_cells[at + 1u];
+            s.listed = true;
+        }
+    }
+//#endif
+    return s;
+}
+fn light_index(s: LightSpan, j: u32) -> u32 {
+//#if FULL_BINDINGS
+    if (s.listed) { return light_cells[j]; }
+//#endif
+    return j;
+}
 @group(0) @binding(2) var sky_tex: texture_cube<f32>;
 @group(0) @binding(3) var sky_sampler: sampler;
 // The sun's shadow cascades (sun_shadow.rs): EVSM moments, four tiles.
@@ -944,12 +986,9 @@ fn local_lights(world: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
         return local_grid_light(world, n);
     }
     var sum = vec3<f32>(0.0);
-//#if STORAGE_LIGHTS
-    let count = u32(g.params.x);
-//#else
-    let count = min(u32(g.params.x), 64u);
-//#endif
-    for (var i = 0u; i < count; i++) {
+    let span = light_span(world);
+    for (var j = span.start; j < span.end; j++) {
+        let i = light_index(span, j);
         let l = lights[i];
         var c = local_light(l, world, n);
         if (!any(c > vec3<f32>(0.0))) {
@@ -990,13 +1029,9 @@ fn local_pbr(world: vec3<f32>, n: vec3<f32>, v: vec3<f32>, rough: f32,
         result.diffuse = local_lights(world, n);
         return result;
     }
-//#if STORAGE_LIGHTS
-    let count = u32(g.params.x);
-//#else
-    let count = min(u32(g.params.x), 64u);
-//#endif
-    for (var i = 0u; i < count; i++) {
-        let light = lights[i];
+    let span = light_span(world);
+    for (var j = span.start; j < span.end; j++) {
+        let light = lights[light_index(span, j)];
         var radiance = local_light(light, world, n);
         if (!any(radiance > vec3<f32>(0.0))) { continue; }
         if (light.extra.w >= 0.0) { radiance *= light_shadow(i32(light.extra.w), world); }
@@ -1021,12 +1056,14 @@ fn local_pbr(world: vec3<f32>, n: vec3<f32>, v: vec3<f32>, rough: f32,
 /// the cube face along the light-to-point direction's largest axis.
 fn light_shadow(slot: i32, world: vec3<f32>) -> f32 {
 //#if FULL_BINDINGS
-    let s = lshadow_slots[slot];
-    let v = world - s.pos.xyz;
+    // (the slot's fields read where used: a copy of its six matrices,
+    // indexed by face, spilled out of registers per light per pixel)
+    let pos = lshadow_slots[slot].pos;
+    let v = world - pos.xyz;
     let a = abs(v);
     var f = 0u;
     // A negative inverse far distance selects the single projected face.
-    if (s.pos.w > 0.0) {
+    if (pos.w > 0.0) {
         if (a.x >= a.y && a.x >= a.z) {
             f = select(1u, 0u, v.x > 0.0);
         } else if (a.y >= a.z) {
@@ -1035,14 +1072,14 @@ fn light_shadow(slot: i32, world: vec3<f32>) -> f32 {
             f = select(5u, 4u, v.z > 0.0);
         }
     }
-    let clip = s.vp[f] * vec4<f32>(world, 1.0);
+    let clip = lshadow_slots[slot].vp[f] * vec4<f32>(world, 1.0);
     let w = max(clip.w, 1e-4);
     let ndc = clamp(clip.xy / w, vec2<f32>(-1.0), vec2<f32>(1.0));
     let k = u32(slot) * 6u + f;
     let cell = vec2<f32>(f32(k % LSHADOW_COLS), f32(k / LSHADOW_COLS));
     let uv = (cell + ndc * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5)) * LSHADOW_CELL;
     let m = textureSampleLevel(lshadow_tex, lshadow_sampler, uv, 0.0);
-    return evsm_visibility(m, 2.0 * (w * abs(s.pos.w)) - 1.0);
+    return evsm_visibility(m, 2.0 * (w * abs(pos.w)) - 1.0);
 //#else
     // Reduced bindings: no light shadow atlas (render.rs skips its pass).
     return 1.0;
@@ -1356,6 +1393,43 @@ fn vs_part_opaque_low(v: PartIn) -> PartOut {
     return part_out(v);
 }
 
+/// The lowest solid-part pipelines' lamp cosine (x) and Blinn lobe (y).
+/// Studio's low material VS puts the lobe in VARYING5.w; here both are
+/// worked out per fragment (the packed PartOut has no varying to spare).
+/// The flat-material gloss is computed once with the ambient constants.
+fn low_lobe(world: vec3<f32>, n: vec3<f32>) -> vec2<f32> {
+    let nl = dot(n, g.sun_dir.xyz);
+    let gloss = g.low_ambient.w;
+    let h = normalize(g.sun_dir.xyz + normalize(g.cam_pos.xyz - world));
+    return vec2<f32>(nl, max(nl, 0.0) * (gloss * 0.055556) * exp2(gloss * 0.50359976 * (dot(n, h) - 1.0)));
+}
+
+/// The lowest solid-part pipelines' light on a surface: what multiplies its
+/// colour, and the sun's highlight added to it. `nl` is the lamp cosine,
+/// `lobe` the Blinn lobe (low_lobe).
+struct LowLight {
+    light: vec3<f32>,
+    highlight: vec3<f32>,
+}
+
+fn low_light(world: vec3<f32>, n: vec3<f32>, nl: f32, lobe: f32, use_shadow_map: bool) -> LowLight {
+    let grid = light_grid_channels(world, n);
+    let ndl = max(nl, 0.0);
+    let back_light = max(-nl, 0.0);
+    var shadow = grid.y;
+    if (use_shadow_map && (ndl > 0.0 || back_light > 0.0) && g.bloom.z > 0.5) {
+        let mapped = sun_shadow_map(world);
+        shadow = select(shadow, mapped, mapped >= 0.0);
+    }
+    let lamp = g.sun_color.rgb * g.sun_dir.w;
+    let direct = lamp * ndl + g.lamp1.rgb * back_light;
+    var out: LowLight;
+    out.light = g.low_ambient.rgb + g.low_outdoor.rgb * grid.x * sky_gain()
+        + local_grid_light(world, n) + direct * shadow * sun_cover();
+    out.highlight = lamp * (0.1 * lobe * shadow * sun_cover());
+    return out;
+}
+
 // The lowest solid-part pipeline has no transparent branches, normal maps
 // or per-pixel light lists. Opaque fragments can keep early depth testing.
 fn shade_opaque_low(in: PartOut, use_shadow_map: bool) -> vec4<f32> {
@@ -1416,24 +1490,9 @@ fn shade_opaque_low(in: PartOut, use_shadow_map: bool) -> vec4<f32> {
         base = placeholder_checker(base, pd.objn, in_corner, pd.size_y, pd.oblique, pd.oblique_uv);
     }
     let n = normalize(in_normal);
-    let grid = light_grid_channels(in_world, n);
-    let nl = dot(n, g.sun_dir.xyz);
-    let ndl = max(nl, 0.0);
-    let back_light = max(-nl, 0.0);
-    var shadow = grid.y;
-    if (use_shadow_map && (ndl > 0.0 || back_light > 0.0) && g.bloom.z > 0.5) {
-        let mapped_s = sun_shadow_map(in_world);
-        shadow = select(shadow, mapped_s, mapped_s >= 0.0);
-    }
-    let lamp = g.sun_color.rgb * g.sun_dir.w;
-    let direct = lamp * ndl + g.lamp1.rgb * back_light;
-    let light = g.low_ambient.rgb + g.low_outdoor.rgb * grid.x * sky_gain()
-        + local_grid_light(in_world, n) + direct * shadow * sun_cover();
-    let gloss = g.low_ambient.w;
-    let h = normalize(g.sun_dir.xyz + normalize(g.cam_pos.xyz - in_world));
-    let blinn = ndl * (gloss * 0.055556) * exp2(gloss * 0.50359976 * (dot(n, h) - 1.0));
-    let highlight = lamp * (0.1 * blinn * shadow * sun_cover());
-    var color = select(base * light + highlight, base * base * NEON_GLOW, kind > 0.5 && kind < 1.5);
+    let lobe = low_lobe(in_world, n);
+    let ll = low_light(in_world, n, lobe.x, lobe.y, use_shadow_map);
+    var color = select(base * ll.light + ll.highlight, base * base * NEON_GLOW, kind > 0.5 && kind < 1.5);
     if (g.fog.z > 0.5) {
         color = mix(color, fog_rgb_at(in_world), fog_amount(length(in_world - g.cam_pos.xyz)));
     }
@@ -1448,6 +1507,59 @@ fn fs_part_opaque_low(in: PartOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_part_opaque_shadowed(in: PartOut) -> @location(0) vec4<f32> {
     return shade_opaque_low(in, true);
+}
+
+// A Decal / Texture on a part the lowest solid-part pipelines draw: lit by
+// exactly the light of the face under it (low_light, the same lamp terms),
+// so it shows the face's shadow and nothing else. Studio's decal material
+// is a technique of the host's own shader group
+// (MaterialGenerator::createDecalMaterial → setupTechniquesWithShaderGroup,
+// with the shadow-map and SSAO stages bound).
+@vertex
+fn vs_decal_low(v: PartIn) -> PartOut {
+    return part_out(v);
+}
+
+fn shade_decal_low(in: PartOut, use_shadow_map: bool) -> vec4<f32> {
+    if (g.perf.y > 0.5) { return see_out(vec3<f32>(0.02, 0.03, 0.02), 1.0, 1.0); }
+    let pd = unpack_part(in);
+    // (as part_shade: an untiled Decal clamps at the image's edges)
+    let edge_px = 0.5 / vec2<f32>(textureDimensions(tex));
+    let suv = select(pd.uv, clamp(pd.uv, edge_px, vec2<f32>(1.0) - edge_px), pd.decal_clamp);
+    let t_s = textureSample(tex, tex_sampler, suv);
+    let t_raw = select(1.055 * pow(max(t_s.rgb, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055), 12.92 * t_s.rgb, t_s.rgb <= vec3<f32>(0.0031308));
+    let base = t_raw * t_raw * pd.color.rgb * sq(pd.vtint.rgb);
+    let alpha = pd.color.a * t_s.a;
+    let n = normalize(pd.normal);
+    let lobe = low_lobe(pd.world, n);
+    let ll = low_light(pd.world, n, lobe.x, lobe.y, use_shadow_map);
+    var color = base * ll.light + ll.highlight;
+    if (g.fog.z > 0.5) {
+        color = mix(color, fog_rgb_at(pd.world), fog_amount(length(pd.world - g.cam_pos.xyz)));
+    }
+    return see_out(color, alpha, alpha);
+}
+
+@fragment
+fn fs_decal_low(in: PartOut) -> @location(0) vec4<f32> {
+    return shade_decal_low(in, false);
+}
+
+@fragment
+fn fs_decal_low_shadowed(in: PartOut) -> @location(0) vec4<f32> {
+    return shade_decal_low(in, true);
+}
+
+@fragment
+fn fs_decal_low_enc(in: PartOut) -> @location(0) vec4<f32> {
+    ENC_OUT = true;
+    return shade_decal_low(in, false);
+}
+
+@fragment
+fn fs_decal_low_shadowed_enc(in: PartOut) -> @location(0) vec4<f32> {
+    ENC_OUT = true;
+    return shade_decal_low(in, true);
 }
 
 // Specialisations of part_shade (render.rs spec_source substitutes these

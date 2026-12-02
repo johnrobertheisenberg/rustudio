@@ -7,7 +7,7 @@
 
 use std::time::{Duration, Instant};
 
-use rustudio_engine::runtime::{RunMode, Side};
+use rustudio_engine::runtime::Side;
 use rustudio_player::game::Game;
 
 fn origin(place_id: u64, universe_id: u64) -> rustudio_account::CloudOrigin {
@@ -22,7 +22,7 @@ fn teleport_to_the_open_place_restarts_play_with_join_data() {
     let mut game = Game::new(None);
     game.doc.cloud = Some(origin(5, 9));
     let edit_id = game.doc.id;
-    game.start_play(RunMode::Play, &mut (), false, None);
+    game.start_play_joined();
     assert!(game.is_playing());
     assert_eq!(game.run_luau(Side::Server, r#"
         assert(game.PlaceId==5 and game.GameId==9)
@@ -44,7 +44,7 @@ fn teleport_to_the_open_place_restarts_play_with_join_data() {
     assert!(ready, "the destination never got ready");
     game.stop_play(&mut ());
     assert_eq!(game.doc.id, edit_id, "Stop of the old session brings the edit document back");
-    game.start_play(RunMode::Play, &mut (), false, None);
+    game.start_play_joined();
     assert_eq!(game.run_luau(Side::Server, r#"
         assert(game.PlaceId==5 and game.GameId==9)
         assert(workspace:GetAttribute('session')==nil,'a fresh server from the edit document')
@@ -58,7 +58,7 @@ fn teleport_to_the_open_place_restarts_play_with_join_data() {
     game.stop_play(&mut ());
     assert_eq!(game.doc.id, edit_id);
     // A plain Play afterwards is no teleport's arrival.
-    game.start_play(RunMode::Play, &mut (), false, None);
+    game.start_play_joined();
     assert_eq!(game.run_luau(Side::Server, r#"
         assert(next(game:GetService('Players'):GetPlayers()[1]:GetJoinData())==nil)
     "#), None);

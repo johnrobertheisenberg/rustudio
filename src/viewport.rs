@@ -900,12 +900,13 @@ impl Editor {
         // While playing (the client's view), the mouse and keys belong to the
         // game: its camera scripts turn and zoom the view.
         let driving = self.game.play_game_input();
-        let notches = crate::game_view::wheel_notches(&ctx);
+        let wheel = crate::game_view::wheel_events(&ctx);
+        let notches: f32 = wheel.iter().sum();
         if !driving && (self.game.game_grab.is_some() || self.game.game_cursor_hidden) {
             self.game.release_game_mouse(&ctx);
         }
         if driving {
-            self.game.update_game_mouse(&ctx, &resp, delta, notches);
+            self.game.update_game_mouse(&ctx, &resp, delta, &wheel);
         } else if !context_menu_open && !over_selector && !over_ui_layer && resp.hovered() && notches != 0.0 {
             if let Some(p) = resp.hover_pos() {
                 let ray = self.game.cam.ray(rect, p);

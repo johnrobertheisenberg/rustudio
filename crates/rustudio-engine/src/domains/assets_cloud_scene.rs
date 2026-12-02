@@ -3,7 +3,7 @@
 use super::*;
 use std::collections::BTreeMap;
 #[derive(Default)]
-struct Memory { scripts:HashMap<Ref,u8>, active:HashMap<usize,u8>, vm:usize, instances:HashMap<Ref,Option<Ref>>, creations:u64, blocked:std::collections::HashSet<Ref>,
+struct Memory { scripts:rustc_hash::FxHashMap<Ref,u8>, active:rustc_hash::FxHashMap<usize,u8>, vm:usize, instances:HashMap<Ref,Option<Ref>>, creations:u64, blocked:std::collections::HashSet<Ref>,
     /// Script by category id (id - 1): `scripts` the other way round.
     by_id:Vec<Ref>,
     /// `instances` after the last prune: the next one waits until it doubles.

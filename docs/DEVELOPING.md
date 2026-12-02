@@ -91,6 +91,12 @@ FindPartOnRayWithIgnoreList", "index Position") with their call counts.
 `RUSTUDIO_HITCH=1` prints every Lua resume over 10 ms (with the engine
 calls inside one over 300 ms) and every engine call over 5 ms, to find
 hitches.
+`RUSTUDIO_SAVE_PLACE=FILE.rbxl` writes the Workspace and Lighting as
+drawn at the first `--shots` / `--screenshot` shot (a played map, for
+offline repros; PackageLinks left out). `RUSTUDIO_CULL_OFF=LIST` switches
+culling stages off (`occlusion`, `frustum`, `lod`, `distance` or `all`),
+and `RUSTUDIO_CULL_OFF_FILE=PATH` reads the same list from PATH every
+frame while it exists, to compare one view with and without a stage.
 
 On macOS there is no gamescope: `--screenshot`, `--self-test` and `--bench`
 open a normal window (keep it in front; macOS slows down hidden windows).

@@ -141,6 +141,13 @@ impl GpuCaps {
             || !self.storage_buffers()
     }
 
+    /// A clamp on a pipeline's depth bias (the decals' cap: render.rs
+    /// decal_bias). OpenGL ES has none, and `of_device` assumes a compliant
+    /// adapter, so OpenGL never takes it.
+    pub fn depth_bias_clamp(&self) -> bool {
+        self.backend != wgpu::Backend::Gl && self.downlevel.contains(wgpu::DownlevelFlags::DEPTH_BIAS_CLAMP)
+    }
+
     /// Multisampled textures the shaders read (the 3D view's MSAA colour,
     /// depth and see-through targets). wgpu-hal's OpenGL backend makes a
     /// sampled multisampled texture a GL_TEXTURE_2D (it has no

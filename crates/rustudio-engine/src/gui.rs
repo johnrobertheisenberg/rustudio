@@ -491,9 +491,6 @@ pub struct Gui {
     /// SurfaceGui / BillboardGui triangles (AlwaysOnTop false) for the
     /// renderer's depth-tested pass, by egui texture (round 23).
     pub world_batches: Vec<rustudio_render::world_gui::GuiBatch>,
-    /// Cache key `(hash, n_in, n_out)` for reusing `world_batches` when the
-    /// camera and all SurfaceGui jobs are unchanged since the previous frame.
-    pub(crate) world_batches_key: Option<(u64, u64, u64)>,
     /// ViewportFrames (drawn by the renderer, vf_render.rs): each one's
     /// render size from its last walk, the texture the renderer drew it
     /// into (`set_vf_textures`), the one that walk composited, and the
@@ -548,6 +545,11 @@ pub struct Gui {
     pub layout: HashMap<Ref, GuiBox>,
     layout_from: rustc_hash::FxHashMap<Ref, Vec<Ref>>,
     layout_roots: Vec<Ref>,
+    /// Each drawn ScreenGui's place among ScreenGuis of its DisplayOrder:
+    /// counted up when it is first drawn (it came into the PlayerGui or
+    /// CoreGui, or was enabled again), the latest on top.
+    screen_seq: HashMap<Ref, u64>,
+    next_screen_seq: u64,
     layout_changed: bool,
     hovered: HashSet<Ref>,
     pressed: Option<(Ref, u8)>,
@@ -731,6 +733,15 @@ fn vec2(d: &Document, r: Ref, name: &str, default: [f32; 2]) -> [f32; 2] {
         Some(Variant::Vector2(v)) => [v.x, v.y],
         _ => default,
     }
+}
+
+/// AnchorPoint as layout places by it: each component clamped to [0, 1]; the
+/// property keeps what was set [verified: Roblox client screenshot, a
+/// crosshair pip with AnchorPoint (2, 1) placed as with (1, 1);
+/// measured in a 0.747 client].
+pub(crate) fn anchor_point(d: &Document, r: Ref) -> [f32; 2] {
+    let [x, y] = vec2(d, r, "AnchorPoint", [0.0, 0.0]);
+    [x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)]
 }
 
 fn color(d: &Document, r: Ref, name: &str, default: [f32; 3]) -> [f32; 3] {
@@ -1297,8 +1308,8 @@ fn fill_rounded_aa_mesh(
     m
 }
 
-/// Anti-aliased closed stroke around `rect` (outside by `thickness`, matching Roblox's
-/// `UIStroke` Border mode) with concentric rounded corners and zero miter spikes.
+/// Anti-aliased closed ring around `rect`, outside it by `thickness`, with
+/// concentric rounded corners (the keyboard / gamepad selection cursor).
 fn stroke_rounded_aa_mesh(
     rect: Rect,
     corner: Option<f32>,
@@ -1389,6 +1400,247 @@ fn stroke_rounded_aa_mesh(
     m
 }
 
+/// UIStroke.LineJoinMode: how a border stroke's corners are drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StrokeJoin {
+    Round,
+    Bevel,
+    Miter,
+}
+
+impl StrokeJoin {
+    /// From Enum.LineJoinMode (Round 0, Bevel 1, Miter 2).
+    pub(crate) fn from_enum(v: u32) -> StrokeJoin {
+        match v {
+            1 => StrokeJoin::Bevel,
+            2 => StrokeJoin::Miter,
+            _ => StrokeJoin::Round,
+        }
+    }
+}
+
+/// `r` with a negative width or height collapsed onto its centre line.
+fn collapse_inverted(r: Rect) -> Rect {
+    let (cx, cy) = (r.center().x, r.center().y);
+    let (x0, x1) = if r.min.x <= r.max.x { (r.min.x, r.max.x) } else { (cx, cx) };
+    let (y0, y1) = if r.min.y <= r.max.y { (r.min.y, r.max.y) } else { (cy, cy) };
+    Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1))
+}
+
+/// One edge of a border stroke's band: the rect `core` grown by a diamond
+/// reaching `chamfer` out (bevelled corners), then by a disc of `radius`
+/// (rounded corners). Every contour here is convex.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Contour {
+    core: Rect,
+    chamfer: f32,
+    radius: f32,
+}
+
+impl Contour {
+    fn sharp(r: Rect) -> Contour {
+        Contour { core: collapse_inverted(r), chamfer: 0.0, radius: 0.0 }
+    }
+    /// The rect `r` with corners of `radius` (at most half its shorter side).
+    fn rounded(r: Rect, radius: f32) -> Contour {
+        let r = collapse_inverted(r);
+        let radius = radius.min(r.width() * 0.5).min(r.height() * 0.5).max(0.0);
+        Contour { core: r.shrink(radius), chamfer: 0.0, radius }
+    }
+    /// This contour grown `e` further out with `join`'s corners.
+    fn grown(self, e: f32, join: StrokeJoin) -> Contour {
+        match join {
+            StrokeJoin::Round => Contour { radius: self.radius + e, ..self },
+            StrokeJoin::Bevel => Contour { chamfer: self.chamfer + e, ..self },
+            StrokeJoin::Miter => Contour { core: self.core.expand(e), ..self },
+        }
+    }
+    fn bounds(&self) -> Rect {
+        self.core.expand(self.chamfer + self.radius)
+    }
+    fn is_sharp(&self) -> bool {
+        self.chamfer <= 0.0 && self.radius <= 0.0
+    }
+    /// The contour's point whose outward normal is `u`, in the quadrant
+    /// whose corner lies toward `sign`. A bevel's two ends share the 45°
+    /// normal: `horizontal` picks the end on the side edge (normal ±x).
+    fn at(&self, sign: egui::Vec2, u: egui::Vec2, horizontal: bool) -> Pos2 {
+        let c = Pos2::new(
+            if sign.x < 0.0 { self.core.min.x } else { self.core.max.x },
+            if sign.y < 0.0 { self.core.min.y } else { self.core.max.y },
+        );
+        let v = if horizontal {
+            c + egui::vec2(sign.x * self.chamfer, 0.0)
+        } else {
+            c + egui::vec2(0.0, sign.y * self.chamfer)
+        };
+        v + u * self.radius
+    }
+}
+
+/// The band a Border UIStroke covers around `rect` (corner: the UICorner
+/// radius, 0 for none), as its inner and outer contours. `shift` moves the
+/// band's centre line out from the box edge: Outer +th/2, Center 0, Inner
+/// -th/2, plus BorderOffset. [verified: Studio 0.747
+/// MultiBorderStrokeModifier::renderBorderStroke and computeBorderData]
+/// - Sharp box: the inner edge stays sharp; the outer edge is the box
+///   grown by how far the band reaches past it (at most th), with the
+///   join's corner: Round an arc of that radius, Bevel a cut, Miter square.
+/// - UICorner, Round join (or a band inside the box): both edges are
+///   rounded concentrically, radius corner + their distance out (≥ 0).
+/// - UICorner with Bevel / Miter, band outside the box (Outer, or Center
+///   with BorderOffset ≥ 0): the rounded inner edge grown th with the join.
+///   (Studio passes th and the join to its border shader; the shape the
+///   shader makes of them is an estimate.)
+fn stroke_band(
+    rect: Rect,
+    corner: f32,
+    th: f32,
+    shift: f32,
+    join: StrokeJoin,
+    outside: bool,
+) -> (Contour, Contour) {
+    let (i, o) = (shift - th * 0.5, shift + th * 0.5);
+    let r = corner.min(rect.width() * 0.5).min(rect.height() * 0.5).max(0.0);
+    if r >= 0.5 {
+        let inner = Contour::rounded(rect.expand(i), r + i);
+        let outer = if outside && join != StrokeJoin::Round {
+            inner.grown(th, join)
+        } else {
+            Contour::rounded(rect.expand(o), r + o)
+        };
+        (inner, outer)
+    } else {
+        let e = o.clamp(0.0, th);
+        (Contour::sharp(rect.expand(i)), Contour::sharp(rect.expand(o - e)).grown(e, join))
+    }
+}
+
+/// A UIStroke bordering a box, as drawn [verified: Studio 0.747
+/// MultiBorderStrokeModifier::getScaledThickness, getTotalCenterLineShift,
+/// strokeIsEnabledAndVisible].
+struct BorderStroke {
+    stroke: Ref,
+    th: f32,
+    /// The band's centre line, out from the box edge.
+    shift: f32,
+    join: StrokeJoin,
+    /// Wholly outside the box: Outer, or Center with BorderOffset ≥ 0.
+    outside: bool,
+    z: i32,
+    transparency: f32,
+    color: [f32; 3],
+}
+
+impl BorderStroke {
+    /// `s` around `rect` under a UIScale of `scale`; None when it draws nothing.
+    fn read(d: &Document, s: Ref, rect: Rect, scale: f32) -> Option<BorderStroke> {
+        let transparency = num(d, s, "Transparency", 0.0);
+        let short = rect.width().min(rect.height());
+        // StrokeSizingMode ScaledSize: Thickness is a fraction of the box's
+        // shorter side; FixedSize: pixels, grown by UIScale.
+        let per = if enum_u32(d.prop(s, "StrokeSizingMode")).unwrap_or(0) == 1 { short } else { scale };
+        let th = num(d, s, "Thickness", 1.0) * per;
+        if !(th > 0.0) || transparency >= 1.0 {
+            return None;
+        }
+        // BorderOffset: scale of the shorter side, offset in pixels grown by UIScale.
+        let [k, px] = udim(d, s, "BorderOffset");
+        let offset = k * short + px * scale;
+        // BorderStrokePosition: Outer 0, Center 1, Inner 2.
+        let (shift, outside) = match enum_u32(d.prop(s, "BorderStrokePosition")).unwrap_or(0) {
+            1 => (0.0, offset >= 0.0),
+            2 => (-th * 0.5, false),
+            _ => (th * 0.5, true),
+        };
+        Some(BorderStroke {
+            stroke: s,
+            th,
+            shift: shift + offset,
+            join: StrokeJoin::from_enum(enum_u32(d.prop(s, "LineJoinMode")).unwrap_or(0)),
+            outside,
+            z: num(d, s, "ZIndex", 1.0) as i32,
+            transparency,
+            color: color(d, s, "Color", [0.0, 0.0, 0.0]),
+        })
+    }
+}
+
+/// The band between `inner` and `outer` as a mesh in `col`. Both contours
+/// are sampled at the same outward normals, so each step is a quad.
+/// Edges are feathered `feather` wide, except straight axis-aligned ones
+/// when `crisp` (an unturned box: they sit on pixel edges, as fills do).
+/// A band thinner than `feather` is drawn as a faded centre line.
+fn stroke_band_mesh(inner: Contour, outer: Contour, feather: f32, crisp: bool, col: Color32) -> Mesh {
+    let mut m = Mesh::default();
+    let ob = outer.bounds();
+    if ob.width() <= 0.0 || ob.height() <= 0.0 {
+        return m;
+    }
+    let ib = inner.bounds();
+    let hole = ib.width() > 0.0 && ib.height() > 0.0;
+    let n = corner_segments(inner.radius.max(outer.radius).max(outer.chamfer));
+    let arc = quarter_arc(n);
+    // Clockwise from the top-left corner: (corner side, normal at arc
+    // sample (cos, sin), whether the quadrant starts on a side edge).
+    let quads: [(egui::Vec2, fn(f32, f32) -> egui::Vec2, bool); 4] = [
+        (egui::vec2(-1.0, -1.0), |c, s| egui::vec2(-c, -s), true),
+        (egui::vec2(1.0, -1.0), |c, s| egui::vec2(s, -c), false),
+        (egui::vec2(1.0, 1.0), |c, s| egui::vec2(c, s), true),
+        (egui::vec2(-1.0, 1.0), |c, s| egui::vec2(-s, c), false),
+    ];
+    let mut samples: Vec<(Pos2, Pos2, egui::Vec2)> = Vec::with_capacity(4 * (n + 2));
+    for (sign, normal, starts_on_side) in quads {
+        for (k, &(co, si)) in arc.iter().enumerate() {
+            let u = normal(co, si);
+            let mut push = |first: bool| {
+                let side = first == starts_on_side;
+                samples.push((inner.at(sign, u, side), outer.at(sign, u, side), u));
+            };
+            if 2 * k == n {
+                push(true);
+                push(false);
+            } else {
+                push(2 * k < n);
+            }
+        }
+    }
+    let half = |c: &Contour, u: egui::Vec2| {
+        let axis = u.x == 0.0 || u.y == 0.0;
+        if crisp && (axis || c.is_sharp()) { 0.0 } else { feather * 0.5 }
+    };
+    let th = samples.iter().map(|(a, b, _)| (*b - *a).length()).fold(f32::INFINITY, f32::min);
+    let clear = Color32::TRANSPARENT;
+    let rings: usize;
+    if feather > 0.0 && th < feather {
+        let fade = col.gamma_multiply((th / feather).clamp(0.0, 1.0));
+        rings = 3;
+        for &(a, b, u) in &samples {
+            let mid = a + (b - a) * 0.5;
+            for (p, c) in [(mid - u * feather * 0.5, clear), (mid, fade), (mid + u * feather * 0.5, clear)] {
+                m.vertices.push(Vertex { pos: p, uv: egui::epaint::WHITE_UV, color: c });
+            }
+        }
+    } else {
+        rings = 4;
+        for &(a, b, u) in &samples {
+            let hi = if hole { half(&inner, u) } else { 0.0 };
+            let ho = half(&outer, u);
+            for (p, c) in [(a - u * hi, clear), (a + u * hi, col), (b - u * ho, col), (b + u * ho, clear)] {
+                m.vertices.push(Vertex { pos: p, uv: egui::epaint::WHITE_UV, color: c });
+            }
+        }
+    }
+    let (count, w) = (samples.len() as u32, rings as u32);
+    for s in 0..count {
+        let (a, b) = (s * w, ((s + 1) % count) * w);
+        for j in 0..w - 1 {
+            m.indices.extend_from_slice(&[a + j, a + j + 1, b + j + 1, a + j, b + j + 1, b + j]);
+        }
+    }
+    m
+}
+
 /// A textured quad with smooth anti-aliased rounded corners (an image under a UICorner).
 fn rounded_quad_mesh(
     rect: Rect,
@@ -1448,6 +1700,49 @@ fn lerp_vertex(a: &Vertex, b: &Vertex, t: f32) -> Vertex {
             c(a.color.a(), b.color.a()),
         ),
     }
+}
+
+/// The part of a SurfaceGui mesh (canvas space) in front of the camera:
+/// each triangle cut (Sutherland–Hodgman) where `w`, a canvas point's
+/// clip-space w, falls to `min_w`. A SurfaceGui's canvas lies on a plane,
+/// so w is affine over it and the cut exact. A canvas reaching behind the
+/// camera (one standing inside a booth of SurfaceGui walls) is drawn cut
+/// at the near plane, as the GPU cuts any surface; it isn't dropped.
+/// Borrowed back when every vertex is in front.
+fn clip_mesh_front(m: &Mesh, w: impl Fn(Pos2) -> f32, min_w: f32) -> std::borrow::Cow<'_, Mesh> {
+    use std::borrow::Cow;
+    let ws: Vec<f32> = m.vertices.iter().map(|v| w(v.pos)).collect();
+    if ws.iter().all(|w| *w >= min_w) {
+        return Cow::Borrowed(m);
+    }
+    let mut out = Mesh::with_texture(m.texture_id);
+    for tri in m.indices.chunks_exact(3) {
+        let corner = |i: u32| m.vertices.get(i as usize).zip(ws.get(i as usize));
+        let (Some(a), Some(b), Some(c)) = (corner(tri[0]), corner(tri[1]), corner(tri[2])) else { continue };
+        // (one plane adds at most one vertex to a triangle)
+        let mut poly = [Vertex::default(); 4];
+        let mut len = 0;
+        let tri = [a, b, c];
+        for k in 0..3 {
+            let ((va, &wa), (vb, &wb)) = (tri[k], tri[(k + 1) % 3]);
+            if wa >= min_w {
+                poly[len] = *va;
+                len += 1;
+            }
+            if (wa >= min_w) != (wb >= min_w) {
+                poly[len] = lerp_vertex(va, vb, (min_w - wa) / (wb - wa));
+                len += 1;
+            }
+        }
+        if len >= 3 {
+            let base = out.vertices.len() as u32;
+            out.vertices.extend_from_slice(&poly[..len]);
+            for k in 1..len as u32 - 1 {
+                out.indices.extend_from_slice(&[base, base + k, base + k + 1]);
+            }
+        }
+    }
+    Cow::Owned(out)
 }
 
 /// Clips a mesh's triangles to a rect (Sutherland–Hodgman).
@@ -2030,6 +2325,7 @@ impl Gui {
             ));
         }
         self.fonts.insert(path, name);
+        text_fonts_changed();
         // (the face is used from the next frame)
         self.no_cache = Some("font added");
         FontFamily::Proportional
@@ -3071,6 +3367,39 @@ fn rich_runs(src: &str) -> Vec<Run> {
 mod tests {
     use super::*;
 
+    /// A SurfaceGui piece reaching behind the camera is cut at the near
+    /// plane, not dropped: what's left lies wholly in front, covers the
+    /// part of the piece that was, and keeps its uvs and colours there.
+    #[test]
+    fn surface_mesh_behind_the_camera_is_cut_at_the_near_plane() {
+        let mut m = Mesh::default();
+        m.add_rect_with_uv(
+            Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(100.0, 100.0)),
+            Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+            Color32::GREEN,
+        );
+        // w falls from 50 at the top edge to -50 at the bottom: the near
+        // plane (w 0.1) crosses the canvas at y 49.9.
+        let w = |p: Pos2| 50.0 - p.y;
+        let cut = clip_mesh_front(&m, w, mech::NEAR);
+        assert!(!cut.indices.is_empty());
+        for v in &cut.vertices {
+            assert!(w(v.pos) >= mech::NEAR - 1e-4, "{v:?}");
+            assert!((v.uv.y - v.pos.y / 100.0).abs() < 1e-5 && v.color == Color32::GREEN, "{v:?}");
+        }
+        let area: f32 = cut
+            .indices
+            .chunks_exact(3)
+            .map(|t| {
+                let [a, b, c] = [0, 1, 2].map(|k| cut.vertices[t[k] as usize].pos);
+                ((b - a).x * (c - a).y - (b - a).y * (c - a).x).abs() * 0.5
+            })
+            .sum();
+        assert!((area - 100.0 * (50.0 - mech::NEAR)).abs() < 0.01, "{area}");
+        // Wholly in front: the same mesh, not a copy.
+        assert!(matches!(clip_mesh_front(&m, |_| 5.0, mech::NEAR), std::borrow::Cow::Borrowed(_)));
+    }
+
     /// GUI images get halved copies with premultiplied means (odd edges kept).
     #[test]
     fn half_image_box_filter() {
@@ -3263,6 +3592,78 @@ mod tests {
             }
         }
         None
+    }
+
+    /// A Border UIStroke's band: outside, centred on or inside the edge
+    /// (BorderStrokePosition), moved by BorderOffset, its sharp outer
+    /// corners by LineJoinMode, concentric around a UICorner, and a band
+    /// wider than the box fills it.
+    #[test]
+    fn border_stroke_band_by_position_offset_join_and_corner() {
+        let r = Rect::from_min_size(Pos2::new(10.0, 20.0), egui::vec2(100.0, 50.0));
+        let band = |th: f32, shift: f32, join: StrokeJoin, corner: f32, outside: bool| {
+            let (inner, outer) = stroke_band(r, corner, th, shift, join, outside);
+            let m = stroke_band_mesh(inner, outer, 1.0, true, Color32::WHITE);
+            assert!(m.is_valid());
+            m
+        };
+        let on = |m: &Mesh, x: f32, y: f32| mesh_alpha_at(m, Pos2::new(x, y)).is_some_and(|a| a > 250.0);
+        let off = |m: &Mesh, x: f32, y: f32| mesh_alpha_at(m, Pos2::new(x, y)).is_none_or(|a| a < 5.0);
+        use StrokeJoin::*;
+
+        // Outer, 10 px: wholly outside the box; Round (the default) rounds
+        // the outer corner about the box's corner, Bevel cuts it, Miter keeps it.
+        let round = band(10.0, 5.0, Round, 0.0, true);
+        assert!(on(&round, 60.0, 12.0) && on(&round, 60.0, 78.0) && on(&round, 4.0, 45.0));
+        assert!(off(&round, 60.0, 22.0) && off(&round, 60.0, 8.0));
+        assert!(on(&round, 3.5, 13.5), "9.2 px from the corner: inside the arc");
+        assert!(off(&round, 1.0, 11.0), "12.7 px from the corner: outside the arc");
+        let miter = band(10.0, 5.0, Miter, 0.0, true);
+        assert!(on(&miter, 1.0, 11.0));
+        let bevel = band(10.0, 5.0, Bevel, 0.0, true);
+        assert!(on(&bevel, 6.0, 17.0) && off(&bevel, 2.0, 13.0), "cut along |dx| + |dy| = 10");
+
+        // Center: half outside, half inside; the outer corner rounds by 5.
+        let center = band(10.0, 0.0, Round, 0.0, true);
+        assert!(on(&center, 60.0, 16.0) && on(&center, 60.0, 24.0));
+        assert!(off(&center, 60.0, 13.5) && off(&center, 60.0, 26.5));
+        assert!(on(&center, 12.0, 22.0), "the inner corner stays sharp");
+
+        // Inner: wholly inside; the box's own corner stays sharp.
+        let inner = band(10.0, -5.0, Round, 0.0, false);
+        assert!(on(&inner, 60.0, 25.0) && on(&inner, 11.0, 21.0));
+        assert!(off(&inner, 60.0, 18.0) && off(&inner, 60.0, 31.5));
+
+        // BorderOffset 8 on a 3 px Outer stroke: a gap, then the band.
+        let offset = band(3.0, 1.5 + 8.0, Round, 0.0, true);
+        assert!(off(&offset, 60.0, 14.0) && on(&offset, 60.0, 10.5));
+
+        // UICorner 8, Outer 4: rings 8..12 about the corner's centre (18, 28).
+        let at = |d: f32| (18.0 - d * std::f32::consts::FRAC_1_SQRT_2, 28.0 - d * std::f32::consts::FRAC_1_SQRT_2);
+        let rounded = band(4.0, 2.0, Round, 8.0, true);
+        let (x, y) = at(10.0);
+        assert!(on(&rounded, x, y));
+        let (x, y) = at(6.5);
+        assert!(off(&rounded, x, y));
+        let (x, y) = at(13.5);
+        assert!(off(&rounded, x, y));
+        for join in [Bevel, Miter] {
+            band(4.0, 2.0, join, 8.0, true);
+        }
+
+        // Inner 10 under a UICorner of 20: rings 10..20 about (30, 40).
+        let inside = band(10.0, -5.0, Round, 20.0, false);
+        let at = |d: f32| (30.0 - d * std::f32::consts::FRAC_1_SQRT_2, 40.0 - d * std::f32::consts::FRAC_1_SQRT_2);
+        let (x, y) = at(15.0);
+        assert!(on(&inside, x, y));
+        let (x, y) = at(21.5);
+        assert!(off(&inside, x, y));
+        let (x, y) = at(8.5);
+        assert!(off(&inside, x, y));
+
+        // Inner 30 on a box 50 tall: no hole left.
+        let full = band(30.0, -15.0, Round, 0.0, false);
+        assert!(on(&full, 60.0, 45.0) && on(&full, 20.0, 30.0));
     }
 
     /// A UIGradient cut (a 0.001-wide transparency step moved by Offset,
@@ -3829,7 +4230,7 @@ pub fn measure_text_string(text: &str, text_size: f32, font: &FaceKey, frame_w: 
             text, ts, 1.0, 1.0, legacy_scale, wrap, rich, font,
             |fk| exact_text_face(fk).map(|(_, f, e)| (f, e)).unwrap_or_else(|| (base_fam.clone(), base_em)),
         );
-        let g = ctx.fonts_mut(|fo| fo.layout_job(job));
+        let g = measured_layout(ctx, job);
         let h = if has_custom_size { g.rect.height().ceil() } else { walk::text_rows_height(g.rows.len(), ts, 1.0).ceil() };
         return [g.rect.width().ceil(), h];
     }
@@ -3852,7 +4253,7 @@ pub fn measure_text_string(text: &str, text_size: f32, font: &FaceKey, frame_w: 
             text, ts, 1.0, 1.0, legacy_scale, wrap, rich, font,
             |_| (family.clone(), em),
         );
-        let g = ctx.fonts_mut(|fo| fo.layout_job(job));
+        let g = measured_layout(ctx, job);
         let h = if has_custom_size { g.rect.height().ceil() } else { walk::text_rows_height(g.rows.len(), ts, 1.0).ceil() };
         return [g.rect.width().ceil(), h];
     }
@@ -3879,8 +4280,82 @@ pub(super) fn note_text_face(ctx: &egui::Context, font: &FaceKey, family: &FontF
     let _ = TEXT_CTX.set(ctx.clone());
     let mut m = TEXT_FACES.lock().unwrap_or_else(|e| e.into_inner());
     let m = m.get_or_insert_with(HashMap::new);
-    if *family != FontFamily::Proportional || !m.contains_key(font) {
+    if (*family != FontFamily::Proportional || !m.contains_key(font)) && m.get(font).is_none_or(|(f, e)| f != family || *e != em) {
         m.insert(font.clone(), (family.clone(), em));
+        FACES_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// Faces registered for reads (`TEXT_FACES`) changed this many times.
+static FACES_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Moves whenever a read's text measurement may come out differently for
+/// the same object: fonts added, another pixels per point (`MEASURE_GEN`),
+/// or another face registered for a font (`FACES_GEN`). (Both only grow,
+/// so their sum moves when either does.)
+pub(crate) fn text_measure_gen() -> u64 {
+    use std::sync::atomic::Ordering;
+    MEASURE_GEN.load(Ordering::Acquire).wrapping_add(FACES_GEN.load(Ordering::Acquire))
+}
+
+/// Galleys laid out for reads outside the GUI walk (TextBounds, TextFits,
+/// AutomaticSize, TextService:GetTextSize), by their job. egui's own cache
+/// keeps only what its last pass used (epaint `GalleyCache::flush_cache`),
+/// so a script polling the same labels laid each one out again on every
+/// read, under the drawing thread's context lock. An entry counts while
+/// the fonts and pixels per point are those it was laid out with
+/// (`MEASURE_GEN`).
+static MEASURED: std::sync::Mutex<Option<HashMap<u64, (u64, Arc<egui::Galley>)>>> = std::sync::Mutex::new(None);
+static MEASURE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// A font was added: it takes effect at the context's next pass.
+static FONTS_ADDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MEASURE_PPP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Entries kept before the cache starts over (a bound on its memory, not a
+/// behaviour: a miss lays the text out as before).
+const MEASURED_MAX: usize = 4096;
+
+/// `ctx.fonts_mut(|f| f.layout_job(job))` for a read outside the walk.
+fn measured_layout(ctx: &egui::Context, job: egui::text::LayoutJob) -> Arc<egui::Galley> {
+    use std::sync::atomic::Ordering;
+    let key = egui::epaint::util::hash(&job);
+    let generation = MEASURE_GEN.load(Ordering::Acquire);
+    {
+        let m = MEASURED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((g, galley)) = m.as_ref().and_then(|m| m.get(&key)) {
+            if *g == generation {
+                return galley.clone();
+            }
+        }
+    }
+    let galley = ctx.fonts_mut(|fo| fo.layout_job(job));
+    let mut m = MEASURED.lock().unwrap_or_else(|e| e.into_inner());
+    let m = m.get_or_insert_with(HashMap::new);
+    if m.len() >= MEASURED_MAX {
+        m.clear();
+    }
+    m.insert(key, (generation, galley.clone()));
+    galley
+}
+
+/// Fonts were added to the text context: what was measured before, and
+/// until its next pass puts them to use, is measured again.
+pub(super) fn text_fonts_changed() {
+    MEASURE_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    FONTS_ADDED.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Once a frame on the drawing thread, inside the context's pass: fonts
+/// added since the last pass, or another pixels per point, start the
+/// measurement cache over. (While the GUI isn't drawn nothing adds fonts.)
+pub(super) fn note_text_pass(ctx: &egui::Context) {
+    use std::sync::atomic::Ordering;
+    if TEXT_CTX.get().is_none_or(|t| t != ctx) {
+        return;
+    }
+    let ppp = ctx.pixels_per_point().to_bits();
+    let ppp_changed = MEASURE_PPP.swap(ppp, Ordering::AcqRel) != ppp;
+    if FONTS_ADDED.swap(false, Ordering::AcqRel) || ppp_changed {
+        MEASURE_GEN.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -3928,7 +4403,7 @@ pub fn text_bounds_now(d: &Document, r: Ref, size: [f32; 2], ui_scale: f32) -> O
             &text, ts, line_height, ui_scale, legacy_scale, max_w, rich, &font,
             |fk| exact_text_face(fk).map(|(_, f, e)| (f, e)).unwrap_or_else(|| (family.clone(), em)),
         );
-        (ctx.fonts_mut(|fo| fo.layout_job(job)), has_custom_size)
+        (measured_layout(ctx, job), has_custom_size)
     };
     if scaled {
         let max = tsc.map(|c| num(d, c, "MaxTextSize", 100.0)).unwrap_or(100.0).min(100.0) * ui_scale.max(1.0);
@@ -4012,7 +4487,7 @@ impl walk::AutoText for FaceText {
             &text, size, lh, scale, legacy_scale, wrap.max(1.0), rich, &font,
             |fk| exact_text_face(fk).map(|(_, f, e)| (f, e)).unwrap_or_else(|| (family.clone(), em)),
         );
-        let g = ctx.fonts_mut(|fo| fo.layout_job(job));
+        let g = measured_layout(ctx, job);
         let h = if has_custom_size && (lh - 1.0).abs() < 1e-4 {
             g.rect.height().ceil()
         } else {
@@ -4078,7 +4553,11 @@ pub(crate) fn prime_text_measure() {
     let line = ctx.fonts_mut(|f| f.row_height(&egui::FontId::new(100.0, FontFamily::Proportional))) / 100.0;
     let em = rustudio_core::mech::GUI_FONT_EM_PER_TEXT_SIZE / line.max(0.5);
     let mut m = TEXT_FACES.lock().unwrap_or_else(|e| e.into_inner());
-    m.get_or_insert_with(HashMap::new).entry((String::new(), 0, false)).or_insert((FontFamily::Proportional, em));
+    let faces = m.get_or_insert_with(HashMap::new);
+    if !faces.contains_key(&(String::new(), 0, false)) {
+        faces.insert((String::new(), 0, false), (FontFamily::Proportional, em));
+        FACES_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
 }
 
 /// What RichText leaves of a string once its tags are gone (ContentText).

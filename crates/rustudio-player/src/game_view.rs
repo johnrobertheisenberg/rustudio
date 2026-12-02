@@ -80,6 +80,31 @@ impl Game {
     }
 }
 
+/// The corners of a box face's Decal / Texture quad in the part's unit box,
+/// for the face (Enum.NormalId) and its outward normal `n`: the face's own
+/// corners (±0.5 on every axis) in the image's order, top-left, top-right,
+/// bottom-right, bottom-left.
+fn decal_face_corners(face: u32, n: Vec3) -> [Vec3; 4] {
+    // (as decal_face_uv: the directions u and v grow in)
+    let (u, v) = match face {
+        0 => (-Vec3::Z, -Vec3::Y),
+        1 => (-Vec3::X, -Vec3::Z),
+        2 => (Vec3::X, -Vec3::Y),
+        3 => (Vec3::Z, -Vec3::Y),
+        4 => (Vec3::X, -Vec3::Z),
+        _ => (-Vec3::X, -Vec3::Y),
+    };
+    [(-u - v) * 0.5, (u - v) * 0.5, (u + v) * 0.5, (-u + v) * 0.5].map(|c| c + n * 0.5)
+}
+
+/// The decal quad's two triangles over `decal_face_corners`, wound
+/// counter-clockwise seen from outside the face. The image's u × v points
+/// into the part, so the corner order 0-1-2 faced inward: every Decal /
+/// Texture plane drew as a back face, fs_part turned its normal into the part
+/// (no sun, and the light grid read inside the part's own voxels: dark in the
+/// middle, lighter toward the edges).
+const DECAL_QUAD: [usize; 6] = [0, 2, 1, 0, 3, 2];
+
 /// A Texture's tiling on a MeshPart (uv scale and offset over the face's
 /// 0..1 image coordinates): Studio 0.747 anchors the tiles at the face's
 /// centre, u = (x from the centre + OffsetStudsU) / StudsPerTileU (v the
@@ -293,7 +318,7 @@ impl Game {
         ctx: &egui::Context,
         resp: &egui::Response,
         pointer_delta: Vec2,
-        notches: f32,
+        wheel: &[f32],
     ) {
         use egui::viewport::CursorGrab;
         use egui::ViewportCommand as V;
@@ -479,8 +504,8 @@ impl Game {
                 s.mouse_moved = true;
                 s.mouse_move_processed |= move_sunk;
             }
-            if (resp.hovered() || grabbed) && notches != 0.0 {
-                s.wheel += notches * mech::WHEEL_INPUT_PER_NOTCH;
+            if (resp.hovered() || grabbed) && !wheel.is_empty() {
+                s.wheel.extend_from_slice(wheel);
                 s.wheel_processed |= wheel_sunk;
             }
         }
@@ -1689,22 +1714,17 @@ impl Game {
                     });
                     continue;
                 }
-                let mut s = sp.decal_size;
+                // Studio builds a Decal / Texture on the face itself
+                // (GeometryGenerator::addBlock takes the Decal and places
+                // its quad at ±0.5 of the size: no offset) and wins the
+                // face's depth test with its decal depth bias (render.rs
+                // decal_bias). The plane here is the face of the part's own
+                // unit box, drawn with the part's transform and size, so its
+                // corners are the face's very vertices at any distance from
+                // the origin, and the bias alone keeps it in front.
+                let s = sp.decal_size;
                 let mut n = Vec3::ZERO;
                 n[axis] = sign;
-                // The plane floats DECAL_LIFT off its face, so at an outside
-                // edge two Textures' planes leave a sliver where the part's
-                // own colour shows (Pirate Island's hull: white seams on parts
-                // Color 248,248,248). Studio draws Textures on the face itself:
-                // widen a Texture's plane by the lift so neighbours meet at
-                // the corner, keeping its tiling where it was.
-                const DECAL_LIFT: f32 = 0.012;
-                let grow = if dec.tiling.is_some() { DECAL_LIFT } else { 0.0 };
-                for k in 0..3 {
-                    if k != axis {
-                        s[k] += 2.0 * grow;
-                    }
-                }
                 let (w, h) = match axis {
                     0 => (s.z, s.y),
                     1 => (s.x, s.z),
@@ -1717,41 +1737,39 @@ impl Game {
                         // Wrapped into one tile (the image repeats): a negative
                         // uvt.w tells the shader to project mesh UVs instead
                         // (part_out), which squeezed the bow rail's planks.
-                        ((ou - grow) / su.max(0.01)).rem_euclid(1.0),
-                        ((ov - grow) / sv.max(0.01)).rem_euclid(1.0),
+                        (ou / su.max(0.01)).rem_euclid(1.0),
+                        (ov / sv.max(0.01)).rem_euclid(1.0),
                     ],
                     None => PartDraw::NO_UVT,
                 };
                 // A decal has one surface. A thin closed Block draws the
                 // same image on both sides, visibly doubling it at oblique
                 // angles because the decal pass does not write depth.
-                let key = format!("decal-plane2|{}", dec.face);
+                let key = format!("decal-face|{}", dec.face);
                 let index = *clothing_meshes.entry(key).or_insert_with(|| {
-                    // (as decal_face_uv: the directions u and v grow in)
-                    let (u, v) = match dec.face {
-                        0 => (-Vec3::Z, -Vec3::Y),
-                        1 => (-Vec3::X, -Vec3::Z),
-                        2 => (Vec3::X, -Vec3::Y),
-                        3 => (Vec3::Z, -Vec3::Y),
-                        4 => (Vec3::X, -Vec3::Z),
-                        _ => (-Vec3::X, -Vec3::Y),
-                    };
-                    let points = [(-u-v)*0.5, (u-v)*0.5, (u+v)*0.5, (-u+v)*0.5];
-                    let ids = [0, 1, 2, 0, 2, 3];
+                    let points = decal_face_corners(dec.face, n);
+                    let ids = DECAL_QUAD;
                     let uv = [glam::Vec2::ZERO, glam::Vec2::X, glam::Vec2::ONE, glam::Vec2::Y];
                     renderer.add_mesh(&device, &ids.map(|i| points[i]), &[n; 6], &ids.map(|i| uv[i]))
                 });
                 let xf = sp.xf;
                 extra.push(PartDraw {
                     xf: Xform {
-                        pos: xf.pos + xf.rot * (sp.decal_offset + n * (s[axis] * 0.5 + DECAL_LIFT)),
+                        pos: xf.pos + xf.rot * sp.decal_offset,
                         rot: xf.rot,
                     },
                     size: s,
                     color: dec.color,
                     alpha: ((1.0 - dec.transparency) * if dec.base_surface { sp.draw.alpha } else { ltm_keep }).clamp(0.0, 1.0),
                     mesh: rustudio_render::render::MeshKind::Block,
-                    material: 0.0,
+                    // Lit as the face under it: SmoothPlastic's smoother
+                    // highlight and sky reflection reach the decal too (the
+                    // matched-colour disc read 131 against the face's 161
+                    // without them, 161 with). Studio builds the decal
+                    // material from the part's own flags (InstancedCluster2::
+                    // computeFlags takes the part's render material); that
+                    // it shades SmoothPlastic's highlight is an estimate.
+                    material: if sp.draw.material == 2.0 { 2.0 } else { 0.0 },
                     placeholder: false,
                     hover: false,
                     reflectance: 0.0,
@@ -1762,7 +1780,7 @@ impl Game {
                     emissive: [0.0; 3],
                     tex_albedo: 1.0,
                     surfaces: 0,
-                    material_id: 256,
+                    material_id: if sp.draw.material == 2.0 { sp.draw.material_id } else { 256 },
                     mat_layer: -1,
                     surface_tint: None,
                     cast_shadow: false,
@@ -4226,23 +4244,29 @@ fn orient_sky(cube: [Vec<u8>; 6], size: u32, orient: Vec3) -> [Vec<u8>; 6] {
 }
 
 
-pub fn wheel_notches(ctx: &egui::Context) -> f32 {
-        // Raw wheel notches (not egui's smoothed scroll) so each click moves at once.
-        ctx.input(|i| {
-            i.raw
-                .events
-                .iter()
-                .filter_map(|e| match e {
-                    egui::Event::MouseWheel { unit, delta, .. } => Some(match unit {
-                        egui::MouseWheelUnit::Line => delta.y,
-                        egui::MouseWheelUnit::Point => delta.y / mech::WHEEL_POINTS_PER_NOTCH,
-                        egui::MouseWheelUnit::Page => delta.y * 3.0,
-                    }),
-                    _ => None,
-                })
-                .sum()
-        })
+/// The frame's wheel events, in notches each (raw, not egui's smoothed
+/// scroll, so each click moves at once); vertical only.
+pub fn wheel_events(ctx: &egui::Context) -> Vec<f32> {
+    ctx.input(|i| {
+        i.raw
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                egui::Event::MouseWheel { unit, delta, .. } => Some(match unit {
+                    egui::MouseWheelUnit::Line => delta.y,
+                    egui::MouseWheelUnit::Point => delta.y / mech::WHEEL_POINTS_PER_NOTCH,
+                    egui::MouseWheelUnit::Page => delta.y * 3.0,
+                }),
+                _ => None,
+            })
+            .filter(|n| *n != 0.0)
+            .collect()
+    })
+}
 
+/// The frame's wheel notches, summed.
+pub fn wheel_notches(ctx: &egui::Context) -> f32 {
+    wheel_events(ctx).iter().sum()
 }
 
 impl Game {
@@ -4254,7 +4278,7 @@ impl Game {
         let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
         if self.play_game_input() {
             let delta = ctx.input(|i| i.pointer.delta());
-            self.update_game_mouse(&ctx, &resp, delta, wheel_notches(&ctx));
+            self.update_game_mouse(&ctx, &resp, delta, &wheel_events(&ctx));
         } else {
             self.release_game_mouse(&ctx);
         }
@@ -4482,5 +4506,39 @@ mod sky_turn_tests {
                 .is_some_and(|d| !d.is_empty()),
             "terrain water must survive a full scene rebuild on the same document"
         );
+    }
+}
+
+#[cfg(test)]
+mod decal_tests {
+    use super::*;
+
+    /// A face's Decal / Texture quad is that face of the part's unit box,
+    /// corner for corner (so drawn with the part's transform it has the
+    /// face's own vertices and only the depth bias puts it in front, at any
+    /// distance from the origin), with the image where Studio puts it.
+    #[test]
+    fn decal_quad_is_the_face_itself() {
+        let normals = [Vec3::X, Vec3::Y, Vec3::Z, -Vec3::X, -Vec3::Y, -Vec3::Z];
+        let uv = [glam::Vec2::ZERO, glam::Vec2::X, glam::Vec2::ONE, glam::Vec2::Y];
+        for (face, n) in normals.into_iter().enumerate() {
+            let corners = decal_face_corners(face as u32, n);
+            for (k, c) in corners.iter().enumerate() {
+                assert!(c.to_array().iter().all(|e| e.abs() == 0.5), "face {face}: {c} is not a box corner");
+                assert_eq!(c.dot(n), 0.5, "face {face}: {c} is off the face");
+                assert_eq!(rustudio_render::scene::decal_face_uv(face as u32, *c), uv[k], "face {face} corner {k}");
+            }
+            for i in 0..4 {
+                for j in i + 1..4 {
+                    assert_ne!(corners[i], corners[j], "face {face}: corners {i} and {j} meet");
+                }
+            }
+            // Front faces (wgpu's counter-clockwise) seen from outside: lit
+            // with the face's normal, not turned into the part.
+            for t in DECAL_QUAD.chunks(3) {
+                let [a, b, c] = [corners[t[0]], corners[t[1]], corners[t[2]]];
+                assert!((b - a).cross(c - a).dot(n) > 0.0, "face {face}: triangle {t:?} faces into the part");
+            }
+        }
     }
 }

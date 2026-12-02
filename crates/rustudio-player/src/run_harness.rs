@@ -415,6 +415,34 @@ impl RunHarness {
             })
         });
         if let Some(image) = shot {
+            // RUSTUDIO_SAVE_PLACE=FILE.rbxl: Workspace and Lighting as drawn
+            // at the first shot, for offline repros of a played map
+            // (without PackageLinks, whose PackageContent a server sends
+            // as a string the file format refuses).
+            if let Ok(place) = std::env::var("RUSTUDIO_SAVE_PLACE") {
+                if self.shot_next == 0 {
+                    let doc = &game.doc;
+                    let roots: Vec<_> = doc
+                        .dom
+                        .root()
+                        .children()
+                        .iter()
+                        .copied()
+                        .filter(|c| doc.class_of(*c).is_some_and(|k| k == "Workspace" || k == "Lighting"))
+                        .collect();
+                    let mut dom = rbx_dom_weak::WeakDom::new(rbx_dom_weak::InstanceBuilder::new("DataModel"));
+                    doc.dom.clone_multiple_into_external(&roots, &mut dom);
+                    let links: Vec<_> = dom.descendants().filter(|i| i.class == "PackageLink").map(|i| i.referent()).collect();
+                    for r in links {
+                        dom.destroy(r);
+                    }
+                    let copy = rustudio_core::doc::Document::from_play_dom(dom, String::new());
+                    match copy.encode_all(false).and_then(|b| std::fs::write(&place, b).map_err(|e| e.to_string())) {
+                        Ok(()) => eprintln!("[place] {place}"),
+                        Err(e) => eprintln!("save place failed: {e}"),
+                    }
+                }
+            }
             if let Ok(hdr_path) = std::env::var("RUSTUDIO_DUMP_HDR") {
                 if let Some((w,h,data)) = game.renderer.as_ref().zip(game.render_state.as_ref()).and_then(|(r,rs)| r.read_hdr(rs)) {
                     if std::fs::write(&hdr_path, data).is_ok() { eprintln!("HDR {w} {h} RGBA16Float {hdr_path}"); }
