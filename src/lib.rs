@@ -67,6 +67,7 @@ pub mod plugin_host;
 pub mod project;
 pub mod project_config;
 pub mod project_export;
+mod mesh_export;
 pub mod project_ui;
 pub mod project_sync;
 pub mod properties;
