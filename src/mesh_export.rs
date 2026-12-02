@@ -86,7 +86,13 @@ impl ExportImageCache {
     fn load(&mut self, doc: &Document, id: &str) -> Result<ExportImage, String> {
         let key = format!("source:{id}");
         let rgba = self.images.entry(key.clone()).or_insert_with(|| {
-            let bytes=export_asset_bytes(doc,id)?;
+            let bytes = assets::TextureResolver::default().resolve(id, |uri| {
+                match export_asset_bytes(doc, uri) {
+                    Ok(bytes) => assets::Fetch::Ready(bytes),
+                    Err(e) => assets::Fetch::Unavailable(e),
+                }
+            }).map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("texture still loading: {id}; export again after loading"))?;
             let rgba = rustudio_core::texture::decode(&bytes)?;
             if rgba.width == 0 || rgba.height == 0 || rgba.width > 8192 || rgba.height > 8192
                 || (rgba.width as usize).checked_mul(rgba.height as usize).and_then(|n| n.checked_mul(4)) != Some(rgba.pixels.len()) {
