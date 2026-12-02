@@ -1138,6 +1138,38 @@ impl Editor {
                 Ok(()) => self.system(format!("Saved to '{}'", path.display())),
                 Err(e) => self.error(format!("Save failed: {e}")),
             },
+            Purpose::ExportObj { selection, document } => {
+                use crate::mesh_export::{MeshExporter, ObjExporter};
+                if self.game.doc.id != document {
+                    self.error("OBJ export cancelled: document changed");
+                } else {
+                    let scale = std::env::var("RUSTUDIO_OBJ_METERS_PER_STUD").ok()
+                        .map(|s| s.parse::<f32>().unwrap_or(f32::NAN)).unwrap_or(0.28);
+                    match (ObjExporter { meters_per_stud: scale }).export(&self.game.doc, &selection, &path) {
+                        Ok(report) => {
+                            self.system(format!("Exported {} objects to {}", report.count, report.path.display()));
+                            if report.skipped > 0 { self.warn(format!("{} objects skipped; see export diagnostics", report.skipped)); }
+                        },
+                        Err(e) => self.error(format!("OBJ export failed: {e}")),
+                    }
+                }
+            }
+            Purpose::ExportGltf { selection, document } => {
+                use crate::mesh_export::{MeshExporter, GltfExporter};
+                if self.game.doc.id != document {
+                    self.error("glTF export cancelled: document changed");
+                } else {
+                    let scale = std::env::var("RUSTUDIO_GLTF_METERS_PER_STUD").ok()
+                        .map(|s| s.parse::<f32>().unwrap_or(f32::NAN)).unwrap_or(0.28);
+                    match (GltfExporter { meters_per_stud: scale }).export(&self.game.doc, &selection, &path) {
+                        Ok(report) => {
+                            self.system(format!("Exported {} objects to {}", report.count, report.path.display()));
+                            if report.skipped > 0 { self.warn(format!("{} objects skipped; see export diagnostics", report.skipped)); }
+                        },
+                        Err(e) => self.error(format!("glTF export failed: {e}")),
+                    }
+                }
+            }
             Purpose::SaveLocalPlugin(sel) => {
                 self.game.doc.selection = sel;
                 self.save_local_plugin_to(path);
@@ -1245,6 +1277,29 @@ impl Editor {
         use crate::file_dialog::{Kind, Purpose};
         let d = rfd::AsyncFileDialog::new().add_filter("Roblox model", &["rbxm", "rbxmx"]).set_file_name("model.rbxm");
         self.dialogs.start(Purpose::SaveSelection(self.game.doc.selection.clone()), d, Kind::SaveFile);
+    }
+
+    pub(crate) fn export_obj_selection(&mut self) {
+        if self.game.doc.selection.is_empty() {
+            self.warn("Select objects to export as OBJ");
+            return;
+        }
+        use crate::file_dialog::{Kind, Purpose};
+        let d = rfd::AsyncFileDialog::new().add_filter("Wavefront OBJ", &["obj"]).set_file_name("model.obj");
+        self.dialogs.start(Purpose::ExportObj { selection: self.game.doc.selection.clone(), document: self.game.doc.id }, d, Kind::SaveFile);
+    }
+
+    pub(crate) fn export_gltf_selection(&mut self) {
+        if self.game.doc.selection.is_empty() {
+            self.warn("Select objects to export as glTF");
+            return;
+        }
+        use crate::file_dialog::{Kind, Purpose};
+        let d = rfd::AsyncFileDialog::new()
+            .add_filter("glTF 2.0", &["gltf"])
+            .add_filter("Binary glTF", &["glb"])
+            .set_file_name("model.gltf");
+        self.dialogs.start(Purpose::ExportGltf { selection: self.game.doc.selection.clone(), document: self.game.doc.id }, d, Kind::SaveFile);
     }
 
     pub fn save_selection_to_roblox(&mut self) {
