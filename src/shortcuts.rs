@@ -144,6 +144,16 @@ pub fn builtin_actions() -> &'static [BuiltinAction] {
 
 fn build_catalog() -> Vec<BuiltinAction> {
     let mut out: Vec<BuiltinAction> = EDITOR_ACTIONS.to_vec();
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    out.push(BuiltinAction {
+        id: "exit_viewport_fullscreen",
+        name: "Exit Viewport Fullscreen",
+        description: "Restore the Studio layout (Escape; game capture takes priority)",
+        default_shortcut: "Escape",
+        alt_defaults: &[],
+        global: true,
+        editor_action: false,
+    });
     let mut seen: HashSet<&'static str> = out.iter().map(|a| a.id).collect();
 
     fn walk(

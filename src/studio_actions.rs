@@ -209,7 +209,11 @@ impl Editor {
             }
             "unlock_all" | "select_all" => (true, None),
             "zoom_in" | "zoom_out" => (true, None),
-            "full_screen" => (true, Some(self.game.fullscreen)),
+            "full_screen" => if crate::viewport_fullscreen::supported() {
+                (!self.start.visible, Some(self.viewport_fullscreen.active()))
+            } else {
+                (true, Some(self.game.fullscreen))
+            },
             "view_selector" => {
                 if self.builtin_tools.use_roblox(rustudio_core::rustudio_settings::BuiltinTool::ViewSelector) {
                     self.promoted_button_state("ViewSelector")
@@ -597,8 +601,12 @@ impl Editor {
             "zoom_in" => self.ui.zoom = (self.ui.zoom + 0.1).min(2.0),
             "zoom_out" => self.ui.zoom = (self.ui.zoom - 0.1).max(0.6),
             "full_screen" => {
-                self.game.fullscreen = !self.game.fullscreen;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.game.fullscreen));
+                if crate::viewport_fullscreen::supported() {
+                    self.toggle_viewport_fullscreen(ctx);
+                } else {
+                    self.game.fullscreen = !self.game.fullscreen;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.game.fullscreen));
+                }
             }
             "view_selector" => {
                 if self.builtin_tools.use_roblox(rustudio_core::rustudio_settings::BuiltinTool::ViewSelector) {

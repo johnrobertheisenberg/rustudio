@@ -1036,9 +1036,43 @@ pub fn performance_choice(key: &str) -> usize {
     items.iter().position(|(id, _)| Some(*id) == value.as_deref()).unwrap_or(0)
 }
 
+thread_local! {
+    static NATIVE_RESOLUTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Temporarily use native 3D resolution for an immersive editor preview.
+/// No preference, environment variable or settings file is changed. Nested
+/// calls and unwinding restore the preceding value on the calling thread.
+pub fn with_native_resolution<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            NATIVE_RESOLUTION.with(|flag| flag.set(self.0));
+        }
+    }
+    let _restore = Restore(NATIVE_RESOLUTION.with(|flag| flag.replace(true)));
+    f()
+}
+
+#[cfg(test)]
+#[test]
+fn native_resolution_override_is_scoped() {
+    let original = performance_value("resolution");
+    with_native_resolution(|| {
+        assert_eq!(performance_value("resolution"), "100");
+        with_native_resolution(|| assert_eq!(performance_value("resolution"), "100"));
+        assert!(NATIVE_RESOLUTION.with(|flag| flag.get()));
+    });
+    assert!(!NATIVE_RESOLUTION.with(|flag| flag.get()));
+    assert_eq!(performance_value("resolution"), original);
+}
+
 /// The selected choice's saved id for a Performance row ("50", "low", "off"),
 /// so code reads the value it means rather than an index into the list.
 pub fn performance_value(key: &str) -> &'static str {
+    if key == "resolution" && NATIVE_RESOLUTION.with(|flag| flag.get()) {
+        return "100";
+    }
     let o = opt(key);
     let OptKind::Choice(items) = o.kind else { return "" };
     items.get(performance_choice(key)).map_or("", |(id, _)| *id)

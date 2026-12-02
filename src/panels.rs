@@ -534,6 +534,14 @@ impl Popped {
         Popped { key, dock, size, pos, open_size: size, open_pos: pos, focus: false, wm: None, wm_restore: None, fails: 0, preplaced: false }
     }
     /// The size and place the window asks for when it opens.
+    pub(crate) fn reopen_at_last_geometry(&mut self) {
+        self.open_size = sane_size(self.size);
+        self.open_pos = self.pos;
+        self.wm_restore = self.wm.clone();
+        self.preplaced = false;
+        self.fails = 0;
+    }
+
     pub fn open_size(&self) -> [f32; 2] {
         self.open_size
     }

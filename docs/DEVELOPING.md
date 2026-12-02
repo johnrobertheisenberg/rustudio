@@ -1,5 +1,38 @@
 # Developing rustudio
 
+## Viewport Fullscreen (desktop)
+
+The maximize icon next to Device Simulator in the Test toolbar, or View >
+Viewport Fullscreen (F11), opens an immersive borderless viewport on the
+current monitor. Edit mode previews the scene; Client Play keeps the game
+and its input running. The device simulator is bypassed and the scene is
+requested at 100% of the physical viewport size (subject to existing GPU
+texture limits). F11 always exits; Escape exits unless the game has a focused
+TextBox, open menu or captured mouse. Shift+F5 stops Play and restores the
+editor. The entry and Escape bindings are listed in Customize Shortcuts.
+The dock tree and saved preferences are not replaced or reset. Detached
+panels reopen using their last reported geometry (positioning depends on the
+window manager). Exclusive fullscreen and monitor selection are not included.
+
+Validation on a real desktop (not the offscreen runner):
+
+```sh
+cargo check -p rustudio -j 4
+cargo test -p rustudio --lib viewport_fullscreen -j 4
+cargo test -p rustudio-core native_resolution_override_is_scoped -j 4
+# Replace the path with a local test place. Capture before, during and after.
+rustudio /path/to/place.rbxl --play --key F11@2 --key F11@6 \
+  --shots 1,4,8 --screenshot fullscreen.png
+```
+
+Compare the window and `.view.png` captures: during fullscreen the viewport
+must fill the monitor's physical pixel dimensions; afterward the dock splits
+and active tabs must match the first capture. Repeat with a second monitor,
+a HiDPI display, a detached panel, the Device Simulator and a saved 50%
+3D resolution setting. Manually test alt-tab, game keyboard/mouse, Escape
+with and without a game TextBox/capture, Shift+F5, and closing/reopening while
+fullscreen. Check that saved layout and resolution preferences are unchanged.
+
 ## Command-line options
 
 Mostly for automated testing and benchmarking.
