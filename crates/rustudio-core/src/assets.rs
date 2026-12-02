@@ -567,6 +567,166 @@ pub enum Fetch {
     Unavailable(String),
 }
 
+/// Texture-specific resolution errors. Raw model/mesh fetches are not changed.
+#[derive(Debug, PartialEq, Eq)]
+pub enum TextureResolveError {
+    Refused(String),
+    Unavailable(String),
+    InvalidWrapper(String),
+    CircularReference,
+    NestedWrapper,
+    InvalidImage,
+    UnsupportedFormat(String),
+}
+
+impl std::fmt::Display for TextureResolveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(e) => write!(f, "texture asset refused: {e}"),
+            Self::Unavailable(e) => write!(f, "texture asset unavailable: {e}"),
+            Self::InvalidWrapper(e) => write!(f, "invalid Decal XML: {e}"),
+            Self::CircularReference => f.write_str("circular Decal image reference"),
+            Self::NestedWrapper => f.write_str("nested Decal image reference (one hop allowed)"),
+            Self::InvalidImage => f.write_str("Decal target is not a PNG, JPEG or DDS image"),
+            Self::UnsupportedFormat(head) => write!(f, "texture: unrecognised format (first bytes: {head})"),
+        }
+    }
+}
+
+fn texture_xml_head(bytes: &[u8]) -> &[u8] {
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    let start = bytes.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(bytes.len());
+    &bytes[start..]
+}
+
+fn texture_xml(bytes: &[u8]) -> bool {
+    let bytes = texture_xml_head(bytes);
+    (bytes.starts_with(b"<roblox") && !bytes.starts_with(b"<roblox!")) || bytes.starts_with(b"<?xml")
+}
+
+fn image_magic(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x89PNG\r\n\x1a\n") || bytes.starts_with(&[0xff, 0xd8, 0xff]) || bytes.starts_with(b"DDS ")
+}
+
+/// Only accept explicit Roblox cloud ids in an asset wrapper, never a local
+/// path, arbitrary URL, thumbnail, or a generated content URI.
+fn decal_image_ref(uri: &str) -> Option<AssetRef> {
+    let lower = uri.trim().to_ascii_lowercase();
+    let rest = ["rbxassetid://", "https://www.roblox.com/asset/?id=", "http://www.roblox.com/asset/?id=", "https://roblox.com/asset/?id=", "http://roblox.com/asset/?id=", "https://www.roblox.com/asset?id=", "http://www.roblox.com/asset?id=", "https://roblox.com/asset?id=", "http://roblox.com/asset?id="]
+        .iter().find_map(|prefix| lower.strip_prefix(*prefix))?;
+    let (id, version) = if let Some((id, version)) = rest.split_once("?version=").or_else(|| rest.split_once("&version=")) {
+        (id, Some(version.parse::<u64>().ok()?))
+    } else { (rest, None) };
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) { return None; }
+    let id = id.parse::<u64>().ok()?;
+    (id != 0).then_some(AssetRef { id, version })
+}
+
+fn texture_asset_uri(a: AssetRef) -> String {
+    match a.version {
+        Some(v) => format!("rbxassetid://{}?version={v}", a.id),
+        None => format!("rbxassetid://{}", a.id),
+    }
+}
+
+fn decal_xml_image(bytes: &[u8]) -> Result<AssetRef, TextureResolveError> {
+    use rbx_dom_weak::types::Variant;
+    let invalid = |why: &str| TextureResolveError::InvalidWrapper(why.to_string());
+    if bytes.len() > 1024 * 1024 { return Err(invalid("wrapper exceeds 1 MiB")); }
+    if bytes.windows(9).any(|w| w.eq_ignore_ascii_case(b"<!DOCTYPE")) {
+        return Err(invalid("DTD is not allowed"));
+    }
+    let dom = rbx_xml::from_reader_default(std::io::Cursor::new(texture_xml_head(bytes)))
+        .map_err(|e| TextureResolveError::InvalidWrapper(e.to_string()))?;
+    let mut decals = dom.descendants().filter(|i| i.class == "Decal");
+    let decal = decals.next().ok_or_else(|| invalid("no Decal instance"))?;
+    if decals.next().is_some() { return Err(invalid("ambiguous Decal instances")); }
+    // Reflection migrations may expose the legacy property or its Content twin.
+    let mut target = None;
+    for name in ["Texture", "TextureContent", "ColorMap", "ColorMapContent"] {
+        let Some(value) = decal.properties.get(&name.into()) else { continue; };
+        let uri = match value {
+            Variant::Content(c) => c.as_uri(),
+            Variant::ContentId(c) => Some(c.as_str()),
+            Variant::String(s) => Some(s.as_str()),
+            _ => None,
+        };
+        let Some(uri) = uri.filter(|s| !s.trim().is_empty()) else { continue; };
+        let a = decal_image_ref(uri).ok_or_else(|| invalid("not a Roblox image URI"))?;
+        if target.is_some_and(|other| other != a) { return Err(invalid("conflicting image references")); }
+        target = Some(a);
+    }
+    target.ok_or_else(|| invalid("missing image Content"))
+}
+
+/// A one-hop texture resolver. Keep the alias separately from raw asset bytes:
+/// a Decal is still a model for InsertService and other raw-content consumers.
+#[derive(Default)]
+pub struct TextureResolver {
+    aliases: HashMap<AssetRef, AssetRef>,
+}
+
+impl TextureResolver {
+    /// Ready image bytes, None while the existing downloader is pending.
+    /// The supplied fetch must use the normal authorized asset path.
+    pub fn resolve(&mut self, id: &str, mut fetch: impl FnMut(&str) -> Fetch)
+        -> Result<Option<Arc<Vec<u8>>>, TextureResolveError>
+    {
+        fn check_refusal(a: Option<AssetRef>) -> Result<(), TextureResolveError> {
+            if let Some(why) = a.and_then(|a| refused(a.id)) {
+                return Err(TextureResolveError::Refused(why));
+            }
+            Ok(())
+        }
+        fn read(id: &str, fetch: &mut impl FnMut(&str) -> Fetch)
+            -> Result<Option<Arc<Vec<u8>>>, TextureResolveError>
+        {
+            let a = asset_ref(id);
+            check_refusal(a)?;
+            let result = fetch(id);
+            check_refusal(a)?;
+            match result {
+                Fetch::Ready(b) => Ok(Some(b)),
+                Fetch::Pending => Ok(None),
+                Fetch::Unavailable(e) => {
+                    let lower = e.to_ascii_lowercase();
+                    if lower.contains("http 401") || lower.contains("http 403")
+                        || lower.contains("authentication required") || lower.contains("not authorized")
+                    {
+                        Err(TextureResolveError::Refused(e))
+                    } else {
+                        Err(TextureResolveError::Unavailable(e))
+                    }
+                }
+            }
+        }
+        let source = asset_ref(id);
+        check_refusal(source)?;
+        let target = match source.and_then(|a| self.aliases.get(&a).copied()) {
+            Some(a) => a,
+            None => {
+                let Some(bytes) = read(id, &mut fetch)? else { return Ok(None); };
+                if image_magic(&bytes) { return Ok(Some(bytes)); }
+                if !texture_xml(&bytes) {
+                    let head = bytes.iter().take(4).map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ");
+                    return Err(TextureResolveError::UnsupportedFormat(head));
+                }
+                let source = source.ok_or_else(|| TextureResolveError::InvalidWrapper("wrapper is not a cloud asset".into()))?;
+                let target = decal_xml_image(&bytes)?;
+                // Compare numeric ids even when the wrapper changes version.
+                let mut visited = HashSet::from([source.id]);
+                if !visited.insert(target.id) { return Err(TextureResolveError::CircularReference); }
+                self.aliases.insert(source, target);
+                target
+            }
+        };
+        let Some(bytes) = read(&texture_asset_uri(target), &mut fetch)? else { return Ok(None); };
+        if texture_xml(&bytes) { return Err(TextureResolveError::NestedWrapper); }
+        if !image_magic(&bytes) { return Err(TextureResolveError::InvalidImage); }
+        Ok(Some(bytes))
+    }
+}
+
 /// Downloads cloud assets in the background into the disk cache.
 pub struct AssetStore {
     client: Option<SharedClient>,
@@ -575,6 +735,7 @@ pub struct AssetStore {
     pending: HashSet<AssetRef>,
     failed: HashMap<AssetRef, String>,
     memory: HashMap<AssetRef, Arc<Vec<u8>>>,
+    texture_resolver: TextureResolver,
     tx: Sender<(AssetRef, Result<(), String>)>,
     rx: Receiver<(AssetRef, Result<(), String>)>,
     /// Lines for the Output panel.
@@ -597,6 +758,7 @@ impl Default for AssetStore {
             pending: HashSet::new(),
             failed: HashMap::new(),
             memory: HashMap::new(),
+            texture_resolver: TextureResolver::default(),
             tx,
             rx,
             messages: Vec::new(),
@@ -2033,6 +2195,8 @@ impl AssetStore {
         }
         let mut got = std::mem::take(&mut self.early);
         got.extend(self.rx.try_iter());
+        let mut changed: HashSet<AssetRef> = done.iter().copied().collect();
+        changed.extend(got.iter().map(|(a, _)| *a));
         for (a, r) in got {
             self.pending.retain(|p| *p != a);
             match r {
@@ -2063,6 +2227,14 @@ impl AssetStore {
                     self.messages
                         .push(format!("Asset {} could not be downloaded: {e}", a.id));
                     self.failed.insert(a, e);
+                }
+            }
+        }
+        // The scene waits on the URI in the material, not the target Image id.
+        if !changed.is_empty() {
+            for (&source, target) in &self.texture_resolver.aliases {
+                if changed.contains(target) && !done.contains(&source) {
+                    done.push(source);
                 }
             }
         }
@@ -2128,6 +2300,31 @@ impl AssetStore {
         track_fetch(id,&result);
         result
     }
+    /// Image bytes only. Raw content() stays suitable for models and meshes.
+    pub fn texture_content(&mut self, id: &str, doc_dir: Option<&Path>) -> Fetch {
+        if !self.allows(id) {
+            return Fetch::Unavailable(format!("{id}: {LOCAL_IN_PLAY}"));
+        }
+        // Move out the alias map while the resolver calls the existing store.
+        let source = asset_ref(id);
+        let mut resolver = std::mem::take(&mut self.texture_resolver);
+        let previous = source.and_then(|a| resolver.aliases.get(&a).copied());
+        let resolved = resolver.resolve(id, |uri| self.content(uri, doc_dir));
+        if let Some(target) = source.and_then(|a| resolver.aliases.get(&a).copied()) {
+            if previous != Some(target) {
+                self.messages.push(format!("Texture {id}: resolving Decal to {}", texture_asset_uri(target)));
+            }
+        }
+        self.texture_resolver = resolver;
+        let result = match resolved {
+            Ok(Some(bytes)) => Fetch::Ready(bytes),
+            Ok(None) => Fetch::Pending,
+            Err(e) => Fetch::Unavailable(e.to_string()),
+        };
+        track_fetch(id, &result);
+        result
+    }
+
     fn content_inner(&mut self, id: &str, doc_dir: Option<&Path>) -> Fetch {
         if let Some(b) = generated(id) {
             return Fetch::Ready(b);
@@ -2752,10 +2949,10 @@ impl TextureCache {
         }
         let decoded = match self.decoded.remove(id) {
             Some((d, _)) => Some(d),
-            None => match store.content(id, doc_dir) {
+            None => match store.texture_content(id, doc_dir) {
                 Fetch::Pending => return None,
                 Fetch::Unavailable(why) => {
-                    if asset_ref(id).is_none() && !id.starts_with("rbxthumb://") {
+                    if !id.starts_with("rbxthumb://") {
                         self.messages
                             .push(format!("Texture {id} not loaded ({why})"));
                     }
@@ -2943,10 +3140,10 @@ impl TextureCache {
         }
         let decoded = match self.decoded.remove(id) {
             Some((d, _)) => d,
-            None => match store.content(id, doc_dir) {
+            None => match store.texture_content(id, doc_dir) {
                 Fetch::Pending => return None,
                 Fetch::Unavailable(why) => {
-                    if asset_ref(id).is_none() {
+                    if !id.starts_with("rbxthumb://") {
                         self.messages.push(format!("Texture {id} not loaded ({why})"));
                     }
                     self.reasons.insert(id.to_string(), format!("not fetched: {why}"));
@@ -2998,7 +3195,7 @@ impl TextureCache {
         if let Some(px) = self.pixels.get(id) {
             return Some(PixelSource::Pixels(px.clone()));
         }
-        match store.content(id, doc_dir) {
+        match store.texture_content(id, doc_dir) {
             Fetch::Ready(bytes) => Some(PixelSource::Bytes(bytes)),
             _ => None,
         }
@@ -3060,7 +3257,10 @@ impl TextureCache {
         if self.decoding.len() + self.decoded.len() >= max_inflight_decodes() {
             return false;
         }
-        !asset_ref(id).is_some_and(|a| store.pending.contains(&a))
+        !asset_ref(id).is_some_and(|a| {
+            store.pending.contains(&a) || store.texture_resolver.aliases.get(&a)
+                .is_some_and(|target| store.pending.contains(target))
+        })
     }
 
     /// The composite `key`, if it is made already.
@@ -3707,6 +3907,128 @@ pub fn composite_over(under: Option<&Rgba>, over: Option<&Rgba>) -> Option<Rgba>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn texture_wrapper(uri: &str) -> Arc<Vec<u8>> {
+        Arc::new(format!(r#"<roblox version="4"><Item class="Decal" referent="RBX0"><Properties><string name="Name">Decal</string><Content name="Texture"><url>{uri}</url></Content></Properties></Item></roblox>"#).into_bytes())
+    }
+
+    fn texture_test_png() -> Arc<Vec<u8>> {
+        use image::ImageEncoder;
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(&[10, 20, 30, 255], 1, 1, image::ExtendedColorType::Rgba8).unwrap();
+        Arc::new(png)
+    }
+
+    #[test]
+    fn texture_resolver_decodes_image_from_decal() {
+        let wrapper = texture_wrapper("rbxassetid://90000001002");
+        let png = texture_test_png();
+        // Reproduce the original failure, then run the new resolver.
+        assert!(texture::decode(&wrapper).unwrap_err().contains("3c 72 6f 62"));
+        let mut resolver = TextureResolver::default();
+        let mut calls = Vec::new();
+        let bytes = resolver.resolve("rbxassetid://90000001001", |id| {
+            calls.push(id.to_string());
+            match id {
+                "rbxassetid://90000001001" => Fetch::Ready(wrapper.clone()),
+                "rbxassetid://90000001002" => Fetch::Ready(png.clone()),
+                _ => panic!("unexpected asset {id}"),
+            }
+        }).unwrap().unwrap();
+        assert_eq!(calls, ["rbxassetid://90000001001", "rbxassetid://90000001002"]);
+        assert_eq!(texture::decode(&bytes).unwrap().pixels, [10, 20, 30, 255]);
+        assert!(texture_xml(&wrapper)); // original XML was not overwritten
+    }
+
+    #[test]
+    fn texture_resolver_direct_image_and_pending_alias() {
+        let png = texture_test_png();
+        let mut resolver = TextureResolver::default();
+        let bytes = resolver.resolve("rbxassetid://90000001003", |_| Fetch::Ready(png.clone())).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&bytes, &png));
+        let wrapper = texture_wrapper("rbxassetid://90000001005");
+        assert!(resolver.resolve("rbxassetid://90000001004", |id| {
+            if id.ends_with("1004") { Fetch::Ready(wrapper.clone()) } else { Fetch::Pending }
+        }).unwrap().is_none());
+        let bytes = resolver.resolve("rbxassetid://90000001004", |id| {
+            assert_eq!(id, "rbxassetid://90000001005");
+            Fetch::Ready(png.clone())
+        }).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&bytes, &png));
+    }
+
+    #[test]
+    fn texture_resolver_rejects_cycles_nested_and_unsafe_targets() {
+        let mut resolver = TextureResolver::default();
+        let cycle = texture_wrapper("rbxassetid://90000001006?version=1");
+        assert_eq!(resolver.resolve("rbxassetid://90000001006", |_| Fetch::Ready(cycle.clone())).unwrap_err(), TextureResolveError::CircularReference);
+        let wrapper = texture_wrapper("rbxassetid://90000001008");
+        assert_eq!(resolver.resolve("rbxassetid://90000001007", |_| Fetch::Ready(wrapper.clone())).unwrap_err(), TextureResolveError::NestedWrapper);
+        for uri in ["file:///etc/passwd", "https://example.org/roblox.com?id=1", "rbxthumb://type=Asset", "rbxassetid://123garbage"] {
+            assert!(decal_image_ref(uri).is_none());
+        }
+        let unsafe_xml = texture_wrapper("file:///etc/passwd");
+        assert!(matches!(resolver.resolve("rbxassetid://90000001009", |_| Fetch::Ready(unsafe_xml.clone())), Err(TextureResolveError::InvalidWrapper(_))));
+    }
+
+    #[test]
+    fn texture_resolver_does_not_substitute_thumbnails_on_failure() {
+        let mut resolver = TextureResolver::default();
+        let wrapper = texture_wrapper("rbxassetid://90000001011");
+        let mut calls = 0;
+        let result = resolver.resolve("rbxassetid://90000001010", |id| {
+            calls += 1;
+            if id.ends_with("1010") { Fetch::Ready(wrapper.clone()) }
+            else { Fetch::Unavailable("HTTP 403".into()) }
+        });
+        assert_eq!(result.unwrap_err(), TextureResolveError::Refused("HTTP 403".into()));
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn texture_resolver_poll_notifies_original_uri() {
+        let mut store = AssetStore::default();
+        let a = AssetRef { id: 90000001012, version: None };
+        let b = AssetRef { id: 90000001013, version: None };
+        store.texture_resolver.aliases.insert(a, b);
+        store.early.push((b, Ok(())));
+        let done = store.poll();
+        assert!(done.contains(&a));
+        assert!(done.contains(&b));
+    }
+
+
+    #[test]
+    fn texture_resolver_store_pending_then_ready() {
+        let mut store = AssetStore::default();
+        let source = AssetRef { id: 90000001021, version: None };
+        let target = AssetRef { id: 90000001022, version: None };
+        let uri = texture_asset_uri(source);
+        let xml = texture_wrapper(&texture_asset_uri(target));
+        store.memory.insert(source, xml.clone());
+        store.pending.insert(target);
+        let mut cache = TextureCache::default();
+        assert!(matches!(store.texture_content(&uri, None), Fetch::Pending));
+        assert!(!cache.can_progress(&uri, &store));
+        assert!(cache.fetch_pixels(&uri, None, &mut store).is_none());
+        store.memory.insert(target, texture_test_png());
+        store.early.push((target, Ok(())));
+        let done = store.poll();
+        cache.retry(&done);
+        assert!(done.contains(&source));
+        assert!(cache.can_progress(&uri, &store));
+        assert_eq!(cache.fetch_pixels(&uri, None, &mut store).unwrap().pixels, [10, 20, 30, 255]);
+        assert!(matches!(store.content(&uri, None), Fetch::Ready(b) if Arc::ptr_eq(&b, &xml)));
+    }
+
+    #[test]
+    fn texture_resolver_handles_legacy_url_and_bom() {
+        let mut bytes = b"\xef\xbb\xbf  \n".to_vec();
+        bytes.extend_from_slice(&texture_wrapper("http://www.roblox.com/asset?id=90000001023"));
+        assert_eq!(decal_xml_image(&bytes).unwrap(), AssetRef { id: 90000001023, version: None });
+        assert!(matches!(TextureResolver::default().resolve("rbxassetid://90000001024", |_| Fetch::Ready(Arc::new(b"not an image".to_vec()))), Err(TextureResolveError::UnsupportedFormat(_))));
+    }
 
     /// The unit box is centred on the mesh's bounds; their centre comes
     /// back so a CharacterMesh can sit by the mesh's own origin.
