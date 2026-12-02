@@ -256,6 +256,7 @@ fn percent_encode_query(s: &str) -> String {
     out
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl CloudApi {
     /// Fetches collaborator permissions, Team Create status, active live session
     /// members, and the signed-in user's friends list for suggestions.
@@ -766,7 +767,499 @@ impl CloudApi {
     }
 }
 
-#[cfg(test)]
+#[cfg(target_arch = "wasm32")]
+impl CloudApi {
+    /// Async browser equivalent of `fetch_collaborators`.
+    pub async fn fetch_collaborators_async(
+        &self,
+        universe_id: u64,
+        origin: Option<&CloudOrigin>,
+        current_user_id: Option<u64>,
+    ) -> Result<CollaborateSnapshot> {
+        if universe_id == 0 {
+            return Err(Error::new("Universe ID must be positive"));
+        }
+        let tc = self.team_create_async(universe_id).await;
+        let mut owner_type = origin.map(|o| o.creator_type).unwrap_or(CreatorKind::User);
+        let mut owner_id = origin.map(|o| o.creator_id).unwrap_or(0);
+        let mut owner_name = origin
+            .map(|o| o.creator_name.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_default();
+
+        if owner_id == 0 {
+            let meta_url = format!("{}/v1/universes/{universe_id}", self.ep.develop);
+            if let Ok(v) = self.get_json(&meta_url, "universe metadata").await {
+                if let Some(cid) = parse_u64_field(&v, "creatorTargetId") {
+                    owner_id = cid;
+                }
+                if let Some(ct) = v.get("creatorType").and_then(Value::as_str) {
+                    owner_type = if ct.eq_ignore_ascii_case("Group") {
+                        CreatorKind::Group
+                    } else {
+                        CreatorKind::User
+                    };
+                }
+                if owner_name.is_empty() {
+                    if let Some(cn) = v.get("creatorName").and_then(Value::as_str) {
+                        owner_name = cn.to_string();
+                    }
+                }
+            }
+        }
+        if owner_name.is_empty() {
+            owner_name = if owner_id > 0 {
+                format!("{owner_type:?} #{owner_id}")
+            } else {
+                "Owner".into()
+            };
+        }
+
+        let can_manage_collaborators = match (owner_type, owner_id, current_user_id) {
+            (CreatorKind::User, oid, Some(uid)) if oid > 0 => oid == uid,
+            (CreatorKind::Group, gid, Some(uid)) if gid > 0 => {
+                let grp_url = format!("{}/v1/groups/{gid}", self.ep.groups);
+                self.get_json(&grp_url, "group owner")
+                    .await
+                    .ok()
+                    .and_then(|v| v.get("owner").and_then(|o| parse_u64_field(o, "userId")))
+                    .is_some_and(|group_owner_uid| group_owner_uid == uid)
+            }
+            _ => false,
+        };
+
+        let perms_url = format!("{}/v2/universes/{universe_id}/permissions", self.ep.develop);
+        let mut collaborators = Vec::new();
+        match self.get_json(&perms_url, "universe permissions").await {
+            Ok(v) => {
+                if let Some(items) = v.get("data").and_then(Value::as_array) {
+                    for item in items {
+                        let action = item
+                            .get("action")
+                            .and_then(Value::as_str)
+                            .and_then(CollaboratorAction::parse)
+                            .unwrap_or(CollaboratorAction::Play);
+                        let allowed_actions = parse_allowed_permissions(
+                            item.get("allowedPermissions").and_then(Value::as_str),
+                        );
+                        if let Some(uid) = parse_u64_field(item, "userId") {
+                            let name = item
+                                .get("userName")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            let is_owner = owner_type == CreatorKind::User && owner_id == uid;
+                            collaborators.push(CollaboratorEntry {
+                                subject_type: SubjectType::User,
+                                subject_id: uid,
+                                name: if name.is_empty() { format!("User {uid}") } else { name },
+                                display_name: None,
+                                group_id: None,
+                                group_name: None,
+                                role_rank: None,
+                                action,
+                                allowed_actions,
+                                is_owner,
+                            });
+                        } else if let Some(rid) = parse_u64_field(item, "rolesetId") {
+                            let name = item
+                                .get("rolesetName")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            let group_id = parse_u64_field(item, "groupId");
+                            let group_name = item
+                                .get("groupName")
+                                .and_then(Value::as_str)
+                                .map(str::to_string);
+                            let role_rank = parse_u64_field(item, "rank").map(|r| r as u32);
+                            collaborators.push(CollaboratorEntry {
+                                subject_type: SubjectType::Roleset,
+                                subject_id: rid,
+                                name: if name.is_empty() { format!("Role {rid}") } else { name },
+                                display_name: None,
+                                group_id,
+                                group_name,
+                                role_rank,
+                                action,
+                                allowed_actions,
+                                is_owner: false,
+                            });
+                        } else if let Some(gid) = parse_u64_field(item, "groupId") {
+                            let name = item
+                                .get("groupName")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            let is_owner = owner_type == CreatorKind::Group && owner_id == gid;
+                            collaborators.push(CollaboratorEntry {
+                                subject_type: SubjectType::Group,
+                                subject_id: gid,
+                                name: if name.is_empty() { format!("Group {gid}") } else { name },
+                                display_name: None,
+                                group_id: Some(gid),
+                                group_name: None,
+                                role_rank: None,
+                                action,
+                                allowed_actions,
+                                is_owner,
+                            });
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                if tc.can_manage == Some(true) {
+                    return Err(e);
+                }
+            }
+        }
+
+        let active_url = format!(
+            "{}/teamcreate/v1/MultiGetUniversesActiveSessionMembers?maxUsers=10&ids={universe_id}",
+            self.ep.apis
+        );
+        let mut active_members = Vec::new();
+        if let Ok(v) = self.get_json(&active_url, "active team create members").await {
+            if let Some(arr) = v.get("data").and_then(Value::as_array) {
+                for entry in arr {
+                    if entry.get("id").and_then(Value::as_u64) == Some(universe_id) {
+                        if let Some(users) = entry.get("activeUsers").and_then(Value::as_array) {
+                            for u in users {
+                                if let Some(uid) = parse_u64_field(u, "id")
+                                    .or_else(|| parse_u64_field(u, "userId"))
+                                {
+                                    let username = u
+                                        .get("name")
+                                        .or_else(|| u.get("username"))
+                                        .and_then(Value::as_str)
+                                        .map(str::to_string);
+                                    active_members.push(ActiveSessionMember {
+                                        user_id: uid,
+                                        username,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut friends = Vec::new();
+        if can_manage_collaborators {
+            if let Some(uid) = current_user_id.filter(|&u| u > 0) {
+                let friends_url = format!("{}/v1/users/{uid}/friends", self.ep.friends);
+                if let Ok(v) = self.get_json(&friends_url, "friends").await {
+                    if let Some(arr) = v.get("data").and_then(Value::as_array) {
+                        for f in arr {
+                            let Some(fid) = parse_u64_field(f, "id") else { continue };
+                            let name = f.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                            if name.is_empty() {
+                                continue;
+                            }
+                            let display_name = f
+                                .get("displayName")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(&name)
+                                .to_string();
+                            friends.push(CollaboratorSearchHit {
+                                subject_type: SubjectType::User,
+                                subject_id: fid,
+                                name,
+                                display_name,
+                                is_friend: true,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        collaborators.sort_by(|a, b| {
+            b.is_owner
+                .cmp(&a.is_owner)
+                .then_with(|| (a.subject_type as u8).cmp(&(b.subject_type as u8)))
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+
+        Ok(CollaborateSnapshot {
+            universe_id,
+            owner_type,
+            owner_id,
+            owner_name,
+            can_manage: can_manage_collaborators,
+            can_cloud_edit: tc.can_cloud_edit.unwrap_or(false),
+            can_collaborate: tc.can_collaborate,
+            team_create_enabled: tc.enabled,
+            team_create_reason: tc.reason,
+            collaborators,
+            active_members,
+            friends,
+        })
+    }
+
+    pub async fn search_collaborators_async(&self, query: &str) -> Result<Vec<CollaboratorSearchHit>> {
+        let q = query.trim();
+        if q.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut results: Vec<CollaboratorSearchHit> = Vec::new();
+        let mut seen: HashSet<SubjectKey> = HashSet::new();
+
+        let exact_url = format!("{}/v1/usernames/users", self.ep.users);
+        let exact_body = json!({
+            "usernames": [q],
+            "excludeBannedUsers": true,
+        });
+        if let Ok((200, text)) = self
+            .session
+            .post_csrf_async(&exact_url, "application/json", exact_body.to_string().as_bytes(), &[])
+            .await
+        {
+            if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                if let Some(arr) = v.get("data").and_then(Value::as_array) {
+                    for u in arr {
+                        let Some(id) = parse_u64_field(u, "id") else { continue };
+                        let name = u.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                        if name.is_empty() {
+                            continue;
+                        }
+                        let display_name = u
+                            .get("displayName")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&name)
+                            .to_string();
+                        let key = SubjectKey {
+                            kind: SubjectType::User,
+                            id,
+                        };
+                        if seen.insert(key) {
+                            results.push(CollaboratorSearchHit {
+                                subject_type: SubjectType::User,
+                                subject_id: id,
+                                name,
+                                display_name,
+                                is_friend: false,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        let enc = percent_encode_query(q);
+        let omni_url = format!(
+            "{}/search-api/omni-search?searchQuery={enc}&sessionId=rustudio-collab&pageType=all&verticalType=user",
+            self.ep.apis
+        );
+        if let Ok(v) = self.get_json(&omni_url, "user search").await {
+            if let Some(groups) = v.get("searchResults").and_then(Value::as_array) {
+                for grp in groups {
+                    let Some(contents) = grp.get("contents").and_then(Value::as_array) else {
+                        continue;
+                    };
+                    for item in contents.iter().take(8) {
+                        let Some(id) = parse_u64_field(item, "contentId")
+                            .or_else(|| parse_u64_field(item, "id"))
+                        else {
+                            continue;
+                        };
+                        let name = item
+                            .get("username")
+                            .or_else(|| item.get("name"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        if name.is_empty() {
+                            continue;
+                        }
+                        let display_name = item
+                            .get("displayName")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&name)
+                            .to_string();
+                        let key = SubjectKey {
+                            kind: SubjectType::User,
+                            id,
+                        };
+                        if seen.insert(key) {
+                            results.push(CollaboratorSearchHit {
+                                subject_type: SubjectType::User,
+                                subject_id: id,
+                                name,
+                                display_name,
+                                is_friend: false,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        let grp_url = format!(
+            "{}/v1/groups/search/lookup?groupName={enc}&maxRows=5",
+            self.ep.groups
+        );
+        if let Ok(v) = self.get_json(&grp_url, "group search").await {
+            if let Some(arr) = v.get("data").and_then(Value::as_array) {
+                for g in arr.iter().take(5) {
+                    let Some(id) = parse_u64_field(g, "id") else { continue };
+                    let name = g.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let key = SubjectKey {
+                        kind: SubjectType::Group,
+                        id,
+                    };
+                    if seen.insert(key) {
+                        results.push(CollaboratorSearchHit {
+                            subject_type: SubjectType::Group,
+                            subject_id: id,
+                            display_name: name.clone(),
+                            name,
+                            is_friend: false,
+                        });
+                    }
+                }
+            }
+        }
+
+        Ok(results)
+    }
+
+    pub async fn save_collaborator_changes_async(
+        &self,
+        universe_id: u64,
+        grants: &[PermissionChange],
+        revokes: &[PermissionChange],
+    ) -> Result<()> {
+        if universe_id == 0 {
+            return Err(Error::new("Universe ID must be positive"));
+        }
+        let url = format!(
+            "{}/v2/universes/{universe_id}/permissions_batched",
+            self.ep.develop
+        );
+
+        let encode_batch = |changes: &[PermissionChange]| -> Vec<Value> {
+            changes
+                .iter()
+                .filter_map(|c| {
+                    let act = c.action.as_web_key()?;
+                    Some(json!({
+                        "subjectType": c.subject_type.as_web_key(),
+                        "subjectId": c.subject_id,
+                        "action": act,
+                    }))
+                })
+                .collect()
+        };
+
+        let revoke_body = encode_batch(revokes);
+        if !revoke_body.is_empty() {
+            let payload = serde_json::to_vec(&revoke_body)?;
+            let (status, text) = self
+                .session
+                .send_csrf_async("DELETE", &url, "application/json", &payload)
+                .await?;
+            if !(200..300).contains(&status) {
+                return Err(parse_roblox_error(
+                    &text,
+                    status,
+                    "Removing collaborator permissions",
+                ));
+            }
+        }
+
+        let grant_body = encode_batch(grants);
+        if !grant_body.is_empty() {
+            let payload = serde_json::to_vec(&grant_body)?;
+            let (status, text) = self
+                .session
+                .send_csrf_async("POST", &url, "application/json", &payload)
+                .await?;
+            if !(200..300).contains(&status) {
+                return Err(parse_roblox_error(
+                    &text,
+                    status,
+                    "Updating collaborator permissions",
+                ));
+            }
+        }
+
+        Ok(())
+    }
+
+    pub async fn set_team_create_enabled_async(&self, universe_id: u64, enabled: bool) -> Result<()> {
+        if universe_id == 0 {
+            return Err(Error::new("Universe ID must be positive"));
+        }
+        let url = format!("{}/v1/universes/{universe_id}/teamcreate", self.ep.develop);
+        let body = json!({ "isEnabled": enabled }).to_string();
+        let (status, text) = self
+            .session
+            .send_csrf_async("PATCH", &url, "application/json", body.as_bytes())
+            .await?;
+        if (200..300).contains(&status) {
+            return Ok(());
+        }
+        if status == 405 {
+            let (status2, text2) = self
+                .session
+                .send_csrf_async("POST", &url, "application/json", body.as_bytes())
+                .await?;
+            if (200..300).contains(&status2) {
+                return Ok(());
+            }
+            return Err(parse_roblox_error(&text2, status2, "Updating Team Create"));
+        }
+        Err(parse_roblox_error(&text, status, "Updating Team Create"))
+    }
+
+    pub async fn user_headshot_urls_async(&self, user_ids: &[u64]) -> Result<HashMap<u64, String>> {
+        let mut out = HashMap::new();
+        let ids: Vec<u64> = user_ids.iter().copied().filter(|&id| id > 0).collect();
+        if ids.is_empty() {
+            return Ok(out);
+        }
+        for chunk in ids.chunks(50) {
+            let csv: String = chunk
+                .iter()
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            let url = format!(
+                "{}/v1/users/avatar-headshot?userIds={csv}&size=48x48&format=Png&isCircular=true",
+                self.ep.thumbnails
+            );
+            if let Ok(v) = self.get_json(&url, "avatar headshots").await {
+                if let Some(arr) = v.get("data").and_then(Value::as_array) {
+                    for row in arr {
+                        let Some(uid) = parse_u64_field(row, "targetId") else { continue };
+                        if row.get("state").and_then(Value::as_str) != Some("Completed") {
+                            continue;
+                        }
+                        if let Some(img) = row
+                            .get("imageUrl")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            out.insert(uid, img.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use std::sync::Arc;
 

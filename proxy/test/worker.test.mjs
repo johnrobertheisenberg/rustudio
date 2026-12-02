@@ -195,3 +195,38 @@ test("passes auth-token-service, auth.roblox.com, and authenticated requests thr
   assert.equal(seen[2].url, "https://c0.rbxcdn.com/abcdef");
   assert.equal(seen[2].init.cf?.cacheEverything, true);
 });
+
+test("rbx_ws rejects non-realtime hosts and missing Upgrade header", async () => {
+  const badHost = await handleRequest(
+    new Request("https://web.rustudio.org/__rbx_ws/apis.roblox.com/userhub", {
+      headers: { Origin: "https://web.rustudio.org", Upgrade: "websocket" },
+    }),
+    ENV
+  );
+  assert.equal(badHost.status, 403);
+
+  const noUpgrade = await handleRequest(
+    new Request("https://web.rustudio.org/__rbx_ws/realtime-signalr.roblox.com/userhub", {
+      headers: { Origin: "https://web.rustudio.org" },
+    }),
+    ENV
+  );
+  assert.equal(noUpgrade.status, 426);
+});
+
+test("rbx_ws passes realtime upgrade through when PASSTHROUGH_AUTH_HOST matches", async () => {
+  const env = { ...ENV, PASSTHROUGH_AUTH_HOST: "web.rustudio.org" };
+  let forwarded = false;
+  const mockFetch = async (input) => {
+    forwarded = input instanceof Request;
+    return new Response("ok", { status: 200 });
+  };
+  await handleRequest(
+    new Request("https://web.rustudio.org/__rbx_ws/realtime-signalr.roblox.com/userhub?id=abc", {
+      headers: { Origin: "https://web.rustudio.org", Upgrade: "websocket" },
+    }),
+    env,
+    mockFetch
+  );
+  assert.equal(forwarded, true);
+});

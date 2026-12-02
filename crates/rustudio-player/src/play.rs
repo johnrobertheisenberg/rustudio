@@ -1021,15 +1021,9 @@ impl Game {
                 i.properties.insert(ustr("PlaceId"), Variant::Int64(o.place_id as i64));
                 i.properties.insert(ustr("GameId"), Variant::Int64(o.universe_id as i64));
                 i.properties.insert(ustr("CreatorId"), Variant::Int64(o.creator_id as i64));
-                #[cfg(not(target_arch = "wasm32"))]
                 i.properties.insert(
                     ustr("CreatorType"),
                     Variant::Enum(Enum::from_u32(o.creator_type.enum_value())),
-                );
-                #[cfg(target_arch = "wasm32")]
-                i.properties.insert(
-                    ustr("CreatorType"),
-                    Variant::Enum(Enum::from_u32(o.creator_type)),
                 );
                 i.properties.insert(ustr("PlaceVersion"), Variant::Int32(o.version as i32));
             }
@@ -4744,8 +4738,21 @@ impl Game {
         if due || !reload.is_empty() {
             self.respawn();
         }
+        #[cfg(target_arch = "wasm32")]
+        let waiting_for_avatar = self.account.signed_in()
+            && self.account.avatar().is_none()
+            && self.account.busy();
+        #[cfg(not(target_arch = "wasm32"))]
+        let waiting_for_avatar = false;
         let initial_due = self.play.as_mut().is_some_and(|s| {
             let Some(frames) = s.initial_spawn_frames.as_mut() else { return false };
+            if waiting_for_avatar && s.time < 6.0 {
+                // Hold the initial spawn briefly on wasm32 until the signed-in
+                // avatar finishes its parallel download so Play never flashes a
+                // temporary default Noob before respawning into the real avatar.
+                *frames = (*frames).max(1);
+                return false;
+            }
             *frames -= 1;
             if *frames != 0 {
                 return false;
@@ -7193,6 +7200,54 @@ mod respawn_gui_tests {
             ),
             None
         );
+
+        // Rapid presses interrupt the reusable fade tweens. Count actual
+        // prompt events and check the visible text after both fast and slow taps.
+        assert_eq!(game.run_luau(Side::Client, r#"
+            local p = workspace.PromptHost.DoorPrompt
+            p.HoldDuration = 0
+            p.KeyboardKeyCode = Enum.KeyCode.E
+            shared.promptTriggers, shared.promptEnds = 0, 0
+            p.Triggered:Connect(function() shared.promptTriggers += 1 end)
+            p.TriggerEnded:Connect(function() shared.promptEnds += 1 end)
+            shared.promptLabel = function()
+                local pg = game:GetService("Players").LocalPlayer:FindFirstChildOfClass("PlayerGui")
+                local sg = pg:FindFirstChild("ProximityPrompts")
+                local bb = sg:FindFirstChildOfClass("BillboardGui")
+                assert(bb and bb.Enabled, "prompt BillboardGui missing or disabled")
+                for _, d in bb:GetDescendants() do
+                    if d:IsA("TextLabel") and d.Text == "Open Door" then return d end
+                end
+                error("prompt action text missing")
+            end
+        "#), None);
+        tick(&mut game, 20);
+        for i in 1..=100 {
+            assert_eq!(game.run_luau(Side::Client,
+                r#"__rs_input_event("Begin", "Keyboard", "E", 0, 0, 0, 0, 0, false)"#), None);
+            // After the first interrupted fade, verify that the same fade-out
+            // can be played again. Also settle periodically during the burst.
+            let settle = i == 2 || i % 10 == 0;
+            tick(&mut game, if settle { 20 } else { 1 });
+            if settle {
+                assert_eq!(game.run_luau(Side::Client,
+                    r#"assert(shared.promptLabel().TextTransparency > 0.99, "fade-out lost its goal")"#), None);
+            }
+            assert_eq!(game.run_luau(Side::Client,
+                r#"__rs_input_event("End", "Keyboard", "E", 0, 0, 0, 0, 0, false)"#), None);
+            tick(&mut game, if settle { 20 } else { 1 });
+            if settle {
+                assert_eq!(game.run_luau(Side::Client,
+                    r#"assert(shared.promptLabel().TextTransparency < 0.01, "fade-in lost its goal")"#), None);
+            }
+        }
+        tick(&mut game, 20);
+        assert_eq!(game.run_luau(Side::Client, r#"
+            assert(shared.promptTriggers == 100, "Triggered: " .. shared.promptTriggers)
+            assert(shared.promptEnds == 100, "TriggerEnded: " .. shared.promptEnds)
+            assert(shared.promptLabel().TextTransparency < 0.01, "prompt stayed invisible")
+            assert(workspace.PromptHost.DoorPrompt.Enabled)
+        "#), None);
 
         // Move PromptHost out of MaxActivationDistance and verify the BillboardGui is cleaned up.
         assert_eq!(

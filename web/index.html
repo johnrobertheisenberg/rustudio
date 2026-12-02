@@ -15,7 +15,7 @@
   <link data-trunk rel="copy-file" href="../assets/icons/rustudio-512.png" />
   <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png" />
   <link rel="manifest" href="./manifest.webmanifest" />
-  <link data-trunk rel="rust" href="../crates/rustudio-web/Cargo.toml" data-bin="rustudio-web" data-cargo-profile="release-web" data-wasm-opt="3" data-wasm-opt-params="--enable-simd --enable-bulk-memory --enable-sign-ext --enable-nontrapping-float-to-int --enable-exception-handling --enable-reference-types --enable-multivalue --enable-mutable-globals" />
+  <link data-trunk rel="rust" href="../crates/rustudio-web/Cargo.toml" data-bin="rustudio-web" data-cargo-profile-release="release-web" data-wasm-opt="3" data-wasm-opt-params="--enable-simd --enable-bulk-memory --enable-sign-ext --enable-nontrapping-float-to-int --enable-exception-handling --enable-reference-types --enable-multivalue --enable-mutable-globals" />
   <script>
     // Cache #rustudio_canvas CSS dimensions via ResizeObserver so Rust's
     // raw_input_hook never forces a synchronous getBoundingClientRect() reflow
@@ -1432,28 +1432,79 @@
       }
     }, { capture: true });
 
-    // Cap devicePixelRatio so:
-    // 1. 3x mobile screens stay at <=1.5x (preventing iOS Safari / Android Jetsam OOM), and
-    // 2. Desktop-Site mode or tall viewports never exceed wgpu's 4096px Surface::configure limit.
+    // Cap backing surface dimensions so:
+    // 1. 3x mobile screens stay at <=1.5x / 1920px (preventing iOS Safari / Android Jetsam OOM), and
+    // 2. Any browser whose GPU limit is smaller than the physical viewport (e.g. Firefox / LibreWolf
+    //    `privacy.resistFingerprinting` capping WebGL2 `MAX_TEXTURE_SIZE` to 2048px while spoofing
+    //    `devicePixelRatio` to 2, or HiDPI desktop screens above 3840px) never exceeds wgpu's
+    //    `Surface::configure` `max_texture_dimension_2d` limit.
     try {
       const rawDprDesc = Object.getOwnPropertyDescriptor(window, "devicePixelRatio");
       const getRawDpr = rawDprDesc && rawDprDesc.get
         ? () => rawDprDesc.get.call(window) || 1
         : (() => { const v = window.devicePixelRatio || 1; return () => v; })();
       const isMob = window.__rswIsMobile();
-      const maxDim = isMob ? 1920 : 3840;
+      let maxDim = isMob ? 1920 : 3840;
+      window.__rswSetMaxSurfaceDim = (limit) => {
+        const n = Number(limit);
+        if (Number.isFinite(n) && n >= 256) {
+          maxDim = Math.min(maxDim, Math.floor(n));
+        }
+      };
       const calcDpr = () => {
         const raw = getRawDpr();
         const capped = isMob ? Math.min(raw, 1.5) : raw;
-        const maxCss = Math.max(window.innerWidth || 0, window.innerHeight || 0, 1);
-        return Math.min(capped, maxDim / maxCss);
+        const css = window.__rswCanvasCss;
+        const maxCss = Math.max(
+          window.innerWidth || 0,
+          window.innerHeight || 0,
+          (css && css[0]) || 0,
+          (css && css[1]) || 0,
+          1
+        );
+        return Math.min(capped, maxDim / Math.ceil(maxCss));
       };
-      if (isMob || calcDpr() < getRawDpr()) {
-        Object.defineProperty(window, "devicePixelRatio", {
-          configurable: true,
-          get: calcDpr,
-        });
-        if (typeof ResizeObserverEntry !== "undefined") {
+      Object.defineProperty(window, "devicePixelRatio", {
+        configurable: true,
+        get: calcDpr,
+      });
+      if (typeof ResizeObserverEntry !== "undefined") {
+        const dpDesc = Object.getOwnPropertyDescriptor(
+          ResizeObserverEntry.prototype,
+          "devicePixelContentBoxSize"
+        );
+        if (dpDesc && typeof dpDesc.get === "function" && typeof ResizeObserverSize !== "undefined") {
+          Object.defineProperty(ResizeObserverEntry.prototype, "devicePixelContentBoxSize", {
+            configurable: true,
+            get() {
+              const list = dpDesc.get.call(this);
+              if (!list || !list.length) return list;
+              const first = list[0];
+              let w = first.inlineSize;
+              let h = first.blockSize;
+              if (isMob) {
+                const raw = getRawDpr();
+                if (raw > 1.5) {
+                  const s = 1.5 / raw;
+                  w = Math.max(1, Math.floor(w * s));
+                  h = Math.max(1, Math.floor(h * s));
+                }
+              }
+              if (w > maxDim || h > maxDim) {
+                const s = maxDim / Math.max(w, h);
+                w = Math.max(1, Math.min(maxDim, Math.floor(w * s)));
+                h = Math.max(1, Math.min(maxDim, Math.floor(h * s)));
+              }
+              if (w === first.inlineSize && h === first.blockSize) return list;
+              return [
+                Object.create(ResizeObserverSize.prototype, {
+                  inlineSize: { value: w, enumerable: true },
+                  blockSize: { value: h, enumerable: true },
+                }),
+              ];
+            },
+          });
+        } else {
           delete ResizeObserverEntry.prototype.devicePixelContentBoxSize;
         }
       }

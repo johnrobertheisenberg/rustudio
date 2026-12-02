@@ -55,17 +55,24 @@ fn main() {
     WASM_MAIN_STARTED.store(true, std::sync::atomic::Ordering::Relaxed);
 
     console_error_panic_hook::set_once();
-    // Also surface panics in #loading_overlay if startup crashes before the canvas is ready.
+    // Also surface panics in #loading_overlay (creating one if startup already
+    // finished and removed the boot overlay) so panics never leave a silent black canvas.
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         prev_hook(info);
-        if let Some(loading) = web_sys::window()
-            .and_then(|w| w.document())
-            .and_then(|d| d.get_element_by_id("loading_overlay"))
-        {
-            loading.set_inner_html(&format!(
-                "<div class=\"error-box\"><h2>Rustudio Web panicked during startup</h2><pre>{info}</pre></div>"
-            ));
+        if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+            let overlay = doc.get_element_by_id("loading_overlay").or_else(|| {
+                let div = doc.create_element("div").ok()?;
+                div.set_id("loading_overlay");
+                doc.body()?.append_child(&div).ok()?;
+                Some(div)
+            });
+            if let Some(overlay) = overlay {
+                overlay.set_inner_html("<div class=\"error-box\"><h2>Rustudio Web encountered an error</h2><pre></pre></div>");
+                if let Some(pre) = overlay.query_selector("pre").ok().flatten() {
+                    pre.set_text_content(Some(&info.to_string()));
+                }
+            }
         }
     }));
     eframe::WebLogger::init(log::LevelFilter::Info).ok();
@@ -128,6 +135,20 @@ fn main() {
                 required_limits.max_texture_dimension_2d =
                     required_limits.max_texture_dimension_2d.min(cap.max(256));
             }
+            // Inform index.html's ResizeObserver/DPR cap of the adapter's exact
+            // max_texture_dimension_2d (e.g. 2048 under Firefox/LibreWolf RFP)
+            // before eframe observes the canvas and configures the wgpu Surface.
+            let surface_cap = required_limits.max_texture_dimension_2d;
+            if let Some(win) = web_sys::window() {
+                if let Ok(func) = js_sys::Reflect::get(&win, &"__rswSetMaxSurfaceDim".into())
+                    .and_then(|v| v.dyn_into::<js_sys::Function>())
+                {
+                    let _ = func.call1(
+                        &wasm_bindgen::JsValue::NULL,
+                        &wasm_bindgen::JsValue::from(surface_cap),
+                    );
+                }
+            }
             egui_wgpu::wgpu::DeviceDescriptor {
                 label: Some("rustudio-web wgpu device"),
                 required_limits,
@@ -174,9 +195,33 @@ fn main() {
             .expect("#rustudio_canvas is not an HtmlCanvasElement");
 
         rustudio_core::rustudio_settings::init(true);
-        let open_demo = web_sys::window()
+        let search = web_sys::window()
             .and_then(|w| w.location().search().ok())
-            .is_some_and(|s| s.contains("place=castle") || s.contains("place=demo"));
+            .unwrap_or_default();
+        let open_demo = search.contains("place=castle") || search.contains("place=demo");
+        // On mobile browsers (e.g. iPhone Safari with a strict ~1 GB
+        // WebContent Jetsam memory limit), skip auto-loading the
+        // 41 MB uncompressed extra pack unless `?extra=1` is passed.
+        let is_mobile = web_sys::window()
+            .and_then(|w| js_sys::Reflect::get(&w, &"__rswIsMobile".into()).ok())
+            .and_then(|v| v.dyn_into::<js_sys::Function>().ok())
+            .and_then(|f| f.call0(&wasm_bindgen::JsValue::NULL).ok())
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let force_extra = search.contains("extra=1");
+        let force_core = search.contains("core=1");
+        let will_load_extra = !is_mobile || force_extra;
+        let will_load_core = (!is_mobile || force_core) && !search.contains("nocore=1");
+        // Mark background packs as in-flight BEFORE starting eframe so frame 1
+        // treats not-yet-loaded `rbxasset://` textures/sounds as Pending instead
+        // of permanently caching them as failed.
+        if will_load_extra {
+            rustudio_core::studio_vfs::begin_bg_load();
+        }
+        if will_load_core {
+            rustudio_core::studio_vfs::begin_bg_load();
+        }
+
         let start_result = eframe::WebRunner::new()
             .start(
                 canvas,
@@ -185,144 +230,136 @@ fn main() {
             )
             .await;
 
-        if let Some(loading) = document.get_element_by_id("loading_overlay") {
-            match start_result {
-                Ok(()) => {
+        match start_result {
+            Ok(()) => {
+                if let Some(loading) = document.get_element_by_id("loading_overlay") {
                     loading.remove();
-                    // On mobile browsers (e.g. iPhone Safari with a strict ~1 GB
-                    // WebContent Jetsam memory limit), skip auto-loading the
-                    // 41 MB uncompressed extra pack unless `?extra=1` is passed.
-                    let is_mobile = web_sys::window()
-                        .and_then(|w| js_sys::Reflect::get(&w, &"__rswIsMobile".into()).ok())
-                        .and_then(|v| v.dyn_into::<js_sys::Function>().ok())
-                        .and_then(|f| f.call0(&wasm_bindgen::JsValue::NULL).ok())
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    let search = web_sys::window()
-                        .and_then(|w| w.location().search().ok())
-                        .unwrap_or_default();
-                    let force_extra = search.contains("extra=1");
-                    if !is_mobile || force_extra {
-                        // Stream the remaining Studio assets (extra fonts, water normals,
-                        // volumetric clouds, R15/R6 avatar rigs & animations, PlayerScripts,
-                        // sounds, UI textures) silently in the background once interactive.
-                        rustudio_core::studio_vfs::begin_bg_load();
-                        wasm_bindgen_futures::spawn_local(async move {
-                            let loaded_local = if !use_cdn_packs {
-                                match rustudio_core::studio_vfs::fetch_url_bytes("./studio-extra.pack.gz").await {
-                                    Ok(bytes) => match rustudio_core::studio_vfs::install_bundle(&bytes) {
+                }
+                if will_load_extra {
+                    // Stream the remaining Studio assets (extra fonts, water normals,
+                    // volumetric clouds, R15/R6 avatar rigs & animations, PlayerScripts,
+                    // sounds, UI textures) silently in the background once interactive.
+                    wasm_bindgen_futures::spawn_local(async move {
+                        let loaded_local = if !use_cdn_packs {
+                            match rustudio_core::studio_vfs::fetch_url_bytes("./studio-extra.pack.gz").await {
+                                Ok(bytes) => match rustudio_core::studio_vfs::install_bundle(&bytes) {
+                                    Ok(n) => {
+                                        log::info!("Loaded extra Studio assets in background ({n} files)");
+                                        true
+                                    }
+                                    Err(e) => {
+                                        log::warn!("Extra Studio asset unpack failed: {e}");
+                                        false
+                                    }
+                                },
+                                Err(e) => {
+                                    log::info!("Local studio-extra.pack.gz unavailable ({e}); falling back to Roblox CDN");
+                                    false
+                                }
+                            }
+                        } else {
+                            false
+                        };
+                        if !loaded_local {
+                            match rustudio_core::studio_vfs::cdn::load_extra_from_cdn().await {
+                                Ok(n) => log::info!("Loaded extra Studio assets from Roblox CDN ({n} files)"),
+                                Err(e) => log::warn!("Extra Studio CDN fetch failed: {e}"),
+                            }
+                        }
+                        rustudio_core::studio_vfs::end_bg_load();
+                    });
+                } else {
+                    log::info!("mobile_ctx: skipped 41MB studio-extra preload to stay under iOS Safari memory limit");
+                }
+                // Load Roblox's real CoreGui UI sprites + DataModelPatch.rbxm sequentially
+                // in the background on desktop so Play Mode runs the real latest Roblox Chrome
+                // Unibar, ExperienceChat, SettingsHub Pause Menu, PlayerList Leaderboard, and
+                // Backpack without overlapping their peak WASM allocations at boot.
+                // On mobile browsers, skip by default (decoding the 17 MB DataModelPatch.rbxm
+                // on Play stalls single-threaded mobile WASM for 30+ seconds and trips Android
+                // WebGPU device-lost / iOS Jetsam OOM kills; Rustudio's built-in CoreGui runs
+                // instantaneously instead). Pass `?core=1` on mobile to opt back in.
+                if will_load_core {
+                    wasm_bindgen_futures::spawn_local(async move {
+                        let loaded_local_ui = if !use_cdn_packs {
+                            match rustudio_core::studio_vfs::fetch_url_bytes("./studio-coreui.pack.gz").await {
+                                Ok(bytes) => {
+                                    let res = rustudio_core::studio_vfs::install_bundle(&bytes);
+                                    drop(bytes);
+                                    match res {
                                         Ok(n) => {
-                                            log::info!("Loaded extra Studio assets in background ({n} files)");
+                                            log::info!("Loaded CoreGui UI sprites ({n} files)");
                                             true
                                         }
                                         Err(e) => {
-                                            log::warn!("Extra Studio asset unpack failed: {e}");
+                                            log::warn!("CoreGui UI sprites unpack failed: {e}");
                                             false
                                         }
-                                    },
-                                    Err(e) => {
-                                        log::info!("Local studio-extra.pack.gz unavailable ({e}); falling back to Roblox CDN");
-                                        false
                                     }
                                 }
-                            } else {
-                                false
-                            };
-                            if !loaded_local {
-                                match rustudio_core::studio_vfs::cdn::load_extra_from_cdn().await {
-                                    Ok(n) => log::info!("Loaded extra Studio assets from Roblox CDN ({n} files)"),
-                                    Err(e) => log::warn!("Extra Studio CDN fetch failed: {e}"),
-                                }
+                                Err(_) => false,
                             }
-                            rustudio_core::studio_vfs::end_bg_load();
+                        } else {
+                            false
+                        };
+                        if !loaded_local_ui {
+                            match rustudio_core::studio_vfs::cdn::load_coreui_from_cdn().await {
+                                Ok(n) => log::info!("Loaded CoreGui UI sprites from Roblox CDN ({n} files)"),
+                                Err(e) => log::warn!("CoreGui UI sprites CDN fetch failed: {e}"),
+                            }
+                        }
+                        rustudio_core::studio_vfs::end_bg_load();
+                        let pre = web_sys::window().and_then(|w| {
+                            let p = js_sys::Reflect::get(&w, &"__rswCorePatch".into())
+                                .ok()
+                                .and_then(|v| v.dyn_into::<js_sys::Promise>().ok());
+                            if p.is_some() {
+                                let _ = js_sys::Reflect::delete_property(&w, &"__rswCorePatch".into());
+                            }
+                            p
                         });
-                    } else {
-                        log::info!("mobile_ctx: skipped 41MB studio-extra preload to stay under iOS Safari memory limit");
-                    }
-                    // Load Roblox's real CoreGui UI sprites + DataModelPatch.rbxm sequentially
-                    // in the background on desktop so Play Mode runs the real latest Roblox Chrome
-                    // Unibar, ExperienceChat, SettingsHub Pause Menu, PlayerList Leaderboard, and
-                    // Backpack without overlapping their peak WASM allocations at boot.
-                    // On mobile browsers, skip by default (decoding the 17 MB DataModelPatch.rbxm
-                    // on Play stalls single-threaded mobile WASM for 30+ seconds and trips Android
-                    // WebGPU device-lost / iOS Jetsam OOM kills; Rustudio's built-in CoreGui runs
-                    // instantaneously instead). Pass `?core=1` on mobile to opt back in.
-                    let force_core = search.contains("core=1");
-                    if (!is_mobile || force_core) && !search.contains("nocore=1") {
-                        rustudio_core::studio_vfs::begin_bg_load();
-                        wasm_bindgen_futures::spawn_local(async move {
-                            let loaded_local_ui = if !use_cdn_packs {
-                                match rustudio_core::studio_vfs::fetch_url_bytes("./studio-coreui.pack.gz").await {
-                                    Ok(bytes) => {
-                                        let res = rustudio_core::studio_vfs::install_bundle(&bytes);
-                                        drop(bytes);
-                                        match res {
-                                            Ok(n) => {
-                                                log::info!("Loaded CoreGui UI sprites ({n} files)");
-                                                true
-                                            }
-                                            Err(e) => {
-                                                log::warn!("CoreGui UI sprites unpack failed: {e}");
-                                                false
-                                            }
-                                        }
+                        let bytes_res = if !use_cdn_packs {
+                            if let Some(promise) = pre {
+                                match wasm_bindgen_futures::JsFuture::from(promise).await {
+                                    Ok(val) if !val.is_null() && !val.is_undefined() => {
+                                        let arr = js_sys::Uint8Array::new(&val);
+                                        let mut buf = vec![0u8; arr.length() as usize];
+                                        arr.copy_to(&mut buf);
+                                        Ok(buf)
                                     }
-                                    Err(_) => false,
+                                    _ => rustudio_core::studio_vfs::fetch_url_bytes("./DataModelPatch.rbxm").await,
                                 }
                             } else {
-                                false
-                            };
-                            if !loaded_local_ui {
-                                match rustudio_core::studio_vfs::cdn::load_coreui_from_cdn().await {
-                                    Ok(n) => log::info!("Loaded CoreGui UI sprites from Roblox CDN ({n} files)"),
-                                    Err(e) => log::warn!("CoreGui UI sprites CDN fetch failed: {e}"),
-                                }
+                                rustudio_core::studio_vfs::fetch_url_bytes("./DataModelPatch.rbxm").await
                             }
-                            rustudio_core::studio_vfs::end_bg_load();
-                            let pre = web_sys::window().and_then(|w| {
-                                let p = js_sys::Reflect::get(&w, &"__rswCorePatch".into())
-                                    .ok()
-                                    .and_then(|v| v.dyn_into::<js_sys::Promise>().ok());
-                                if p.is_some() {
-                                    let _ = js_sys::Reflect::delete_property(&w, &"__rswCorePatch".into());
-                                }
-                                p
-                            });
-                            let bytes_res = if !use_cdn_packs {
-                                if let Some(promise) = pre {
-                                    match wasm_bindgen_futures::JsFuture::from(promise).await {
-                                        Ok(val) if !val.is_null() && !val.is_undefined() => {
-                                            let arr = js_sys::Uint8Array::new(&val);
-                                            let mut buf = vec![0u8; arr.length() as usize];
-                                            arr.copy_to(&mut buf);
-                                            Ok(buf)
-                                        }
-                                        _ => rustudio_core::studio_vfs::fetch_url_bytes("./DataModelPatch.rbxm").await,
-                                    }
-                                } else {
-                                    rustudio_core::studio_vfs::fetch_url_bytes("./DataModelPatch.rbxm").await
-                                }
-                            } else {
-                                Err("static CDN mode".to_string())
-                            };
-                            let bytes_res = match bytes_res {
-                                Ok(bytes) => Ok(bytes),
-                                Err(_) => rustudio_core::studio_vfs::cdn::load_core_patch_from_cdn().await,
-                            };
-                            match bytes_res {
-                                Ok(bytes) => {
-                                    let mb = bytes.len() / (1024 * 1024);
-                                    rustudio_core::studio_vfs::set_core_patch(bytes);
-                                    log::info!("Loaded DataModelPatch.rbxm ({mb} MB) — real Roblox CoreScripts ready for Play");
-                                }
-                                Err(e) => log::warn!("DataModelPatch.rbxm fetch failed: {e}"),
+                        } else {
+                            Err("static CDN mode".to_string())
+                        };
+                        let bytes_res = match bytes_res {
+                            Ok(bytes) => Ok(bytes),
+                            Err(_) => rustudio_core::studio_vfs::cdn::load_core_patch_from_cdn().await,
+                        };
+                        match bytes_res {
+                            Ok(bytes) => {
+                                let mb = bytes.len() / (1024 * 1024);
+                                rustudio_core::studio_vfs::set_core_patch(bytes);
+                                log::info!("Loaded DataModelPatch.rbxm ({mb} MB) — real Roblox CoreScripts ready for Play");
                             }
-                        });
-                    } else if is_mobile {
-                        log::info!("mobile_ctx: skipped CoreGui DataModelPatch.rbxm on mobile (using lightweight built-in CoreGui; pass ?core=1 to opt in)");
-                    }
+                            Err(e) => log::warn!("DataModelPatch.rbxm fetch failed: {e}"),
+                        }
+                    });
+                } else if is_mobile {
+                    log::info!("mobile_ctx: skipped CoreGui DataModelPatch.rbxm on mobile (using lightweight built-in CoreGui; pass ?core=1 to opt in)");
                 }
-                Err(err) => {
+            }
+            Err(err) => {
+                if will_load_extra {
+                    rustudio_core::studio_vfs::end_bg_load();
+                }
+                if will_load_core {
+                    rustudio_core::studio_vfs::end_bg_load();
+                }
+                if let Some(loading) = document.get_element_by_id("loading_overlay") {
                     let probe = document
                         .create_element("canvas")
                         .ok()

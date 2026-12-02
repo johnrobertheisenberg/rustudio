@@ -273,16 +273,29 @@ impl Game {
             .as_ref()
             .and_then(|p| p.parent())
             .map(|p| p.to_path_buf());
+        if let Some(b) = rustudio_core::studio_vfs::read_uri(id) {
+            return Fetch::Ready(b);
+        }
+        if let Some(a) = rustudio_core::assets::asset_ref(id) {
+            return self.assets.fetch(a);
+        }
+        #[cfg(target_arch = "wasm32")]
+        if id.starts_with("rbxasset://") || id.starts_with("rbxlocaltheme://") {
+            if rustudio_core::studio_vfs::is_bg_loading() || !rustudio_core::studio_vfs::is_loaded() {
+                return Fetch::Pending;
+            }
+            if id.starts_with("rbxasset://sounds/") && rustudio_core::studio_vfs::ensure_sounds_loading() {
+                return Fetch::Pending;
+            }
+            return Fetch::Unavailable(format!("{id}: not in loaded web Studio bundle"));
+        }
         if let Some(path) = rustudio_core::assets::resolve(id, dir.as_deref()) {
             return match std::fs::read(&path) {
                 Ok(b) => Fetch::Ready(Arc::new(b)),
                 Err(e) => Fetch::Unavailable(format!("{}: {e}", path.display())),
             };
         }
-        match rustudio_core::assets::asset_ref(id) {
-            Some(a) => self.assets.fetch(a),
-            None => Fetch::Unavailable("no SoundId".into()),
-        }
+        Fetch::Unavailable("no SoundId".into())
     }
 
     /// Loads `SoundId` / `AudioContent` / `Asset` for a single touched `Sound`
@@ -774,6 +787,17 @@ impl Game {
             .filter(|p| p.playing && p.started)
             .map(|p| (p.r, p.track_key))
         {
+            if self.edit_audio.time_length(r) <= 0.0 {
+                let id = asset_id_of(&self.doc, r);
+                if !id.trim().is_empty() {
+                    if let Fetch::Ready(bytes) = self.edit_sound_bytes(&id) {
+                        if let Some(len) = Audio::length(&bytes) {
+                            self.edit_audio.lengths.insert(r, len);
+                            events.loaded.push((r, id, len));
+                        }
+                    }
+                }
+            }
             if let Some(pos) = self.edit_audio.audio.as_ref().filter(|a| a.is_playing(key)).map(|a| a.position(key)) {
                 if let Some(p) = self.edit_audio.preview.as_mut() {
                     p.pos = pos;

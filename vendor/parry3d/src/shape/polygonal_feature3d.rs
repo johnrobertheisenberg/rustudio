@@ -195,6 +195,30 @@ impl PolygonalFeature {
         }
     }
 
+    /// Unit normal of a 3- or 4-vertex polygonal feature.
+    ///
+    /// For a quad, `(v[2] - v[0]) × (v[3] - v[1])` equals the sum of the two
+    /// triangle normals `(v[0], v[1], v[2])` and `(v[0], v[2], v[3])`, keeping
+    /// the normal accurate even when three consecutive vertices are collinear.
+    /// Returns `None` if the feature is nearly collinear/degenerate so
+    /// floating-point noise is never normalized into a bogus plane normal.
+    #[cfg(feature = "alloc")]
+    #[inline]
+    fn face_normal(vertices: &[Vector; 4], num_vertices: usize) -> Option<Vector> {
+        let (a, b) = if num_vertices == 4 {
+            (vertices[2] - vertices[0], vertices[3] - vertices[1])
+        } else {
+            (vertices[2] - vertices[1], vertices[0] - vertices[1])
+        };
+        let raw = a.cross(b);
+        let len_sq = raw.length_squared();
+        let scale_sq = a.length_squared() * b.length_squared();
+        if scale_sq <= 1.0e-24 || len_sq <= 1.0e-8 * scale_sq {
+            return None;
+        }
+        Some(raw / len_sq.sqrt())
+    }
+
     #[cfg(feature = "alloc")]
     fn contacts_face_face<ManifoldData, ContactData: Default + Copy>(
         pos12: &Pose,
@@ -243,87 +267,86 @@ impl PolygonalFeature {
 
         // Also find all the vertices located inside of the other projected face.
         if face2.num_vertices > 2 {
-            let normal2_1 =
-                (vertices2_1[2] - vertices2_1[1]).cross(vertices2_1[0] - vertices2_1[1]);
-            let denom = normal2_1.dot(sep_axis1);
+            if let Some(normal2_1) = Self::face_normal(&vertices2_1, face2.num_vertices) {
+                let denom = normal2_1.dot(sep_axis1);
 
-            if !relative_eq!(denom, 0.0) {
-                let last_index2 = face2.num_vertices - 1;
+                if denom.abs() > 1.0e-3 {
+                    let last_index2 = face2.num_vertices - 1;
 
-                #[allow(clippy::needless_range_loop)] // Would make it much more verbose.
-                'point_loop1: for i in 0..face1.num_vertices {
-                    let p1 = projected_face1[i];
+                    #[allow(clippy::needless_range_loop)] // Would make it much more verbose.
+                    'point_loop1: for i in 0..face1.num_vertices {
+                        let p1 = projected_face1[i];
 
-                    let mut sign = (projected_face2[0] - projected_face2[last_index2])
-                        .perp_dot(p1 - projected_face2[last_index2]);
-                    for j in 0..last_index2 {
-                        let new_sign = (projected_face2[j + 1] - projected_face2[j])
-                            .perp_dot(p1 - projected_face2[j]);
+                        let mut sign = (projected_face2[0] - projected_face2[last_index2])
+                            .perp_dot(p1 - projected_face2[last_index2]);
+                        for j in 0..last_index2 {
+                            let new_sign = (projected_face2[j + 1] - projected_face2[j])
+                                .perp_dot(p1 - projected_face2[j]);
 
-                        if sign == 0.0 {
-                            sign = new_sign;
-                        } else if sign * new_sign < 0.0 {
-                            // The point lies outside.
-                            continue 'point_loop1;
+                            if sign == 0.0 {
+                                sign = new_sign;
+                            } else if sign * new_sign < 0.0 {
+                                // The point lies outside.
+                                continue 'point_loop1;
+                            }
                         }
+
+                        // All the perp had the same sign: the point is inside of the other shapes projection.
+                        // Output the contact.
+                        let dist = (vertices2_1[0] - face1.vertices[i]).dot(normal2_1) / denom;
+                        let local_p1 = face1.vertices[i];
+                        let local_p2_1 = face1.vertices[i] + dist * sep_axis1;
+
+                        manifold.points.push(TrackedContact::flipped(
+                            local_p1,
+                            pos12.inverse_transform_point(local_p2_1),
+                            face1.vids[i],
+                            face2.fid,
+                            dist,
+                            flipped,
+                        ));
                     }
-
-                    // All the perp had the same sign: the point is inside of the other shapes projection.
-                    // Output the contact.
-                    let dist = (vertices2_1[0] - face1.vertices[i]).dot(normal2_1) / denom;
-                    let local_p1 = face1.vertices[i];
-                    let local_p2_1 = face1.vertices[i] + dist * sep_axis1;
-
-                    manifold.points.push(TrackedContact::flipped(
-                        local_p1,
-                        pos12.inverse_transform_point(local_p2_1),
-                        face1.vids[i],
-                        face2.fid,
-                        dist,
-                        flipped,
-                    ));
                 }
             }
         }
 
         if face1.num_vertices > 2 {
-            let normal1 = (face1.vertices[2] - face1.vertices[1])
-                .cross(face1.vertices[0] - face1.vertices[1]);
+            if let Some(normal1) = Self::face_normal(&face1.vertices, face1.num_vertices) {
+                let denom = -normal1.dot(sep_axis1);
+                if denom.abs() > 1.0e-3 {
+                    let last_index1 = face1.num_vertices - 1;
+                    'point_loop2: for i in 0..face2.num_vertices {
+                        let p2 = projected_face2[i];
 
-            let denom = -normal1.dot(sep_axis1);
-            if !relative_eq!(denom, 0.0) {
-                let last_index1 = face1.num_vertices - 1;
-                'point_loop2: for i in 0..face2.num_vertices {
-                    let p2 = projected_face2[i];
+                        let mut sign = (projected_face1[0] - projected_face1[last_index1])
+                            .perp_dot(p2 - projected_face1[last_index1]);
+                        for j in 0..last_index1 {
+                            let new_sign = (projected_face1[j + 1] - projected_face1[j])
+                                .perp_dot(p2 - projected_face1[j]);
 
-                    let mut sign = (projected_face1[0] - projected_face1[last_index1])
-                        .perp_dot(p2 - projected_face1[last_index1]);
-                    for j in 0..last_index1 {
-                        let new_sign = (projected_face1[j + 1] - projected_face1[j])
-                            .perp_dot(p2 - projected_face1[j]);
-
-                        if sign == 0.0 {
-                            sign = new_sign;
-                        } else if sign * new_sign < 0.0 {
-                            // The point lies outside.
-                            continue 'point_loop2;
+                            if sign == 0.0 {
+                                sign = new_sign;
+                            } else if sign * new_sign < 0.0 {
+                                // The point lies outside.
+                                continue 'point_loop2;
+                            }
                         }
+
+                        // All the perp had the same sign: the point is inside of the other shapes projection.
+                        // Output the contact.
+                        let dist = (face1.vertices[0] - vertices2_1[i]).dot(normal1) / denom;
+                        let local_p2_1 = vertices2_1[i];
+                        let local_p1 = vertices2_1[i] - dist * sep_axis1;
+
+                        manifold.points.push(TrackedContact::flipped(
+                            local_p1,
+                            pos12.inverse_transform_point(local_p2_1),
+                            face1.fid,
+                            face2.vids[i],
+                            dist,
+                            flipped,
+                        ));
                     }
-
-                    // All the perp had the same sign: the point is inside of the other shapes projection.
-                    // Output the contact.
-                    let dist = (face1.vertices[0] - vertices2_1[i]).dot(normal1) / denom;
-                    let local_p2_1 = vertices2_1[i];
-                    let local_p1 = vertices2_1[i] - dist * sep_axis1;
-
-                    manifold.points.push(TrackedContact::flipped(
-                        local_p1,
-                        pos12.inverse_transform_point(local_p2_1),
-                        face1.fid,
-                        face2.vids[i],
-                        dist,
-                        flipped,
-                    ));
                 }
             }
         }

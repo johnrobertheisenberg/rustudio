@@ -11,17 +11,19 @@ use rbx_dom_weak::InstanceBuilder;
 use super::categories::Kind;
 use super::insert::{self, Home, Prepared, Ready, Target};
 use super::ui::ToolboxDrag;
-use super::{Ask, Msg};
+use super::Ask;
 use crate::app::Editor;
 
 impl Editor {
     /// Once a frame (panel shown or not): session, worker replies, inserts.
     pub fn toolbox_tick(&mut self, ctx: &egui::Context) {
-        let t0 = std::time::Instant::now();
+        let t0 = rustudio_core::time::Instant::now();
+        #[cfg(target_arch = "wasm32")]
+        self.toolbox.pool.set_ctx(ctx);
         // The account's client is locked by its own jobs (sign-in, avatar):
         // never wait for it here, and look at most twice a second.
         if self.toolbox.ui.session_checked.is_none_or(|t| t.elapsed().as_millis() > 500) {
-            self.toolbox.ui.session_checked = Some(std::time::Instant::now());
+            self.toolbox.ui.session_checked = Some(rustudio_core::time::Instant::now());
             if let Some(c) = self.game.account.shared_client() {
                 let got = c.try_lock().ok().map(|g| g.as_ref().map(|c| (c.session.downloader(), c.user_id())));
                 if let Some(s) = got {
@@ -53,19 +55,22 @@ impl Editor {
             }
         }
         // Plugin installs started here: done when the store isn't busy with them.
-        let installing: Vec<u64> = self.toolbox.ui.installing.iter().copied().collect();
-        for id in installing {
-            let cid = crate::plugin_store::cloud_id(id);
-            if self.plugin_store.busy.contains(&cid) {
-                continue;
-            }
-            self.toolbox.ui.installing.remove(&id);
-            let ok = self.plugin_store.store.get(&cid).is_some();
-            let err = self.plugin_store.errors.get(&cid).cloned();
-            self.toolbox.harness.insert(format!("install_{id}"), serde_json::json!({"ok": ok, "error": err}));
-            if ok {
-                self.toolbox.owned.insert(id, true);
-                self.info(format!("Installed plugin {id}"));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let installing: Vec<u64> = self.toolbox.ui.installing.iter().copied().collect();
+            for id in installing {
+                let cid = crate::plugin_store::cloud_id(id);
+                if self.plugin_store.busy.contains(&cid) {
+                    continue;
+                }
+                self.toolbox.ui.installing.remove(&id);
+                let ok = self.plugin_store.store.get(&cid).is_some();
+                let err = self.plugin_store.errors.get(&cid).cloned();
+                self.toolbox.harness.insert(format!("install_{id}"), serde_json::json!({"ok": ok, "error": err}));
+                if ok {
+                    self.toolbox.owned.insert(id, true);
+                    self.info(format!("Installed plugin {id}"));
+                }
             }
         }
         for (err, line) in std::mem::take(&mut self.toolbox.log) {
@@ -108,18 +113,31 @@ impl Editor {
     }
 
     fn toolbox_ready(&mut self, ready: Ready) {
+        // Download & decode are complete: clear the progress row immediately so
+        // waiting on (or replacing) a confirmation dialog never leaks a stuck row.
+        self.toolbox.inserts.retain(|j| j.job != ready.job);
         // Questions first (Studio's dialogs), then the insert.
         if let Prepared::Model { scripts, .. } = &ready.prepared {
             let mine = ready.asset.creator.id != 0 && ready.asset.creator.id == self.toolbox.user_id && ready.asset.creator.kind != 2;
             if *scripts > 0 && !mine && std::env::var_os("RUSTUDIO_TOOLBOX_NO_SCRIPT_PROMPT").is_none() {
                 let count = *scripts;
-                self.toolbox.ask = Some(Ask::Scripts { ready, count });
+                if let Some(Ask::Scripts { ready: prev, .. } | Ask::ToolHome { ready: prev }) =
+                    self.toolbox.ask.replace(Ask::Scripts { ready, count })
+                {
+                    self.toolbox.inserts.retain(|j| j.job != prev.job);
+                    self.toolbox.pending_drop_targets.remove(&prev.job);
+                }
                 return;
             }
             if let Prepared::Model { dom, .. } = &ready.prepared {
                 let tool = dom.root().children().iter().any(|r| dom.get_by_ref(*r).is_some_and(|i| insert::home_of(i.class.as_str(), &ready.asset.sub_types) == Home::AskToolHome));
                 if tool && !matches!(ready.target, Target::Parent(_)) {
-                    self.toolbox.ask = Some(Ask::ToolHome { ready });
+                    if let Some(Ask::Scripts { ready: prev, .. } | Ask::ToolHome { ready: prev }) =
+                        self.toolbox.ask.replace(Ask::ToolHome { ready })
+                    {
+                        self.toolbox.inserts.retain(|j| j.job != prev.job);
+                        self.toolbox.pending_drop_targets.remove(&prev.job);
+                    }
                     return;
                 }
             }
@@ -134,6 +152,7 @@ impl Editor {
             Ask::Scripts { ready, .. } => {
                 if !insert_it {
                     self.toolbox.inserts.retain(|j| j.job != ready.job);
+                    self.toolbox.pending_drop_targets.remove(&ready.job);
                     self.toolbox.harness.insert(format!("insert_{}", ready.asset.id), serde_json::json!({"ok": false, "error": "cancelled"}));
                     return;
                 }
@@ -147,6 +166,7 @@ impl Editor {
             Ask::ToolHome { ready } => {
                 if !insert_it {
                     self.toolbox.inserts.retain(|j| j.job != ready.job);
+                    self.toolbox.pending_drop_targets.remove(&ready.job);
                     return;
                 }
                 let home = if starter_pack { self.game.doc.find_child(self.game.doc.dom.root_ref(), "StarterPack") } else { None };
@@ -154,11 +174,19 @@ impl Editor {
             }
             Ask::GetPlugin { asset } => {
                 if insert_it {
-                    let client = self.game.account.shared_client();
-                    self.plugin_store.install(client, asset.id);
-                    self.toolbox.note_recent(asset.id, asset.type_id);
-                    self.toolbox.ui.installing.insert(asset.id);
-                    self.info(format!("Installing plugin {} \"{}\"…", asset.id, asset.name));
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        let client = self.game.account.shared_client();
+                        self.plugin_store.install(client, asset.id);
+                        self.toolbox.note_recent(asset.id, asset.type_id);
+                        self.toolbox.ui.installing.insert(asset.id);
+                        self.info(format!("Installing plugin {} \"{}\"…", asset.id, asset.name));
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        let _ = asset;
+                        self.warn("Plugins can only be installed in the desktop app.");
+                    }
                 }
             }
             Ask::Paid { asset } => {
@@ -349,18 +377,13 @@ impl Editor {
             if d.builtin {
                 self.toolbox.harness.insert(format!("drag_builtin_{id}"), serde_json::json!(inserted.len()));
             } else {
+                #[cfg(not(target_arch = "wasm32"))]
                 self.plugin_mouse_drag_enter(inserted.clone());
                 self.toolbox.harness.insert(format!("drag_enter_{id}"), serde_json::json!(inserted.len()));
             }
         }
         // Studio counts the insert (and Roblox's Recent list follows it).
-        let m = super::api::insert_tracking_request(id);
-        if !self.toolbox.dry_run {
-            self.toolbox.pool.run(move |h| {
-                let _ = h.post(&m.url, "application/json", b"");
-                None::<Msg>
-            });
-        }
+        self.toolbox.track_insert(id);
         let names: Vec<serde_json::Value> = inserted
             .iter()
             .filter_map(|r| self.game.doc.dom.get_by_ref(*r).map(|i| serde_json::json!({"class": i.class.as_str(), "name": i.name, "parent": self.game.doc.dom.get_by_ref(i.parent()).map(|p| p.class.to_string()).unwrap_or_default()})))
@@ -387,24 +410,33 @@ impl Editor {
 
     /// Install: owned → install now; free and not owned → Studio's "Get" dialog.
     pub fn toolbox_install_plugin(&mut self, asset: super::model::Asset) {
-        if !self.toolbox.signed_in {
-            self.warn("Sign in to install plugins.");
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = asset;
+            self.warn("Plugins can only be installed in the desktop app.");
             return;
         }
-        let owned = self.toolbox.owned.get(&asset.id).copied().unwrap_or(false);
-        if !owned && !asset.price.is_free() && asset.price != super::model::Price::Unknown {
-            self.toolbox.ask = Some(Ask::Paid { asset });
-            return;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if !self.toolbox.signed_in {
+                self.warn("Sign in to install plugins.");
+                return;
+            }
+            let owned = self.toolbox.owned.get(&asset.id).copied().unwrap_or(false);
+            if !owned && !asset.price.is_free() && asset.price != super::model::Price::Unknown {
+                self.toolbox.ask = Some(Ask::Paid { asset });
+                return;
+            }
+            if !owned {
+                self.toolbox.ask = Some(Ask::GetPlugin { asset });
+                return;
+            }
+            let client = self.game.account.shared_client();
+            self.plugin_store.install(client, asset.id);
+            self.toolbox.ui.installing.insert(asset.id);
+            self.toolbox.note_recent(asset.id, asset.type_id);
+            self.info(format!("Installing plugin {} \"{}\"…", asset.id, asset.name));
         }
-        if !owned {
-            self.toolbox.ask = Some(Ask::GetPlugin { asset });
-            return;
-        }
-        let client = self.game.account.shared_client();
-        self.plugin_store.install(client, asset.id);
-        self.toolbox.ui.installing.insert(asset.id);
-        self.toolbox.note_recent(asset.id, asset.type_id);
-        self.info(format!("Installing plugin {} \"{}\"…", asset.id, asset.name));
     }
 
     /// Insert button / click on a card / deep link.
@@ -467,7 +499,7 @@ impl Editor {
             // at most `secs` of wall time.
             if self.toolbox.ask.is_none() {
                 let at = self.harness.run.unheld_now();
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs_f32(secs.max(0.0));
+                let deadline = rustudio_core::time::Instant::now() + std::time::Duration::from_secs_f32(secs.max(0.0));
                 self.toolbox.ui.await_ask = Some((at, self.harness.run.held, deadline, secs));
             } else {
                 self.toolbox_awaited(0.0);
@@ -716,7 +748,7 @@ impl Editor {
                 self.toolbox.ui.await_ask = None;
                 self.harness.run.held = before + waited;
                 self.toolbox_awaited(waited);
-            } else if std::time::Instant::now() >= deadline {
+            } else if rustudio_core::time::Instant::now() >= deadline {
                 self.toolbox.ui.await_ask = None;
                 self.harness.run.held = before + waited;
                 let why = format!("await-ask: no prompt within {secs} s (wall clock)");

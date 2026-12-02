@@ -60,7 +60,7 @@ pub struct UiState {
     /// it, the wall-clock deadline). Downloads take wall time while
     /// --fixed-dt frames run as fast as they can, so a dialog that follows
     /// a download has no fixed harness time.
-    pub await_ask: Option<(f32, f32, std::time::Instant, f32)>,
+    pub await_ask: Option<(f32, f32, rustudio_core::time::Instant, f32)>,
     /// Harness: `toolbox:suggest-pick:<n>` waiting for the autocomplete
     /// reply to the text typed (the action that came before it).
     pub pick_waiting: Option<usize>,
@@ -76,7 +76,7 @@ pub struct UiState {
     pub action_seq: u64,
     pub drawn_seq: u64,
     pub layout_waiting: Vec<String>,
-    pub session_checked: Option<std::time::Instant>,
+    pub session_checked: Option<rustudio_core::time::Instant>,
     /// Cards / rows drawn this frame (asset id, rect) and the open dialog's
     /// buttons (label, rect): where the harness's `ptr:` actions point.
     pub card_rects: Vec<(u64, Rect)>,
@@ -112,6 +112,12 @@ pub fn lane_cards(w: f32) -> (usize, f32) {
 }
 
 pub fn open_url(url: &str) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        if let Some(w) = web_sys::window() {
+            let _ = w.open_with_url_and_target(url, "_blank");
+        }
+    }
     #[cfg(target_os = "windows")]
     let _ = std::process::Command::new("cmd").args(["/C", "start", "", url]).spawn();
     #[cfg(target_os = "macos")]
@@ -222,7 +228,7 @@ enum Cmd {
 impl Editor {
     /// The Toolbox panel.
     pub fn toolbox_ui(&mut self, ui: &mut egui::Ui) {
-        let t0 = std::time::Instant::now();
+        let t0 = rustudio_core::time::Instant::now();
         let mut cmds: Vec<Cmd> = Vec::new();
         self.toolbox.ui.drawn_seq = self.toolbox.ui.action_seq;
         self.toolbox.ui.layout.width = ui.available_width();
@@ -285,7 +291,12 @@ impl Editor {
                 tb.mutate(super::api::favorite_request(uid, id, on), "save");
             }
             Cmd::Copy(t) => ctx.copy_text(t),
-            Cmd::Url(u) => open_url(&u),
+            Cmd::Url(u) => {
+                #[cfg(target_arch = "wasm32")]
+                ctx.open_url(egui::OpenUrl::new_tab(&u));
+                #[cfg(not(target_arch = "wasm32"))]
+                open_url(&u);
+            }
             Cmd::Answer(a, b) => self.toolbox_answer(a, b),
             Cmd::CancelInsert(j) => tb.cancel_insert(j),
         }
@@ -1117,12 +1128,7 @@ impl Editor {
         let kind = Kind::from_asset_type(a.type_id).unwrap_or(Kind::Model);
         let three_d = matches!(kind, Kind::Model | Kind::MeshPart | Kind::Package) && a.type_id != 0;
         if three_d && self.toolbox.preview.wants(id) {
-            self.toolbox.preview.start(id);
-            self.toolbox.pool.run(move |h| {
-                let r = super::insert::download(h, id, &|| false)
-                    .and_then(|b| rustudio_core::doc::Document::decode(&b).map_err(super::api::Failure::Other));
-                Some(super::Msg::PreviewModel { id, result: r })
-            });
+            self.toolbox.load_preview(id);
         }
         let footer_h = 44.0;
         let avail = ui.available_rect_before_wrap();
@@ -1317,15 +1323,23 @@ impl Editor {
     /// Insert / Install / Installed / Get / Buy, as the account stands.
     fn main_button(&self, a: &Asset, kind: Kind) -> (String, bool) {
         if kind == Kind::Plugin {
-            let installed = self.plugin_store.store.get(&crate::plugin_store::cloud_id(a.id)).is_some();
-            if self.plugin_store.busy.contains(&crate::plugin_store::cloud_id(a.id)) {
-                return ("Installing…".into(), false);
+            #[cfg(target_arch = "wasm32")]
+            {
+                let _ = a;
+                return ("Desktop Only".into(), false);
             }
-            if installed {
-                return ("Installed".into(), false);
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let installed = self.plugin_store.store.get(&crate::plugin_store::cloud_id(a.id)).is_some();
+                if self.plugin_store.busy.contains(&crate::plugin_store::cloud_id(a.id)) {
+                    return ("Installing…".into(), false);
+                }
+                if installed {
+                    return ("Installed".into(), false);
+                }
+                let owned = self.toolbox.owned.get(&a.id).copied().unwrap_or(false);
+                return (if owned || !a.price.is_free() && a.price != Price::Unknown { if owned { "Install".into() } else { format!("Buy {}", a.price.label(false)) } } else { "Get".into() }, true);
             }
-            let owned = self.toolbox.owned.get(&a.id).copied().unwrap_or(false);
-            return (if owned || !a.price.is_free() && a.price != Price::Unknown { if owned { "Install".into() } else { format!("Buy {}", a.price.label(false)) } } else { "Get".into() }, true);
         }
         if let Price::Cents(_) = a.price {
             if !self.toolbox.owned.get(&a.id).copied().unwrap_or(false) {

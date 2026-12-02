@@ -26,7 +26,10 @@ use glam::Vec3;
 use rbx_dom_weak::types::{Ref, Variant, Vector3};
 use rbx_dom_weak::WeakDom;
 
+#[cfg(not(target_arch = "wasm32"))]
 use super::api::{self, Failure, Http};
+#[cfg(target_arch = "wasm32")]
+use super::api::{self, Failure, WebHttp};
 use super::categories::Kind;
 use super::model::Asset;
 use rustudio_core::math::Xform;
@@ -107,6 +110,7 @@ pub const STAGES: [&str; 4] = ["Getting details…", "Downloading…", "Reading 
 
 /// The asset file over the session (asset delivery v2 with the place's
 /// context, then the CDN location without the cookie).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn download(h: &dyn Http, id: u64, cancel: &dyn Fn() -> bool) -> Result<Vec<u8>, Failure> {
     let v = api::get_json(h, &format!("https://assetdelivery.roblox.com/v2/assetId/{id}"), cancel);
     let v = match v {
@@ -131,6 +135,7 @@ pub fn download(h: &dyn Http, id: u64, cancel: &dyn Fn() -> bool) -> Result<Vec<
 }
 
 /// Worker side: details (if missing), the file, the decoded model.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn prepare(h: &dyn Http, job: u64, mut asset: Asset, target: Target, cancel: &dyn Fn() -> bool, stage: &dyn Fn(usize)) -> Result<Ready, Failure> {
     stage(0);
     if asset.type_id == 0 || asset.name.is_empty() {
@@ -163,6 +168,77 @@ pub fn prepare(h: &dyn Http, job: u64, mut asset: Asset, target: Target, cancel:
                 return Err(Failure::Cancelled);
             }
             stage(2);
+            let dom = rustudio_core::doc::Document::decode(&bytes).map_err(|e| Failure::Other(format!("The asset file can't be read: {e}")))?;
+            let scripts = dom
+                .descendants()
+                .filter(|i| matches!(i.class.as_str(), "Script" | "LocalScript" | "ModuleScript"))
+                .count();
+            Prepared::Model { dom, scripts }
+        }
+    };
+    Ok(Ready { job, asset, kind, target, prepared })
+}
+
+/// Browser (`wasm32`) async asset download over `/__rbx/`.
+#[cfg(target_arch = "wasm32")]
+pub async fn download_async(
+    h: &WebHttp,
+    id: u64,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<Vec<u8>, Failure> {
+    let v = api::get_json_async(h, &format!("https://assetdelivery.roblox.com/v2/assetId/{id}"), cancel).await;
+    let v = match v {
+        Ok(v) => v,
+        Err(Failure::Forbidden(_)) => {
+            return Err(Failure::Forbidden("You don't have permission to use this asset. It may be private or not shared with you.".into()))
+        }
+        Err(e) => return Err(e),
+    };
+    let Some(loc) = v.pointer("/locations/0/location").and_then(|l| l.as_str()) else {
+        let msg = v.pointer("/errors/0/message").and_then(|m| m.as_str()).unwrap_or("").to_string();
+        let code = v.pointer("/errors/0/code").and_then(|c| c.as_u64()).unwrap_or(0);
+        return Err(match code {
+            403 => Failure::Forbidden(if msg.is_empty() { String::new() } else { msg }),
+            404 => Failure::NotFound,
+            _ if msg.to_ascii_lowercase().contains("moderat") => Failure::Moderated,
+            _ if msg.is_empty() => Failure::Other("Roblox gave no download for this asset.".into()),
+            _ => Failure::Other(msg),
+        });
+    };
+    api::get_bytes_async(h, loc, false, cancel).await
+}
+
+/// Browser (`wasm32`) async insert preparation.
+#[cfg(target_arch = "wasm32")]
+pub async fn prepare_async(
+    h: &WebHttp,
+    job: u64,
+    mut asset: Asset,
+    target: Target,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    stage: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) -> Result<Ready, Failure> {
+    use std::sync::atomic::Ordering;
+    stage.store(0, Ordering::Relaxed);
+    if asset.type_id == 0 || asset.name.is_empty() {
+        if let Some(d) = api::fetch_details_async(h, &[asset.id], &cancel).await?.into_iter().next() {
+            asset.merge(&d);
+        }
+    }
+    let kind = Kind::from_asset_type(asset.type_id).unwrap_or(Kind::Model);
+    let kind = if kind == Kind::Model && asset.sub_types.iter().any(|s| s == "Package") { Kind::Package } else { kind };
+    let prepared = match kind {
+        Kind::Audio => Prepared::Sound,
+        Kind::Video => Prepared::Video,
+        Kind::Font => Prepared::Font,
+        Kind::Plugin => Prepared::Plugin,
+        _ => {
+            stage.store(1, Ordering::Relaxed);
+            let bytes = download_async(h, asset.id, &cancel).await?;
+            if cancel.load(Ordering::Relaxed) {
+                return Err(Failure::Cancelled);
+            }
+            stage.store(2, Ordering::Relaxed);
             let dom = rustudio_core::doc::Document::decode(&bytes).map_err(|e| Failure::Other(format!("The asset file can't be read: {e}")))?;
             let scripts = dom
                 .descendants()

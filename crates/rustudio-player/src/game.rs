@@ -123,11 +123,12 @@ pub struct Game {
     /// Bumped whenever a downloaded asset arrives (parts waiting on one are redone).
     pub asset_gen: u64,
     pub draws_asset_gen: u64,
-    /// matpack::generation(), wrap::generation() and
-    /// skin::base_generation() last seen.
+    /// matpack::generation(), wrap::generation(), skin::base_generation(),
+    /// and studio_vfs::generation() last seen.
     pub material_gen: u64,
     pub wrap_gen: u64,
     pub skin_gen: u64,
+    pub vfs_gen: u64,
     /// Uploaded layered-clothing pieces: (fitting, piece) → (mesh, centre, extent).
     pub wrap_meshes: HashMap<(usize, usize), (u32, glam::Vec3, glam::Vec3)>,
     /// Fitting failures already reported.
@@ -383,6 +384,7 @@ impl Game {
             material_gen: 0,
             wrap_gen: 0,
             skin_gen: 0,
+            vfs_gen: 0,
             wrap_meshes: HashMap::new(),
             wrap_warned: Default::default(),
             terrain_tris: 0,
@@ -642,6 +644,15 @@ impl Game {
         let wrap_gen = rustudio_render::wrap::generation();
         if wrap_gen != self.wrap_gen {
             self.wrap_gen = wrap_gen;
+            self.asset_gen += 1;
+        }
+        // Web Studio background packs (`studio-extra`, `studio-coreui`, CDN zips)
+        // stream files into the in-memory VFS after frame 1.
+        let vfs_gen = rustudio_core::studio_vfs::generation();
+        if vfs_gen != self.vfs_gen {
+            self.vfs_gen = vfs_gen;
+            self.meshes.retry_local();
+            self.textures.retry_local();
             self.asset_gen += 1;
         }
         for msg in std::mem::take(&mut self.assets.messages) {

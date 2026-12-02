@@ -39,6 +39,7 @@ pub enum SavedTab {
     Toolbox,
     AssetManager,
     FileSync,
+    Assistant,
     Profiler,
 }
 
@@ -55,6 +56,7 @@ impl SavedTab {
             Tab::Toolbox => SavedTab::Toolbox,
             Tab::AssetManager => SavedTab::AssetManager,
             Tab::FileSync => SavedTab::FileSync,
+            Tab::Assistant => SavedTab::Assistant,
             Tab::Profiler => SavedTab::Profiler,
             // (the Controller Emulator starts closed: the controller is off)
             Tab::Script(_) | Tab::Plugin(_) | Tab::ControllerEmulator => return None,
@@ -76,6 +78,7 @@ impl SavedTab {
             SavedTab::Toolbox => Tab::Toolbox,
             SavedTab::AssetManager => Tab::AssetManager,
             SavedTab::FileSync => Tab::FileSync,
+            SavedTab::Assistant => Tab::Assistant,
             SavedTab::Profiler => Tab::Profiler,
         })
     }

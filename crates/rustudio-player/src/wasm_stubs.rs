@@ -7,30 +7,6 @@ use crate::game::Game;
 
 pub mod asset_report {}
 
-pub mod edit_audio {
-    use rbx_dom_weak::types::Ref;
-
-    #[derive(Default)]
-    pub struct EditAudio;
-
-    impl EditAudio {
-        pub fn reset(&mut self) {}
-        pub fn has_active(&self) -> bool {
-            false
-        }
-        pub fn preview_state(&self, _r: Ref) -> (bool, f64, f64) {
-            (false, 0.0, 0.0)
-        }
-        pub fn set_muted(&mut self, _muted: bool) {}
-        pub fn stop_all(&mut self) {}
-        pub fn stop_playback(&mut self) {}
-        pub fn toggle(&mut self, _r: Ref, _uri: &str) {}
-        pub fn is_playing(&self, _r: Ref) -> bool {
-            false
-        }
-    }
-}
-
 pub mod gamepad {
     use glam::{Vec2, Vec3};
 
@@ -234,6 +210,10 @@ pub mod run_harness {
     }
 
     impl RunHarness {
+        pub fn unheld_now(&self) -> f32 {
+            rustudio_core::sim_clock::since(self.started).as_secs_f32()
+        }
+
         pub fn bench_frame(&mut self, _game: &mut crate::game::Game, _ctx: &egui::Context, _work_ms: f32, _dt: f32) -> bool {
             false
         }
@@ -276,12 +256,4 @@ pub mod run_harness {
             }
         }
     }
-}
-
-impl Game {
-    pub fn edit_audio_preview_toggle(&mut self, _r: rbx_dom_weak::types::Ref) -> bool {
-        false
-    }
-
-    pub fn edit_audio_preview_seek(&mut self, _r: rbx_dom_weak::types::Ref, _pos: f64) {}
 }

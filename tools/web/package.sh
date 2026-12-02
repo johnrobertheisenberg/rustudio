@@ -35,6 +35,7 @@ rsync -a \
 cp "$ROOT/scripts/serve-web.mjs" "$PKG/scripts/"
 cp "$ROOT/scripts/tc-udp-relay.mjs" "$PKG/scripts/"
 cp "$ROOT/scripts/mcp-relay.mjs" "$PKG/scripts/"
+cp "$ROOT/scripts/rbx-ws-relay.mjs" "$PKG/scripts/"
 cp "$ROOT/scripts/build-web-bundle.py" "$PKG/scripts/"
 cp "$ROOT/LICENSE" "$PKG/LICENSE"
 
@@ -87,6 +88,7 @@ EOF
 node --check "$PKG/scripts/serve-web.mjs"
 node --check "$PKG/scripts/tc-udp-relay.mjs"
 node --check "$PKG/scripts/mcp-relay.mjs"
+node --check "$PKG/scripts/rbx-ws-relay.mjs"
 python3 -B -m py_compile "$PKG/scripts/build-web-bundle.py"
 rm -rf "$PKG/scripts/__pycache__"
 

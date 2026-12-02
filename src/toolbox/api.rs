@@ -56,6 +56,7 @@ impl Failure {
 
 /// The transport: GET bytes / POST text. The session, anonymous, or a
 /// test's recorded replies.
+#[cfg(not(target_arch = "wasm32"))]
 pub trait Http: Send + Sync {
     fn get(&self, url: &str, cookie: bool) -> Result<(u16, Vec<u8>), String>;
     fn post(&self, url: &str, content_type: &str, body: &[u8]) -> Result<(u16, String), String>;
@@ -72,8 +73,10 @@ pub trait Http: Send + Sync {
 }
 
 /// The signed-in session (a copy that doesn't hold the account lock).
+#[cfg(not(target_arch = "wasm32"))]
 pub struct SessionHttp(pub rustudio_account::session::Session);
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Http for SessionHttp {
     fn get(&self, url: &str, cookie: bool) -> Result<(u16, Vec<u8>), String> {
         self.0.fetch_bytes(url, cookie).map_err(|e| e.0)
@@ -94,8 +97,10 @@ impl Http for SessionHttp {
 
 /// The network down (signed in, every call fails as offline):
 /// `RUSTUDIO_TOOLBOX_OFFLINE=1` for the error / retry states.
+#[cfg(not(target_arch = "wasm32"))]
 pub struct OfflineHttp(pub u64);
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Http for OfflineHttp {
     fn get(&self, _url: &str, _cookie: bool) -> Result<(u16, Vec<u8>), String> {
         Err("network unreachable".into())
@@ -112,8 +117,10 @@ impl Http for OfflineHttp {
 }
 
 /// Signed out: only public calls (thumbnails, CDN).
+#[cfg(not(target_arch = "wasm32"))]
 pub struct AnonHttp;
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Http for AnonHttp {
     fn get(&self, url: &str, _cookie: bool) -> Result<(u16, Vec<u8>), String> {
         anon_get(url)
@@ -130,6 +137,7 @@ impl Http for AnonHttp {
 }
 
 /// A GET without the session (thumbnails CDN, signed-out browsing).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn anon_get(url: &str) -> Result<(u16, Vec<u8>), String> {
     use std::io::Read;
     let a = rustudio_account::api::agent();
@@ -150,6 +158,7 @@ pub fn anon_get(url: &str) -> Result<(u16, Vec<u8>), String> {
 pub const BACKOFF: [f32; 4] = [1.0, 2.0, 4.0, 8.0];
 
 /// GET with retries on 429 and transient 5xx; `cancel` is polled between tries.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn get_bytes(h: &dyn Http, url: &str, cookie: bool, cancel: &dyn Fn() -> bool) -> Result<Vec<u8>, Failure> {
     let mut tries = 0;
     loop {
@@ -169,8 +178,100 @@ pub fn get_bytes(h: &dyn Http, url: &str, cookie: bool, cancel: &dyn Fn() -> boo
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn get_json(h: &dyn Http, url: &str, cancel: &dyn Fn() -> bool) -> Result<Value, Failure> {
     let b = get_bytes(h, url, true, cancel)?;
+    serde_json::from_slice(&b).map_err(|e| Failure::Other(format!("Unexpected reply ({e})")))
+}
+
+/// Browser (`wasm32`) async HTTP transport over `/__rbx/<host>/<path>`.
+#[cfg(target_arch = "wasm32")]
+#[derive(Clone, Default)]
+pub struct WebHttp {
+    session: Option<rustudio_account::session::Session>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl WebHttp {
+    pub fn anon() -> Self {
+        Self { session: None }
+    }
+
+    pub fn from_session(s: rustudio_account::session::Session) -> Self {
+        Self { session: Some(s) }
+    }
+
+    pub fn user_id(&self) -> u64 {
+        self.session.as_ref().map(|s| s.profile.id).unwrap_or(0)
+    }
+
+    pub fn signed_in(&self) -> bool {
+        self.session.is_some()
+    }
+
+    pub async fn get(&self, url: &str, cookie: bool) -> Result<(u16, Vec<u8>), String> {
+        if let Some(s) = &self.session {
+            s.fetch_bytes_async(url, cookie).await.map_err(|e| e.0)
+        } else {
+            let r = rustudio_account::web::web_http::rbx_fetch("GET", url, None, None, None, None)
+                .await
+                .map_err(|e| e.0)?;
+            let mut b = r.bytes;
+            if b.starts_with(&[0x1f, 0x8b]) {
+                use std::io::Read;
+                let mut out = Vec::new();
+                flate2::read::GzDecoder::new(&b[..]).read_to_end(&mut out).map_err(|e| e.to_string())?;
+                b = out;
+            }
+            Ok((r.status, b))
+        }
+    }
+
+    pub async fn post(&self, url: &str, ct: &str, body: &[u8]) -> Result<(u16, String), String> {
+        self.send("POST", url, ct, body).await
+    }
+
+    pub async fn send(&self, method: &str, url: &str, ct: &str, body: &[u8]) -> Result<(u16, String), String> {
+        let Some(s) = &self.session else {
+            return Ok((401, String::new()));
+        };
+        s.send_csrf_async(method, url, ct, body).await.map_err(|e| e.0)
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub async fn get_bytes_async(
+    h: &WebHttp,
+    url: &str,
+    cookie: bool,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<Vec<u8>, Failure> {
+    use std::sync::atomic::Ordering;
+    let mut tries = 0;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Failure::Cancelled);
+        }
+        let (st, body) = h.get(url, cookie).await.map_err(Failure::Offline)?;
+        if (st == 429 || st == 503 || st == 502) && tries < BACKOFF.len() {
+            rustudio_account::web::web_http::sleep_ms((BACKOFF[tries] * 1000.0) as u32).await;
+            tries += 1;
+            continue;
+        }
+        if (200..300).contains(&st) {
+            return Ok(body);
+        }
+        return Err(Failure::from_status(st, &String::from_utf8_lossy(&body)));
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub async fn get_json_async(
+    h: &WebHttp,
+    url: &str,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<Value, Failure> {
+    let b = get_bytes_async(h, url, true, cancel).await?;
     serde_json::from_slice(&b).map_err(|e| Failure::Other(format!("Unexpected reply ({e})")))
 }
 
@@ -392,6 +493,7 @@ pub const GROUPS_URL: &str = "https://apis.roblox.com/creator-home-api/v1/groups
 
 /// One page: the list call, then items/details for the rows that came
 /// without details (v1 routes), keeping the list's order.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn fetch_page(h: &dyn Http, r: &ListReq, cursor: Option<&str>, cancel: &dyn Fn() -> bool) -> Result<Page, Failure> {
     if !h.signed_in() {
         return Err(Failure::SignedOut);
@@ -424,6 +526,7 @@ pub fn fetch_page(h: &dyn Http, r: &ListReq, cursor: Option<&str>, cancel: &dyn 
 
 /// items/details in chunks of 30. Missing ids (removed / private assets)
 /// simply aren't in the reply.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn fetch_details(h: &dyn Http, ids: &[u64], cancel: &dyn Fn() -> bool) -> Result<Vec<Asset>, Failure> {
     let mut out = Vec::new();
     for chunk in ids.chunks(DETAILS_CHUNK) {
@@ -442,6 +545,7 @@ pub fn fetch_details(h: &dyn Http, ids: &[u64], cancel: &dyn Fn() -> bool) -> Re
     Ok(out)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn fetch_suggestions(h: &dyn Http, kind: Kind, prefix: &str) -> Vec<String> {
     if prefix.trim().is_empty() || !h.signed_in() {
         return Vec::new();
@@ -449,24 +553,128 @@ pub fn fetch_suggestions(h: &dyn Http, kind: Kind, prefix: &str) -> Vec<String> 
     get_json(h, &autocomplete_url(kind, prefix.trim(), 8), &|| false).map(|v| model::parse_autocomplete(&v)).unwrap_or_default()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn fetch_groups(h: &dyn Http) -> Result<Vec<(u64, String)>, Failure> {
     Ok(model::parse_groups(&get_json(h, GROUPS_URL, &|| false)?))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn owns(h: &dyn Http, asset_id: u64) -> Result<bool, Failure> {
     let url = format!("https://inventory.roblox.com/v1/users/{}/items/Asset/{asset_id}/is-owned", h.user_id());
     let b = get_bytes(h, &url, true, &|| false)?;
     Ok(String::from_utf8_lossy(&b).trim() == "true")
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn favorite_count(h: &dyn Http, asset_id: u64) -> Option<u64> {
     let b = get_bytes(h, &format!("https://catalog.roblox.com/v1/favorites/assets/{asset_id}/count"), true, &|| false).ok()?;
     String::from_utf8_lossy(&b).trim().parse().ok()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn is_favorited(h: &dyn Http, asset_id: u64) -> Option<bool> {
     let url = format!("https://catalog.roblox.com/v1/favorites/users/{}/assets/{asset_id}/favorite", h.user_id());
     let b = get_bytes(h, &url, true, &|| false).ok()?;
+    let t = String::from_utf8_lossy(&b);
+    Some(t.trim() != "null" && !t.trim().is_empty())
+}
+
+#[cfg(target_arch = "wasm32")]
+pub async fn fetch_page_async(
+    h: &WebHttp,
+    r: &ListReq,
+    cursor: Option<&str>,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<Page, Failure> {
+    if !h.signed_in() {
+        return Err(Failure::SignedOut);
+    }
+    let url = list_url(r, h.user_id(), cursor);
+    let v = get_json_async(h, &url, cancel).await?;
+    let v2 = url.contains("/v2/assets:search");
+    if v.get("errors").is_some() && v.get("creatorStoreAssets").is_none() && v.get("data").is_none() {
+        return Err(Failure::Other(model::error_message(400, &v.to_string())));
+    }
+    let mut page = if v2 { model::parse_v2_search(&v) } else { model::parse_id_list(&v) };
+    let missing: Vec<u64> = page.ids.iter().copied().filter(|id| !page.assets.iter().any(|a| a.id == *id && a.detailed)).collect();
+    if !missing.is_empty() {
+        let details = fetch_details_async(h, &missing, cancel).await?;
+        let named: Vec<Asset> = std::mem::take(&mut page.assets);
+        page.assets = page
+            .ids
+            .iter()
+            .map(|id| {
+                let mut a = details.iter().find(|d| d.id == *id).cloned().unwrap_or_else(|| Asset { id: *id, ..Default::default() });
+                if let Some(n) = named.iter().find(|n| n.id == *id) {
+                    a.merge(n);
+                }
+                a
+            })
+            .collect();
+    }
+    Ok(page)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub async fn fetch_details_async(
+    h: &WebHttp,
+    ids: &[u64],
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<Vec<Asset>, Failure> {
+    let mut out = Vec::new();
+    for chunk in ids.chunks(DETAILS_CHUNK) {
+        match get_json_async(h, &details_url(chunk), cancel).await {
+            Ok(v) => out.extend(model::parse_details(&v)),
+            Err(Failure::NotFound) | Err(Failure::Other(_)) => {
+                let list = chunk.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
+                if let Ok(v) = get_json_async(h, &format!("https://develop.roblox.com/v1/assets?assetIds={list}"), cancel).await {
+                    out.extend(model::parse_develop(&v));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub async fn fetch_suggestions_async(h: &WebHttp, kind: Kind, prefix: &str) -> Vec<String> {
+    if prefix.trim().is_empty() || !h.signed_in() {
+        return Vec::new();
+    }
+    let never = std::sync::atomic::AtomicBool::new(false);
+    get_json_async(h, &autocomplete_url(kind, prefix.trim(), 8), &never)
+        .await
+        .map(|v| model::parse_autocomplete(&v))
+        .unwrap_or_default()
+}
+
+#[cfg(target_arch = "wasm32")]
+pub async fn fetch_groups_async(h: &WebHttp) -> Result<Vec<(u64, String)>, Failure> {
+    let never = std::sync::atomic::AtomicBool::new(false);
+    Ok(model::parse_groups(&get_json_async(h, GROUPS_URL, &never).await?))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub async fn owns_async(h: &WebHttp, asset_id: u64) -> Result<bool, Failure> {
+    let never = std::sync::atomic::AtomicBool::new(false);
+    let url = format!("https://inventory.roblox.com/v1/users/{}/items/Asset/{asset_id}/is-owned", h.user_id());
+    let b = get_bytes_async(h, &url, true, &never).await?;
+    Ok(String::from_utf8_lossy(&b).trim() == "true")
+}
+
+#[cfg(target_arch = "wasm32")]
+pub async fn favorite_count_async(h: &WebHttp, asset_id: u64) -> Option<u64> {
+    let never = std::sync::atomic::AtomicBool::new(false);
+    let b = get_bytes_async(h, &format!("https://catalog.roblox.com/v1/favorites/assets/{asset_id}/count"), true, &never).await.ok()?;
+    String::from_utf8_lossy(&b).trim().parse().ok()
+}
+
+#[cfg(target_arch = "wasm32")]
+pub async fn is_favorited_async(h: &WebHttp, asset_id: u64) -> Option<bool> {
+    let never = std::sync::atomic::AtomicBool::new(false);
+    let url = format!("https://catalog.roblox.com/v1/favorites/users/{}/assets/{asset_id}/favorite", h.user_id());
+    let b = get_bytes_async(h, &url, true, &never).await.ok()?;
     let t = String::from_utf8_lossy(&b);
     Some(t.trim() != "null" && !t.trim().is_empty())
 }
@@ -533,6 +741,7 @@ pub fn acquire_body(asset_id: u64, kind: Kind) -> Option<Value> {
 
 /// Takes a free asset into the account (only when the details say it is
 /// free and the account doesn't own it).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn acquire_free(h: &dyn Http, asset: &Asset) -> Result<bool, Failure> {
     let kind = Kind::from_asset_type(asset.type_id).unwrap_or(Kind::Model);
     if !asset.price.is_free() {
@@ -555,7 +764,7 @@ pub fn acquire_free(h: &dyn Http, asset: &Asset) -> Result<bool, Failure> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 pub mod tests {
     use super::*;
     use std::collections::HashMap;

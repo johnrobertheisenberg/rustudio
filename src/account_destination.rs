@@ -40,6 +40,7 @@ enum Reply {
 }
 
 impl Request {
+    #[cfg(not(target_arch = "wasm32"))]
     fn execute(self, client: Client) -> rustudio_account::Result<Reply> {
         match self {
             Self::CreateExperience(name, description, group) => {
@@ -76,6 +77,49 @@ impl Request {
                         api.group_search_experiences(id).map(Reply::Experiences)
                     }
                     Self::Places(id) => api.places(id).map(Reply::Places),
+                    Self::CreateExperience(..) | Self::CreatePlace(..) => unreachable!(),
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    async fn execute_async(self, client: Client) -> rustudio_account::Result<Reply> {
+        match self {
+            Self::CreateExperience(name, description, group) => {
+                let (universe, place) = client
+                    .create_experience_async(&name, &description, group)
+                    .await?;
+                Ok(Reply::Created(Target {
+                    universe,
+                    place,
+                    experience_name: name.clone(),
+                    place_name: name,
+                }))
+            }
+            Self::CreatePlace(experience, name) => {
+                let place = client.create_place_async(experience.id, &name).await?;
+                Ok(Reply::Created(Target {
+                    universe: experience.id,
+                    place,
+                    experience_name: experience.name,
+                    place_name: name,
+                }))
+            }
+            request => {
+                let api = CloudApi::new(client.session, Default::default(), None);
+                match request {
+                    Self::Experiences(ExperienceSource::Mine) => {
+                        api.my_experiences_async().await.map(Reply::Experiences)
+                    }
+                    Self::Experiences(ExperienceSource::Shared) => {
+                        api.shared_experiences_async().await.map(Reply::Experiences)
+                    }
+                    Self::Experiences(ExperienceSource::Group(id)) => api
+                        .group_search_experiences_async(id)
+                        .await
+                        .map(Reply::Experiences),
+                    Self::Places(id) => api.places_async(id).await.map(Reply::Places),
                     Self::CreateExperience(..) | Self::CreatePlace(..) => unreachable!(),
                 }
             }
@@ -138,9 +182,31 @@ impl Picker {
             request,
             Request::CreateExperience(..) | Request::CreatePlace(..)
         );
-        self.worker = Some(self.fetch(ctx, client, move |client| request.execute(client)));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.worker = Some(self.fetch(ctx, client, move |client| request.execute(client)));
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let (tx, rx) = mpsc::channel();
+            let owner = self.owner;
+            let ctx = ctx.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                let result = match client_snapshot(&client) {
+                    Ok(client) if Some(client.user_id()) != owner => Err(Error::new(
+                        "The Roblox account changed. Choose the destination again.",
+                    )),
+                    Ok(client) => request.execute_async(client).await,
+                    Err(e) => Err(e),
+                };
+                let _ = tx.send(result);
+                ctx.request_repaint();
+            });
+            self.worker = Some(rx);
+        }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn fetch<T: Send + 'static>(
         &self,
         ctx: &egui::Context,
@@ -166,6 +232,41 @@ impl Picker {
             ctx.request_repaint();
         });
         rx
+    }
+
+    fn fetch_groups(
+        &self,
+        ctx: &egui::Context,
+        client: SharedClient,
+    ) -> Receiver<rustudio_account::Result<Vec<GroupInfo>>> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.fetch(ctx, client, |client| {
+                CloudApi::new(client.session, Default::default(), None).publish_groups()
+            })
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let (tx, rx) = mpsc::channel();
+            let owner = self.owner;
+            let ctx = ctx.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                let result = match client_snapshot(&client) {
+                    Ok(client) if Some(client.user_id()) != owner => Err(Error::new(
+                        "The Roblox account changed. Choose the destination again.",
+                    )),
+                    Ok(client) => {
+                        CloudApi::new(client.session, Default::default(), None)
+                            .groups_async()
+                            .await
+                    }
+                    Err(e) => Err(e),
+                };
+                let _ = tx.send(result);
+                ctx.request_repaint();
+            });
+            rx
+        }
     }
 
     fn poll(&mut self, ctx: &egui::Context) -> Option<Target> {
@@ -239,17 +340,42 @@ impl Picker {
     }
 
     fn fetch_place_thumbnails(&mut self, ctx: &egui::Context, ids: Vec<u64>) {
-        use rustudio_account::characters::{thumbnails, Thumb};
-
         if ids.is_empty() {
             return;
         }
         let (tx, rx) = mpsc::channel();
         self.thumbnail_worker = Some(rx);
         let ctx = ctx.clone();
+        #[cfg(not(target_arch = "wasm32"))]
         std::thread::spawn(move || {
+            use rustudio_account::characters::{thumbnails, Thumb};
             for batch in ids.chunks(12) {
                 let Ok(images) = thumbnails(Thumb::Asset, batch) else {
+                    continue;
+                };
+                for (id, bytes) in images {
+                    let Ok(img) = image::load_from_memory(&bytes) else {
+                        continue;
+                    };
+                    let img = img.thumbnail(128, 128).to_rgba8();
+                    let size = [img.width() as usize, img.height() as usize];
+                    if tx
+                        .send((
+                            id,
+                            egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()),
+                        ))
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                ctx.request_repaint();
+            }
+        });
+        #[cfg(target_arch = "wasm32")]
+        wasm_bindgen_futures::spawn_local(async move {
+            for batch in ids.chunks(12) {
+                let Ok(images) = CloudApi::asset_thumbnails_async(batch).await else {
                     continue;
                 };
                 for (id, bytes) in images {
@@ -350,9 +476,7 @@ impl Editor {
         let client = self.game.account.shared_client();
         if let Some(client) = &client {
             if picker.groups.is_none() && picker.group_worker.is_none() {
-                picker.group_worker = Some(picker.fetch(ctx, client.clone(), |client| {
-                    CloudApi::new(client.session, Default::default(), None).publish_groups()
-                }));
+                picker.group_worker = Some(picker.fetch_groups(ctx, client.clone()));
             }
             if matches!(picker.page, Page::Experiences)
                 && picker.experiences.is_none()

@@ -484,9 +484,16 @@ pub(super) fn call(lua: &Lua, owner: &str, name: &str, args: &MultiValue) -> mlu
             let bytes = if let Some(b) = rustudio_core::studio_vfs::read_uri(&uri) {
                 b.as_ref().clone()
             } else {
-                let path = rustudio_core::assets::resolve(&uri, None)
-                    .ok_or_else(|| rt_err(format!("LoadLocalAsset: could not resolve '{uri}'")))?;
-                std::fs::read(&path).map_err(|e| rt_err(format!("LoadLocalAsset {uri}: {e}")))?
+                #[cfg(target_arch = "wasm32")]
+                {
+                    return Err(rt_err(format!("LoadLocalAsset {uri}: not in loaded web Studio bundle")));
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let path = rustudio_core::assets::resolve(&uri, None)
+                        .ok_or_else(|| rt_err(format!("LoadLocalAsset: could not resolve '{uri}'")))?;
+                    std::fs::read(&path).map_err(|e| rt_err(format!("LoadLocalAsset {uri}: {e}")))?
+                }
             };
             let mut dom = rustudio_core::doc::Document::decode(&bytes)
                 .map_err(|e| rt_err(format!("LoadLocalAsset {uri}: {e}")))?;
@@ -514,9 +521,16 @@ pub(super) fn call(lua: &Lua, owner: &str, name: &str, args: &MultiValue) -> mlu
             let bytes = if let Some(b) = rustudio_core::studio_vfs::read_uri(&uri) {
                 b.as_ref().clone()
             } else {
-                let path = rustudio_core::assets::resolve(&uri, None)
-                    .ok_or_else(|| rt_err(format!("GetLocalFileContents: could not resolve '{uri}'")))?;
-                std::fs::read(&path).map_err(|e| rt_err(format!("GetLocalFileContents {uri}: {e}")))?
+                #[cfg(target_arch = "wasm32")]
+                {
+                    return Err(rt_err(format!("GetLocalFileContents {uri}: not in loaded web Studio bundle")));
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let path = rustudio_core::assets::resolve(&uri, None)
+                        .ok_or_else(|| rt_err(format!("GetLocalFileContents: could not resolve '{uri}'")))?;
+                    std::fs::read(&path).map_err(|e| rt_err(format!("GetLocalFileContents {uri}: {e}")))?
+                }
             };
             Ok(MultiValue::from_iter([Value::String(lua.create_string(bytes)?)]))
         }

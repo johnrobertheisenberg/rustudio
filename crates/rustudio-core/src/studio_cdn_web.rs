@@ -326,10 +326,48 @@ pub async fn load_coreui_from_cdn() -> Result<usize, String> {
     .await
 }
 
-/// Stage 3b (`DataModelPatch.rbxm` extracted via HTTP Range from `extracontent-models.zip`).
+/// On-demand sounds pack (for mobile browsers that skipped `studio-extra.pack.gz`,
+/// or local bundles built without `content/sounds`).
+pub async fn load_sounds_from_cdn() -> Result<usize, String> {
+    let ver = studio_version().await?;
+    let mut total = 0usize;
+    match install_cdn_zip(&ver, "content-sounds.zip", "content/sounds", |_| true).await {
+        Ok(n) => total += n,
+        Err(e) => log::warn!("CDN sounds package content-sounds.zip failed: {e}"),
+    }
+    let oof_url = format!("{STUDIO_CDN}/{CLASSIC_OOF_PKG}");
+    let oof_key = format!("{STUDIO_CDN}/__extracted/classic-oof/uuhhh.mp3");
+    if let Ok(bytes) = fetch_one_from_remote_zip(&oof_url, "uuhhh.mp3", &oof_key).await {
+        let _ = super::insert_studio_file("classic-sounds/uuhhh.mp3", bytes);
+        total += 1;
+    }
+    Ok(total)
+}
+
+/// Stage 3b (`DataModelPatch.rbxm` + sibling CoreScript models extracted via
+/// HTTP Range from `extracontent-models.zip`).
 pub async fn load_core_patch_from_cdn() -> Result<Vec<u8>, String> {
     let ver = studio_version().await?;
     let url = format!("{STUDIO_CDN}/{ver}-extracontent-models.zip");
+    for (target, vfs_path) in [
+        (
+            "AvatarContextMenu/AvatarContextArrow.rbxm",
+            "ExtraContent/models/AvatarContextMenu/AvatarContextArrow.rbxm",
+        ),
+        (
+            "AccessoryAdjustment/Ring.rbxm",
+            "ExtraContent/models/AccessoryAdjustment/Ring.rbxm",
+        ),
+        (
+            "ServerCoreScripts.rbxm",
+            "ExtraContent/models/ServerCoreScripts.rbxm",
+        ),
+    ] {
+        let key = format!("{STUDIO_CDN}/__extracted/{ver}/{target}");
+        if let Ok(bytes) = fetch_one_from_remote_zip(&url, target, &key).await {
+            let _ = super::insert_studio_file(vfs_path, bytes);
+        }
+    }
     let key = format!("{STUDIO_CDN}/__extracted/{ver}/DataModelPatch.rbxm");
     fetch_one_from_remote_zip(&url, "DataModelPatch.rbxm", &key).await
 }

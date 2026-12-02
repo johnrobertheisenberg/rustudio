@@ -9,12 +9,11 @@
 use std::collections::HashMap;
 use std::sync::mpsc::Sender;
 
-#[cfg(not(target_arch = "wasm32"))]
-use rustudio_account::cloud::AssetUploadRequest;
-use rustudio_account::cloud::UploadedAsset;
+use rustudio_account::cloud::{AssetUploadRequest, UploadedAsset};
 #[cfg(not(target_arch = "wasm32"))]
 use rustudio_account::{AccountConfig, Client};
 use rustudio_account::{CloudApi, Endpoints, Session};
+#[cfg(not(target_arch = "wasm32"))]
 use rustudio_core::assets::AssetRef;
 
 /// A creator entry in the Publish to Roblox dialog (`Me` or a Roblox Group).
@@ -145,13 +144,146 @@ pub fn fetch_creators_with(api: &CloudApi) -> Vec<PublishCreator> {
     out
 }
 
+/// Builds the creator dropdown list asynchronously on `wasm32`.
+#[cfg(target_arch = "wasm32")]
+pub async fn fetch_creators_async(api: &CloudApi) -> Vec<PublishCreator> {
+    let p = &api.session.profile;
+    let mut out = vec![PublishCreator {
+        group_id: None,
+        label: format_me_label(&p.display_name, &p.name),
+    }];
+    if let Ok(mut groups) = api.groups_async().await {
+        groups.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        for g in groups {
+            if !g.name.is_empty() {
+                out.push(PublishCreator {
+                    group_id: Some(g.id),
+                    label: g.name,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Fetches up to 50 existing Roblox Animation assets asynchronously on `wasm32`.
+#[cfg(target_arch = "wasm32")]
+pub async fn fetch_existing_animations_async(
+    api: &CloudApi,
+    group_id: Option<u64>,
+) -> Result<Vec<ExistingAnimation>, String> {
+    let owner = match group_id {
+        Some(gid) => format!("group/{gid}"),
+        None => format!("user/{}", api.session.profile.id),
+    };
+    let url = format!(
+        "{}/toolbox-service/v1/creations/{owner}/Animation?limit=50",
+        api.ep.apis
+    );
+    let (status, text) = api.session.get_text_async(&url).await.map_err(|e| e.0)?;
+    if !(200..300).contains(&status) {
+        return Err(format!("Could not load existing animations (HTTP {status})"));
+    }
+    let val: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("Invalid creations reply: {e}"))?;
+    let mut items: Vec<ExistingAnimation> = Vec::new();
+    let mut missing_names: Vec<u64> = Vec::new();
+    if let Some(arr) = val.get("data").and_then(|d| d.as_array()) {
+        for entry in arr {
+            let Some(id) = entry
+                .get("id")
+                .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                .filter(|&id| id > 0)
+            else {
+                continue;
+            };
+            let name = entry
+                .get("name")
+                .and_then(|n| n.as_str())
+                .unwrap_or("")
+                .to_string();
+            if name.is_empty() {
+                missing_names.push(id);
+            }
+            items.push(ExistingAnimation { id, name });
+        }
+    }
+    if !missing_names.is_empty() {
+        let mut names: HashMap<u64, String> = HashMap::new();
+        for chunk in missing_names.chunks(50) {
+            let list = chunk.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
+            let durl = format!("{}/v1/assets?assetIds={list}", api.ep.develop);
+            if let Ok((200..=299, body)) = api.session.get_text_async(&durl).await {
+                if let Ok(dv) = serde_json::from_str::<serde_json::Value>(&body) {
+                    if let Some(arr) = dv.get("data").and_then(|d| d.as_array()) {
+                        for entry in arr {
+                            let id = entry.get("id").and_then(|v| v.as_u64());
+                            let name = entry.get("name").and_then(|v| v.as_str());
+                            if let (Some(id), Some(name)) = (id, name) {
+                                if !name.is_empty() {
+                                    names.insert(id, name.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for item in &mut items {
+            if item.name.is_empty() {
+                item.name = names
+                    .remove(&item.id)
+                    .unwrap_or_else(|| format!("Animation {}", item.id));
+            }
+        }
+    }
+    Ok(items)
+}
+
+/// Uploads or overwrites a Roblox Animation asset asynchronously on `wasm32`.
+#[cfg(target_arch = "wasm32")]
+pub async fn upload_animation_async(
+    api: &CloudApi,
+    req: &PublishRequest,
+) -> Result<UploadedAsset, String> {
+    let title = req.title.trim();
+    if title.is_empty() {
+        return Err("Enter a title for the animation.".into());
+    }
+    if req.rbxm_bytes.is_empty() {
+        return Err("Animation data is empty.".into());
+    }
+    let out = api
+        .upload_asset_ex_async(&AssetUploadRequest {
+            asset_type: "Animation",
+            display_name: title,
+            description: req.description.trim(),
+            group_id: req.group_id,
+            asset_id: req.overwrite_asset_id,
+            expected_price: None,
+            filename: "animation.rbxm",
+            mime: "model/x-rbxm",
+            bytes: &req.rbxm_bytes,
+            resolve_image_id: false,
+        })
+        .await
+        .map_err(|e| e.0)?;
+    rustudio_core::studio_vfs::insert_rbx_asset(
+        out.asset_id,
+        std::sync::Arc::new(req.rbxm_bytes.clone()),
+    );
+    rustudio_core::assets::forget_refusals();
+    rustudio_core::assets::content_track(&format!("rbxassetid://{}", out.asset_id), 2);
+    Ok(out)
+}
+
 /// Fetches up to 50 existing Roblox Animation assets for the signed-in user or a group.
 #[cfg(target_arch = "wasm32")]
 pub fn fetch_existing_animations_with(
     _api: &CloudApi,
     _group_id: Option<u64>,
 ) -> Result<Vec<ExistingAnimation>, String> {
-    Err("Publishing animations is not supported on web yet.".into())
+    Err("Use fetch_existing_animations_async on web.".into())
 }
 
 /// Fetches up to 50 existing Roblox Animation assets for the signed-in user or a group.
@@ -287,8 +419,23 @@ pub fn upload_animation_with(
     Ok(out)
 }
 
-/// Loads the signed-in user's creator list (`Me` + groups) on a background thread.
+/// Loads the signed-in user's creator list (`Me` + groups) on a background worker.
 pub fn spawn_load_creators(tx: Sender<PublishMsg>) {
+    #[cfg(target_arch = "wasm32")]
+    wasm_bindgen_futures::spawn_local(async move {
+        let creators = match open_session() {
+            Ok(session) => {
+                let api = CloudApi::new(session, Endpoints::default(), None);
+                fetch_creators_async(&api).await
+            }
+            Err(_) => vec![PublishCreator {
+                group_id: None,
+                label: "Me".to_string(),
+            }],
+        };
+        let _ = tx.send(PublishMsg::CreatorsLoaded(creators));
+    });
+    #[cfg(not(target_arch = "wasm32"))]
     std::thread::spawn(move || {
         let creators = match open_session() {
             Ok(session) => {
@@ -304,8 +451,35 @@ pub fn spawn_load_creators(tx: Sender<PublishMsg>) {
     });
 }
 
-/// Loads existing Roblox animations for `group_id` (`None` = signed-in user) on a background thread.
+/// Loads existing Roblox animations for `group_id` (`None` = signed-in user) on a background worker.
 pub fn spawn_load_existing(group_id: Option<u64>, tx: Sender<PublishMsg>) {
+    #[cfg(target_arch = "wasm32")]
+    wasm_bindgen_futures::spawn_local(async move {
+        let msg = match open_session() {
+            Ok(session) => {
+                let api = CloudApi::new(session, Endpoints::default(), None);
+                match fetch_existing_animations_async(&api, group_id).await {
+                    Ok(items) => PublishMsg::ExistingLoaded {
+                        group_id,
+                        items,
+                        error: None,
+                    },
+                    Err(e) => PublishMsg::ExistingLoaded {
+                        group_id,
+                        items: Vec::new(),
+                        error: Some(e),
+                    },
+                }
+            }
+            Err(e) => PublishMsg::ExistingLoaded {
+                group_id,
+                items: Vec::new(),
+                error: Some(e),
+            },
+        };
+        let _ = tx.send(msg);
+    });
+    #[cfg(not(target_arch = "wasm32"))]
     std::thread::spawn(move || {
         let msg = match open_session() {
             Ok(session) => {
@@ -333,8 +507,20 @@ pub fn spawn_load_existing(group_id: Option<u64>, tx: Sender<PublishMsg>) {
     });
 }
 
-/// Uploads or overwrites an animation on a background thread.
+/// Uploads or overwrites an animation on a background worker.
 pub fn spawn_upload(req: PublishRequest, tx: Sender<PublishMsg>) {
+    #[cfg(target_arch = "wasm32")]
+    wasm_bindgen_futures::spawn_local(async move {
+        let res = match open_session() {
+            Ok(session) => {
+                let api = CloudApi::new(session, Endpoints::default(), None);
+                upload_animation_async(&api, &req).await
+            }
+            Err(e) => Err(e),
+        };
+        let _ = tx.send(PublishMsg::UploadFinished(res));
+    });
+    #[cfg(not(target_arch = "wasm32"))]
     std::thread::spawn(move || {
         let res = open_session().and_then(|session| {
             let api = CloudApi::new(session, Endpoints::default(), None);

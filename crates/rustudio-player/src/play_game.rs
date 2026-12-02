@@ -1654,16 +1654,26 @@ impl Game {
         if let Some(b) = rustudio_core::studio_vfs::read_uri(id) {
             return Fetch::Ready(b);
         }
+        if let Some(a) = rustudio_core::assets::asset_ref(id) {
+            return self.assets.fetch(a);
+        }
+        #[cfg(target_arch = "wasm32")]
+        if id.starts_with("rbxasset://") || id.starts_with("rbxlocaltheme://") {
+            if rustudio_core::studio_vfs::is_bg_loading() || !rustudio_core::studio_vfs::is_loaded() {
+                return Fetch::Pending;
+            }
+            if id.starts_with("rbxasset://sounds/") && rustudio_core::studio_vfs::ensure_sounds_loading() {
+                return Fetch::Pending;
+            }
+            return Fetch::Unavailable(format!("{id}: not in loaded web Studio bundle"));
+        }
         if let Some(path) = rustudio_core::assets::resolve(id, dir.as_deref()) {
             return match std::fs::read(&path) {
                 Ok(b) => Fetch::Ready(Arc::new(b)),
                 Err(e) => Fetch::Unavailable(format!("{}: {e}", path.display())),
             };
         }
-        match rustudio_core::assets::asset_ref(id) {
-            Some(a) => self.assets.fetch(a),
-            None => Fetch::Unavailable("no SoundId".into()),
-        }
+        Fetch::Unavailable("no SoundId".into())
     }
 
     /// The DataModel that has `r` (server in front during play_tick).

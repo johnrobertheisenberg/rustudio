@@ -12,6 +12,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { attachUdpRelay } from "./tc-udp-relay.mjs";
 import { createMcpRelay } from "./mcp-relay.mjs";
+import { createRbxWsRelay } from "./rbx-ws-relay.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DIST = path.resolve(process.env.DIST_DIR || path.join(ROOT, "dist"));
@@ -218,6 +219,8 @@ async function handleRbxProxy(req, res, rawUrl) {
     if (csrf) outHeaders["x-csrf-token"] = csrf;
     const chal = upstream.headers.get("rblx-challenge-id");
     if (chal) outHeaders["rblx-challenge-id"] = chal;
+    const verNum = upstream.headers.get("roblox-assetversionnumber");
+    if (verNum) outHeaders["roblox-assetversionnumber"] = verNum;
     for (const [k, v] of upstream.headers.entries()) {
       const kl = k.toLowerCase();
       if (
@@ -255,6 +258,7 @@ async function handleRbxProxy(req, res, rawUrl) {
 const mcpRelay = createMcpRelay({
   publicOrigin: process.env.MCP_PUBLIC_ORIGIN || undefined,
 });
+const rbxWsRelay = createRbxWsRelay();
 
 function handle(req, res) {
   const rawUrl = req.url || "/";
@@ -397,9 +401,10 @@ for (const host of HOSTS) {
   const srv = http.createServer(handle);
   attachUdpRelay(srv);
   srv.on("upgrade", (req, socket, head) => {
+    if (rbxWsRelay.handleUpgrade(req, socket, head)) return;
     mcpRelay.handleUpgrade(req, socket, head);
   });
   srv.listen(PORT, host, () => {
-    console.log(`[rustudio-web] serving ${DIST} on http://${host}:${PORT} (br/gzip + immutable cache + /__tc_udp + /__mcp relay)`);
+    console.log(`[rustudio-web] serving ${DIST} on http://${host}:${PORT} (br/gzip + immutable cache + /__tc_udp + /__mcp + /__rbx_ws relay)`);
   });
 }

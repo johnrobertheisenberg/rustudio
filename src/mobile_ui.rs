@@ -930,6 +930,7 @@ impl Editor {
         }
         for r in std::mem::take(&mut self.close_script) {
             self.mobile_ui.open_scripts.retain(|x| *x != r);
+            self.live_script_closed(r);
             if self.mobile_ui.active_script == Some(r) {
                 self.mobile_ui.active_script = self.mobile_ui.open_scripts.first().copied();
             }
@@ -3482,6 +3483,7 @@ impl Editor {
             });
         if let Some(r) = close_one {
             self.mobile_ui.open_scripts.retain(|x| *x != r);
+            self.live_script_closed(r);
             if self.mobile_ui.active_script == Some(r) {
                 self.mobile_ui.active_script = self.mobile_ui.open_scripts.first().copied();
             }

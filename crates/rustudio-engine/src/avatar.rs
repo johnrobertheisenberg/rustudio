@@ -256,7 +256,8 @@ pub async fn load_async(client: SharedClient) -> Result<(AvatarLook, Vec<String>
         emotes: emotes_of(&json),
         skipped: Vec::new(),
     };
-    for a in &info.assets {
+    let mut wanted_items: Vec<(usize, u64, String, String)> = Vec::new();
+    for (idx, a) in info.assets.iter().enumerate() {
         let kind = asset_type_name(&a.type_name, a.type_id);
         let wanted = matches!(
             kind.as_str(),
@@ -268,58 +269,151 @@ pub async fn load_async(client: SharedClient) -> Result<(AvatarLook, Vec<String>
             look.skipped.push(format!("{} ({kind})", a.name));
             continue;
         }
-        let bytes = match session.download_asset_async(a.id, None).await {
-            Ok(b) => b,
-            Err(_) => match rustudio_account::api::public_asset_async(a.id).await {
-                Ok(b) => b,
-                Err(e) => {
-                    logs.push(format!("Avatar item {} ({kind}) not downloaded: {e}", a.name));
-                    continue;
+        wanted_items.push((idx, a.id, a.name.clone(), kind));
+    }
+
+    // Download all worn avatar items concurrently in parallel instead of
+    // sequentially so sign-in avatar loading finishes in ~0.4s instead of ~5s.
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, u64, String, String, Result<Vec<u8>, String>, Option<Vec<u8>>)>();
+    let expected = wanted_items.len();
+    for (idx, id, name, kind) in wanted_items {
+        let sess = session.clone();
+        let tx = tx.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            let bytes = match sess.download_asset_async(id, None).await {
+                Ok(b) => Ok(b),
+                Err(_) => rustudio_account::api::public_asset_async(id)
+                    .await
+                    .map_err(|e| e.to_string()),
+            };
+            let head_mp = if bytes.is_ok() && matches!(kind.as_str(), "Head" | "DynamicHead") {
+                meshpart_head_async(&sess, id).await
+            } else {
+                None
+            };
+            let _ = tx.send((idx, id, name, kind, bytes, head_mp));
+        });
+    }
+    drop(tx);
+
+    let mut fetched = Vec::with_capacity(expected);
+    while fetched.len() < expected {
+        while let Ok(item) = rx.try_recv() {
+            fetched.push(item);
+        }
+        if fetched.len() < expected {
+            rustudio_core::studio_vfs::sleep_ms(10).await;
+        }
+    }
+    fetched.sort_by_key(|(idx, ..)| *idx);
+
+    let mut prefetch_ids: Vec<String> = Vec::new();
+    let collect_dom_assets = |dom: &WeakDom, out: &mut Vec<String>| {
+        for inst in dom.descendants() {
+            for prop in ["MeshId", "TextureID", "TextureId", "Texture", "ColorMap"] {
+                if let Some(v) = inst.properties.get(&ustr(prop)) {
+                    let s = match v {
+                        Variant::ContentId(c) => Some(c.as_str()),
+                        Variant::Content(c) => c.as_uri(),
+                        Variant::String(s) => Some(s.as_str()),
+                        _ => None,
+                    };
+                    if let Some(uri) = s.filter(|s| !s.is_empty()) {
+                        out.push(uri.to_string());
+                    }
                 }
-            },
+            }
+        }
+    };
+
+    for (_idx, id, name, kind, bytes_res, head_mp) in fetched {
+        let bytes = match bytes_res {
+            Ok(b) => b,
+            Err(e) => {
+                logs.push(format!("Avatar item {name} ({kind}) not downloaded: {e}"));
+                continue;
+            }
         };
         let dom = match decode_model(&bytes) {
             Ok(d) => d,
             Err(e) => {
-                logs.push(format!("Avatar item {} ({kind}) could not be read: {e}", a.name));
+                logs.push(format!("Avatar item {name} ({kind}) could not be read: {e}"));
                 continue;
             }
         };
         match kind.as_str() {
             "Shirt" => {
                 look.shirt = content_of(&dom, "Shirt", "ShirtTemplate");
-                look.shirt_id = Some(a.id);
+                if let Some(u) = &look.shirt {
+                    prefetch_ids.push(u.clone());
+                }
+                look.shirt_id = Some(id);
             }
             "Pants" => {
                 look.pants = content_of(&dom, "Pants", "PantsTemplate");
-                look.pants_id = Some(a.id);
+                if let Some(u) = &look.pants {
+                    prefetch_ids.push(u.clone());
+                }
+                look.pants_id = Some(id);
             }
             "TShirt" => {
                 look.tshirt = content_of(&dom, "ShirtGraphic", "Graphic");
-                look.tshirt_id = Some(a.id);
+                if let Some(u) = &look.tshirt {
+                    prefetch_ids.push(u.clone());
+                }
+                look.tshirt_id = Some(id);
             }
             "Face" => {
                 look.face = content_of(&dom, "Decal", "Texture");
-                look.face_id = Some(a.id);
+                if let Some(u) = &look.face {
+                    prefetch_ids.push(u.clone());
+                }
+                look.face_id = Some(id);
             }
             "Head" | "DynamicHead" => {
-                if let Some(mp) = meshpart_head_async(&session, a.id).await {
+                if let Some(mp) = head_mp {
+                    if let Ok(mp_dom) = decode_model(&mp) {
+                        collect_dom_assets(&mp_dom, &mut prefetch_ids);
+                    }
                     look.head.push(mp);
                 }
+                collect_dom_assets(&dom, &mut prefetch_ids);
                 look.head.push(bytes);
-                look.head_id = Some(a.id);
+                look.head_id = Some(id);
             }
             k if is_body_part(k) => {
+                collect_dom_assets(&dom, &mut prefetch_ids);
                 look.body_parts.push(bytes);
-                look.body_part_ids.push((kind.clone(), a.id));
+                look.body_part_ids.push((kind, id));
             }
-            k if is_animation_pack(k) => look.animations.push((kind.clone(), a.id, bytes)),
+            k if is_animation_pack(k) => look.animations.push((kind, id, bytes)),
             _ => {
+                collect_dom_assets(&dom, &mut prefetch_ids);
                 look.accessories.push(bytes);
-                look.accessory_ids.push((kind.clone(), a.id));
+                look.accessory_ids.push((kind, id));
             }
         }
     }
+
+    // Also pre-warm the 15 default R15 body MeshParts + avatar textures/meshes in
+    // the background so pressing Play shows the dressed character immediately.
+    if let Some(rig_bytes) =
+        rustudio_core::assets::read_studio_file("content/avatar/characterR15DynamicHeadV2.rbxm")
+    {
+        if let Ok(rig_dom) = decode_model(&rig_bytes) {
+            collect_dom_assets(&rig_dom, &mut prefetch_ids);
+        }
+    }
+    prefetch_ids.sort();
+    prefetch_ids.dedup();
+    if !prefetch_ids.is_empty() {
+        for uri in prefetch_ids {
+            wasm_bindgen_futures::spawn_local(async move {
+                let _ = rustudio_core::assets::prefetch_content_async(&uri).await;
+            });
+        }
+    }
+
     if !look.emotes.is_empty() {
         logs.push(format!(
             "Emotes: {}",

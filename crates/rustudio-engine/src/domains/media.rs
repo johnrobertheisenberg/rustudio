@@ -347,6 +347,8 @@ impl NodeLists {
 enum Load {
     Fetch(u64, bool),
     Decode(std::sync::mpsc::Receiver<Result<Arc<Pcm>, String>>),
+    #[cfg(target_arch = "wasm32")]
+    Vfs(bool),
 }
 
 #[derive(Default)]
@@ -560,16 +562,26 @@ fn start_load(id: &str, eager: bool) -> Got {
     if let Some(b) = rustudio_core::studio_vfs::read_uri(id) {
         return decode(id, b, eager);
     }
+    if let Some(a) = rustudio_core::assets::asset_ref(id) {
+        return poll_fetch(id, a.id, eager);
+    }
+    #[cfg(target_arch = "wasm32")]
+    if id.starts_with("rbxasset://") || id.starts_with("rbxlocaltheme://") {
+        if rustudio_core::studio_vfs::is_bg_loading() || !rustudio_core::studio_vfs::is_loaded() {
+            return Got::Pending(Load::Vfs(eager));
+        }
+        if id.starts_with("rbxasset://sounds/") && rustudio_core::studio_vfs::ensure_sounds_loading() {
+            return Got::Pending(Load::Vfs(eager));
+        }
+        return Got::Failed(format!("{id}: not in loaded web Studio bundle"));
+    }
     if let Some(path) = rustudio_core::assets::resolve(id, None) {
         return match std::fs::read(&path) {
             Ok(b) => decode(id, Arc::new(b), eager),
             Err(e) => Got::Failed(format!("{}: {e}", path.display())),
         };
     }
-    match rustudio_core::assets::asset_ref(id) {
-        Some(a) => poll_fetch(id, a.id, eager),
-        None => Got::Failed("Invalid Asset identifier or not found".into()),
-    }
+    Got::Failed("Invalid Asset identifier or not found".into())
 }
 
 fn poll_fetch(id: &str, asset: u64, eager: bool) -> Got {
@@ -589,6 +601,16 @@ fn poll_load(id: &str, l: Load) -> Got {
             Err(std::sync::mpsc::TryRecvError::Empty) => Got::Pending(Load::Decode(rx)),
             Err(_) => Got::Failed("decoder stopped".into()),
         },
+        #[cfg(target_arch = "wasm32")]
+        Load::Vfs(eager) => {
+            if let Some(b) = rustudio_core::studio_vfs::read_uri(id) {
+                decode(id, b, eager)
+            } else if rustudio_core::studio_vfs::is_bg_loading() || !rustudio_core::studio_vfs::is_loaded() {
+                Got::Pending(Load::Vfs(eager))
+            } else {
+                Got::Failed(format!("{id}: not in loaded web Studio bundle"))
+            }
+        }
     }
 }
 

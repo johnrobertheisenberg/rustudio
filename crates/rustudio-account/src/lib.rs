@@ -13,6 +13,7 @@ pub mod config;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod api;
+pub mod assistant;
 #[cfg(not(target_arch = "wasm32"))]
 mod asset_upload;
 #[cfg(not(target_arch = "wasm32"))]
@@ -22,11 +23,9 @@ pub mod avatar;
 pub mod characters;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod cloud;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod collaborators;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod data;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod game_settings;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod mock;
@@ -44,7 +43,7 @@ pub mod web_social;
 #[cfg(target_arch = "wasm32")]
 pub mod web;
 #[cfg(target_arch = "wasm32")]
-pub use web::{api, cloud, data, quick_login, session, store};
+pub use web::{api, cloud, data, plugins, quick_login, session, store};
 
 pub use api::{
     Client, SignedOut, VersionType,
@@ -56,10 +55,10 @@ pub use web::api::{headshots_async, public_asset_async};
 
 pub use cloud::{
     parse_place_ref, CloudApi, CloudOrigin, CreatorKind, Endpoints, Experience, ExperienceSource, PlaceCache,
-    TeamCreateStatus,
+    SaveOutcome, TeamCreateStatus,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use cloud::{open_mode, OpenMode, SaveOutcome};
+pub use cloud::{open_mode, OpenMode};
 
 pub use config::{AccountConfig, Bookmark, SavedAccount};
 pub use session::{CookieSource, Profile, ProfileCache, Session};

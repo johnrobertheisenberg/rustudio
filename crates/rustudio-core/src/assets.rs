@@ -1087,6 +1087,62 @@ pub fn preload_content(id: &str, done: Arc<Mutex<Option<bool>>>) {
     }
 }
 
+/// Async content prefetch for `wasm32` (used by layered clothing `wrap.rs` and
+/// hidden surface removal `hsr.rs` before running CPU fitting on prefetched bytes).
+#[cfg(target_arch = "wasm32")]
+pub async fn prefetch_content_async(id: &str) -> Result<(), String> {
+    if generated(id).is_some() || crate::studio_vfs::read_uri(id).is_some() {
+        return Ok(());
+    }
+    let Some(a) = asset_ref(id) else {
+        if id.starts_with("rbxasset://") || id.starts_with("rbxlocaltheme://") {
+            let mut waited = 0u32;
+            while (crate::studio_vfs::is_bg_loading() || !crate::studio_vfs::is_loaded()) && waited < 300 {
+                crate::studio_vfs::sleep_ms(50).await;
+                waited += 1;
+                if crate::studio_vfs::read_uri(id).is_some() {
+                    return Ok(());
+                }
+            }
+            return if crate::studio_vfs::read_uri(id).is_some() {
+                Ok(())
+            } else {
+                Err(format!("{id}: not in loaded web Studio bundle"))
+            };
+        }
+        return Err(format!("{id} is not a local or cloud asset id"));
+    };
+    if a.version.is_none() && crate::studio_vfs::read_rbx_asset(a.id).is_some() {
+        return Ok(());
+    }
+    // Wait briefly if session validation is still running on startup.
+    let mut waited_sess = 0u32;
+    while session_client().is_none() && CHECKING.load(std::sync::atomic::Ordering::SeqCst) && waited_sess < 100 {
+        crate::studio_vfs::sleep_ms(50).await;
+        waited_sess += 1;
+    }
+    let done: Arc<Mutex<Option<Result<(), String>>>> = Arc::new(Mutex::new(None));
+    let done_cb = done.clone();
+    wasm_queue_fetch(
+        a,
+        Priority::Needed,
+        session_client(),
+        Box::new(move |r| {
+            if let Ok(mut g) = done_cb.lock() {
+                *g = Some(r);
+            }
+        }),
+    );
+    loop {
+        if let Ok(mut g) = done.lock() {
+            if let Some(r) = g.take() {
+                return r;
+            }
+        }
+        crate::studio_vfs::sleep_ms(16).await;
+    }
+}
+
 /// Shared bounded-concurrency, deduplicated async asset fetcher for `wasm32`.
 /// Drains `Priority::Needed` ahead of `Priority::Preload`, checks the optional
 /// bundled `rbx-assets` manifest before requesting `./rbx-assets/<id>.bin`, and
@@ -2332,18 +2388,21 @@ impl AssetStore {
         if let Some(b) = crate::studio_vfs::read_uri(id) {
             return Fetch::Ready(b);
         }
-        #[cfg(target_arch = "wasm32")]
-        if id.starts_with("rbxasset://") || id.starts_with("rbxlocaltheme://") {
-            if crate::studio_vfs::is_bg_loading() {
-                return Fetch::Pending;
-            }
-            return Fetch::Unavailable(format!("{id}: not in loaded web Studio bundle"));
-        }
         if id.starts_with("rbxthumb://") {
             return fetch_rbxthumb(id);
         }
         if let Some(a) = asset_ref(id) {
             return self.fetch(a);
+        }
+        #[cfg(target_arch = "wasm32")]
+        if id.starts_with("rbxasset://") || id.starts_with("rbxlocaltheme://") {
+            if crate::studio_vfs::is_bg_loading() || !crate::studio_vfs::is_loaded() {
+                return Fetch::Pending;
+            }
+            if id.starts_with("rbxasset://sounds/") && crate::studio_vfs::ensure_sounds_loading() {
+                return Fetch::Pending;
+            }
+            return Fetch::Unavailable(format!("{id}: not in loaded web Studio bundle"));
         }
         match resolve(id, doc_dir) {
             Some(p) => match std::fs::read(&p) {
@@ -2705,6 +2764,15 @@ impl MeshCache {
     pub fn retry(&mut self, done: &[AssetRef]) {
         self.entries
             .retain(|id, _| asset_ref(id).is_none_or(|a| !done.contains(&a)));
+        bump_mesh_generation();
+    }
+
+    /// Drops failed `rbxasset://` / `rbxlocaltheme://` entries after a
+    /// background Studio pack finishes loading into `studio_vfs`.
+    pub fn retry_local(&mut self) {
+        self.entries.retain(|id, v| {
+            v.is_some() || !(id.starts_with("rbxasset://") || id.starts_with("rbxlocaltheme://"))
+        });
         bump_mesh_generation();
     }
 
@@ -3375,6 +3443,18 @@ impl TextureCache {
             self.composing.forget(&key);
         }
     }
+
+    /// Forgets failed `rbxasset://` / `rbxlocaltheme://` entries once new files
+    /// arrive in the web Studio VFS (e.g. `studio-extra` or `content-textures2`).
+    pub fn retry_local(&mut self) {
+        self.entries.retain(|id, v| {
+            v.is_some() || !(id.starts_with("rbxasset://") || id.starts_with("rbxlocaltheme://"))
+        });
+        self.reasons.retain(|id, _| {
+            !(id.starts_with("rbxasset://") || id.starts_with("rbxlocaltheme://"))
+        });
+        self.composite_failed.clear();
+    }
 }
 
 // ------------------------------------------------------------------ clothing
@@ -3708,20 +3788,22 @@ struct CompositMeshes {
 }
 
 fn composit_meshes() -> Option<&'static CompositMeshes> {
-    static M: std::sync::OnceLock<Option<CompositMeshes>> = std::sync::OnceLock::new();
-    M.get_or_init(|| {
-        let dir = crate::default_scripts::studio_dir()?.join("content/avatar/compositing");
-        let load = |n: &str| {
-            let m = crate::mesh::parse(&std::fs::read(dir.join(n)).ok()?).ok()?;
-            Some((m.positions, m.uvs))
-        };
-        Some(CompositMeshes {
-            torso: load("R15CompositTorsoBase.mesh")?,
-            left: load("R15CompositLeftArmBase.mesh")?,
-            right: load("R15CompositRightArmBase.mesh")?,
-        })
-    })
-    .as_ref()
+    static M: std::sync::OnceLock<CompositMeshes> = std::sync::OnceLock::new();
+    if let Some(m) = M.get() {
+        return Some(m);
+    }
+    let load = |n: &str| {
+        let bytes = read_studio_file(&format!("content/avatar/compositing/{n}"))?;
+        let m = crate::mesh::parse(&bytes).ok()?;
+        Some((m.positions, m.uvs))
+    };
+    let built = CompositMeshes {
+        torso: load("R15CompositTorsoBase.mesh")?,
+        left: load("R15CompositLeftArmBase.mesh")?,
+        right: load("R15CompositRightArmBase.mesh")?,
+    };
+    let _ = M.set(built);
+    M.get()
 }
 
 /// The 916 × 568 atlas being composited: RGBA8 rows from the top, as the

@@ -198,24 +198,7 @@ pub struct Command {
     display: Option<String>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 pub use rustudio_account::CloudOrigin;
-
-#[cfg(target_arch = "wasm32")]
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
-pub struct CloudOrigin {
-    pub universe_id: u64,
-    pub place_id: u64,
-    pub version: u64,
-    pub name: String,
-    #[serde(default)]
-    pub experience: String,
-    #[serde(default)]
-    pub root_place_id: u64,
-    pub creator_id: u64,
-    #[serde(default)]
-    pub creator_type: u32,
-}
 
 pub struct Document {
     pub dom: WeakDom,

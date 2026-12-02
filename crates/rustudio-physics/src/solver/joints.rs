@@ -828,12 +828,19 @@ impl JointList {
             (&inst.force, &desc.class),
             (Some(Force::Rocket { firing: false, .. }) | None, instance::Class::RocketPropulsion { firing: true, .. })
         );
-        let wake = (rocket_started && desc.in_world)
+        let toggled = inst.in_world != desc.in_world;
+        let wake = toggled
+            || (rocket_started && desc.in_world)
             || (wake_for_edit && desc.in_world
                 && (!inst.in_world || frame_changed(inst.a, desc.a) || frame_changed(inst.b, desc.b)));
+        let wake_bodies = if wake {
+            [desc.a.body.or(inst.a.body), desc.b.body.or(inst.b.body)]
+        } else {
+            [None; 2]
+        };
         inst.apply(desc, next_key);
         inst.seen = true;
-        if wake { [desc.a.body, desc.b.body] } else { [None; 2] }
+        wake_bodies
     }
 
     fn alloc(&mut self, r: Ref, desc: &Desc) -> u32 {
@@ -853,14 +860,18 @@ impl JointList {
         i
     }
 
-    pub fn end_sync(&mut self) {
+    pub fn end_sync(&mut self) -> Vec<rp::RigidBodyHandle> {
         let gone: Vec<Ref> = self.of.iter().filter(|(_, &i)| !self.insts[i as usize].as_ref().is_some_and(|x| x.seen)).map(|(r, _)| *r).collect();
+        let mut wake = Vec::new();
         for r in gone {
             if let Some(i) = self.of.remove(&r) {
-                self.insts[i as usize] = None;
+                if let Some(inst) = self.insts[i as usize].take() {
+                    wake.extend([inst.a.body, inst.b.body].into_iter().flatten());
+                }
                 self.free.push(i);
             }
         }
+        wake
     }
 
     /// This tick's active connectors, in key order (DUAL §1 step 5 sorts by conn),

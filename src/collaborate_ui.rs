@@ -11,7 +11,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::{Duration, Instant};
+use rustudio_core::time::{Duration, Instant};
 
 use egui::{
     Align, Align2, Color32, FontId, Id, Layout, Margin, Order, Pos2, Rect, RichText,
@@ -322,6 +322,8 @@ pub struct CollaborateState {
 
     avatars: HashMap<u64, TextureHandle>,
     avatars_asked: HashSet<u64>,
+    #[cfg(target_arch = "wasm32")]
+    repaint_ctx: Option<egui::Context>,
 }
 
 impl Default for CollaborateState {
@@ -352,6 +354,8 @@ impl Default for CollaborateState {
             search_error: None,
             avatars: HashMap::new(),
             avatars_asked: HashSet::new(),
+            #[cfg(target_arch = "wasm32")]
+            repaint_ctx: None,
         }
     }
 }
@@ -460,6 +464,26 @@ impl Editor {
         }
         let factory = self.cloud.factory(self.game.account.shared_client());
         let tx = self.collaborate.tx.clone();
+        #[cfg(target_arch = "wasm32")]
+        {
+            let ctx = self.collaborate.repaint_ctx.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                let Some(api) = factory() else { return };
+                let Ok(urls) = api.user_headshot_urls_async(&missing).await else { return };
+                for (uid, url) in urls {
+                    let Ok(bytes) = api.image_async(&url).await else { continue };
+                    let Ok(img) = image::load_from_memory(&bytes) else { continue };
+                    let rgba = img.thumbnail(48, 48).to_rgba8();
+                    let size = [rgba.width() as usize, rgba.height() as usize];
+                    let ci = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                    let _ = tx.send(CollabMsg::Avatar(uid, ci));
+                    if let Some(c) = &ctx {
+                        c.request_repaint();
+                    }
+                }
+            });
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         std::thread::spawn(move || {
             let Some(api) = factory() else { return };
             let Ok(urls) = api.user_headshot_urls(&missing) else { return };
@@ -487,6 +511,28 @@ impl Editor {
             .and_then(|c| c.try_lock().ok().and_then(|g| g.as_ref().map(|cl| cl.user_id())));
         let factory = self.cloud.factory(self.game.account.shared_client());
         let tx = self.collaborate.tx.clone();
+        #[cfg(target_arch = "wasm32")]
+        {
+            let ctx = self.collaborate.repaint_ctx.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                let res = match factory() {
+                    Some(api) => api
+                        .fetch_collaborators_async(universe_id, origin.as_ref(), current_user_id)
+                        .await
+                        .map_err(|e| e.to_string()),
+                    None => Err("Sign in to Roblox to manage collaborators.".into()),
+                };
+                let _ = tx.send(CollabMsg::Loaded {
+                    gen,
+                    universe_id,
+                    res,
+                });
+                if let Some(c) = &ctx {
+                    c.request_repaint();
+                }
+            });
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         std::thread::spawn(move || {
             let res = match factory() {
                 Some(api) => api
@@ -510,6 +556,24 @@ impl Editor {
         self.collaborate.search_sent_query = query.clone();
         let factory = self.cloud.factory(self.game.account.shared_client());
         let tx = self.collaborate.tx.clone();
+        #[cfg(target_arch = "wasm32")]
+        {
+            let ctx = self.collaborate.repaint_ctx.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                let res = match factory() {
+                    Some(api) => api
+                        .search_collaborators_async(&query)
+                        .await
+                        .map_err(|e| e.to_string()),
+                    None => Err("Sign in to search collaborators.".into()),
+                };
+                let _ = tx.send(CollabMsg::Searched { gen, query, res });
+                if let Some(c) = &ctx {
+                    c.request_repaint();
+                }
+            });
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         std::thread::spawn(move || {
             let res = match factory() {
                 Some(api) => api.search_collaborators(&query).map_err(|e| e.to_string()),
@@ -531,6 +595,28 @@ impl Editor {
         self.collaborate.status_err = None;
         let factory = self.cloud.factory(self.game.account.shared_client());
         let tx = self.collaborate.tx.clone();
+        #[cfg(target_arch = "wasm32")]
+        {
+            let ctx = self.collaborate.repaint_ctx.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                let res = match factory() {
+                    Some(api) => api
+                        .save_collaborator_changes_async(universe_id, &grants, &revokes)
+                        .await
+                        .map_err(|e| e.to_string()),
+                    None => Err("Sign in to save collaborator changes.".into()),
+                };
+                let _ = tx.send(CollabMsg::Saved {
+                    gen,
+                    universe_id,
+                    res,
+                });
+                if let Some(c) = &ctx {
+                    c.request_repaint();
+                }
+            });
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         std::thread::spawn(move || {
             let res = match factory() {
                 Some(api) => api
@@ -554,6 +640,28 @@ impl Editor {
         self.collaborate.status_err = None;
         let factory = self.cloud.factory(self.game.account.shared_client());
         let tx = self.collaborate.tx.clone();
+        #[cfg(target_arch = "wasm32")]
+        {
+            let ctx = self.collaborate.repaint_ctx.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                let res = match factory() {
+                    Some(api) => api
+                        .set_team_create_enabled_async(universe_id, enabled)
+                        .await
+                        .map_err(|e| e.to_string()),
+                    None => Err("Sign in to update Team Create.".into()),
+                };
+                let _ = tx.send(CollabMsg::TeamCreateToggled {
+                    gen,
+                    universe_id,
+                    res,
+                });
+                if let Some(c) = &ctx {
+                    c.request_repaint();
+                }
+            });
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         std::thread::spawn(move || {
             let res = match factory() {
                 Some(api) => api
@@ -698,6 +806,10 @@ impl Editor {
 
     /// Studio's Manage Collaborators window (`self.cloud.live_collaborators_open`).
     pub fn collaborate_window(&mut self, ctx: &egui::Context) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.collaborate.repaint_ctx = Some(ctx.clone());
+        }
         if !self.cloud.live_collaborators_open {
             self.collaborate.was_open = false;
             return;

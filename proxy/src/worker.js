@@ -8,6 +8,7 @@
 
 const RBX_HOST_RE = /^([a-z0-9-]+\.)+(roblox\.com|rbxcdn\.com)$/i;
 const RBXCDN_HOST_RE = /^([a-z0-9-]+\.)+rbxcdn\.com$/i;
+const REALTIME_HOST_RE = /^realtime[a-z0-9-]*\.roblox\.com$/i;
 const DEFAULT_ALLOWED_ORIGINS = [
   "https://web.rustudio.org",
   "https://rustudio.org",
@@ -49,7 +50,7 @@ function corsHeaders(origin, requestOrigin, allowedOrigins) {
     "Access-Control-Allow-Headers":
       "Content-Type, Accept, x-csrf-token, x-rbx-cookie, x-rbx-user-agent, robloxctx-authenticated-userid, roblox-place-id, roblox-universe-id, requester, playercount, rbx-use-universe-rate-limiting, content-md5, if-match, if-none-match, roblox-object-attributes, roblox-object-userids",
     "Access-Control-Expose-Headers":
-      "x-csrf-token, x-rbx-set-cookie, rblx-challenge-id, etag, content-md5, retry-after, roblox-object-version-id, roblox-object-created-time, roblox-object-version-created-time, roblox-object-attributes, roblox-object-userids",
+      "x-csrf-token, x-rbx-set-cookie, rblx-challenge-id, etag, content-md5, retry-after, roblox-assetversionnumber, roblox-object-version-id, roblox-object-created-time, roblox-object-version-created-time, roblox-object-attributes, roblox-object-userids",
     "Access-Control-Max-Age": "86400",
     Vary: "Origin",
   };
@@ -88,6 +89,10 @@ export async function handleRequest(request, env = {}, fetchImpl = fetch) {
 
   if (request.method === "POST" && url.pathname === "/__diag") {
     return new Response(null, { status: 204 });
+  }
+
+  if (url.pathname.startsWith("/__rbx_ws/")) {
+    return handleRbxWsUpgrade(request, url, origin, allowedOrigins, env, fetchImpl);
   }
 
   if (!url.pathname.startsWith("/__rbx/")) {
@@ -225,7 +230,7 @@ export async function handleRequest(request, env = {}, fetchImpl = fetch) {
     isPublicCdnAsset && upstream.ok ? "public, max-age=86400" : "no-store"
   );
 
-  for (const name of ["content-type", "x-csrf-token", "rblx-challenge-id"]) {
+  for (const name of ["content-type", "x-csrf-token", "rblx-challenge-id", "roblox-assetversionnumber"]) {
     const val = upstream.headers.get(name);
     if (val) outHeaders.set(name, val);
   }
@@ -250,6 +255,127 @@ export async function handleRequest(request, env = {}, fetchImpl = fetch) {
     status: upstream.status,
     headers: outHeaders,
   });
+}
+
+async function handleRbxWsUpgrade(request, url, origin, allowedOrigins, env, fetchImpl) {
+  if (!isOriginAllowed(origin, url.origin, allowedOrigins)) {
+    return new Response("Forbidden origin", { status: 403 });
+  }
+  if ((request.headers.get("Upgrade") || "").toLowerCase() !== "websocket") {
+    return new Response("Expected WebSocket upgrade", { status: 426 });
+  }
+
+  const rest = url.pathname.slice("/__rbx_ws/".length);
+  const slash = rest.indexOf("/");
+  const host = (slash === -1 ? rest : rest.slice(0, slash)).toLowerCase();
+  const upstreamPath = slash === -1 ? "/" : rest.slice(slash);
+  if (!REALTIME_HOST_RE.test(host)) {
+    return new Response("Disallowed WebSocket relay host", { status: 403 });
+  }
+
+  // Keep authenticated egress IP consistent with `/__rbx/` passthrough origin.
+  const passthroughHost =
+    typeof env?.PASSTHROUGH_AUTH_HOST === "string"
+      ? env.PASSTHROUGH_AUTH_HOST.trim().toLowerCase()
+      : "";
+  if (passthroughHost && url.hostname.toLowerCase() === passthroughHost) {
+    return fetchImpl(request);
+  }
+
+  if (typeof WebSocketPair === "undefined") {
+    return new Response("WebSocketPair unavailable", { status: 501 });
+  }
+
+  const pair = new WebSocketPair();
+  const [client, server] = Object.values(pair);
+  server.accept();
+
+  const targetUrl = `https://${host}${upstreamPath}${url.search}`;
+  let upstreamWs = null;
+  let authed = false;
+  const queued = [];
+
+  server.addEventListener("message", async (ev) => {
+    if (!authed) {
+      let msg;
+      try {
+        msg = JSON.parse(typeof ev.data === "string" ? ev.data : "");
+      } catch {
+        server.close(4002, "Invalid auth JSON");
+        return;
+      }
+      if (!msg || msg.__rsw_auth !== true || typeof msg.cookie !== "string" || !msg.cookie.trim()) {
+        server.close(4003, "Missing auth cookie");
+        return;
+      }
+      authed = true;
+      const reqUa = String(msg.userAgent || "")
+        .replace(/[\r\n]+/g, " ")
+        .trim()
+        .slice(0, 180);
+      const allowedUa =
+        reqUa.startsWith("RobloxStudio/WinInet") || reqUa.startsWith("Roblox/WinInet")
+          ? reqUa
+          : "RobloxStudio/WinInet";
+      const cleanCookie = msg.cookie.replace(/[\r\n]+/g, "").trim();
+      try {
+        const upResp = await fetchImpl(targetUrl, {
+          headers: {
+            Upgrade: "websocket",
+            "User-Agent": allowedUa,
+            Cookie: `.ROBLOSECURITY=${cleanCookie}`,
+          },
+        });
+        const ws = upResp.webSocket;
+        if (!ws) {
+          server.close(1011, "Upstream did not upgrade");
+          return;
+        }
+        ws.accept();
+        upstreamWs = ws;
+        ws.addEventListener("message", (uev) => {
+          try {
+            server.send(uev.data);
+          } catch {}
+        });
+        ws.addEventListener("close", (cev) => {
+          try {
+            server.close(cev.code || 1000, cev.reason || "");
+          } catch {}
+        });
+        ws.addEventListener("error", () => {
+          try {
+            server.close(1011, "Upstream error");
+          } catch {}
+        });
+        server.send('{"__rsw_ready":true}');
+        for (const q of queued.splice(0)) {
+          ws.send(q);
+        }
+      } catch {
+        server.close(1011, "Upstream connect failed");
+      }
+      return;
+    }
+
+    if (upstreamWs) {
+      try {
+        upstreamWs.send(ev.data);
+      } catch {}
+    } else if (queued.length < 32) {
+      queued.push(ev.data);
+    }
+  });
+
+  server.addEventListener("close", () => {
+    if (upstreamWs) {
+      try {
+        upstreamWs.close();
+      } catch {}
+    }
+  });
+
+  return new Response(null, { status: 101, webSocket: client });
 }
 
 export default {

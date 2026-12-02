@@ -16,6 +16,7 @@
 
 pub mod api;
 pub mod categories;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod cli;
 pub mod glue;
 pub mod insert;
@@ -24,15 +25,23 @@ pub mod preview;
 pub mod thumbs;
 pub mod ui;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Instant;
+#[cfg(target_arch = "wasm32")]
+use std::sync::{Arc, Mutex};
+use rustudio_core::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(not(target_arch = "wasm32"))]
 use api::{Failure, Filters, Http, ListReq, Source};
+#[cfg(target_arch = "wasm32")]
+use api::{Failure, Filters, ListReq, Source, WebHttp};
 use categories::{Kind, Tab};
 use model::{Asset, Page};
 
@@ -131,9 +140,12 @@ pub enum Msg {
     Sent { what: String, result: Result<(), Failure> },
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 type Task = Box<dyn FnOnce(&dyn Http) -> Option<Msg> + Send>;
 
-/// A fixed pool of worker threads running tasks against the current Http.
+/// A fixed pool of worker threads running tasks against the current Http
+/// (or browser async tasks over `wasm_bindgen_futures::spawn_local` on wasm32).
+#[cfg(not(target_arch = "wasm32"))]
 pub struct Pool {
     queue: Arc<(Mutex<VecDeque<Task>>, Condvar)>,
     http: Arc<Mutex<Arc<dyn Http>>>,
@@ -143,6 +155,7 @@ pub struct Pool {
     pub busy: Arc<AtomicUsize>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Default for Pool {
     fn default() -> Self {
         let (tx, rx) = channel();
@@ -157,6 +170,7 @@ impl Default for Pool {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Pool {
     const WORKERS: usize = 4;
 
@@ -217,7 +231,77 @@ impl Pool {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn busy_hint(_b: &AtomicUsize) {}
+
+#[cfg(target_arch = "wasm32")]
+pub struct Pool {
+    http: Arc<Mutex<Arc<WebHttp>>>,
+    tx: Sender<Msg>,
+    pub rx: Receiver<Msg>,
+    pub busy: Arc<AtomicUsize>,
+    ctx: Arc<Mutex<Option<egui::Context>>>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Default for Pool {
+    fn default() -> Self {
+        let (tx, rx) = channel();
+        Pool {
+            http: Arc::new(Mutex::new(Arc::new(WebHttp::anon()))),
+            tx,
+            rx,
+            busy: Arc::new(AtomicUsize::new(0)),
+            ctx: Arc::new(Mutex::new(None)),
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Pool {
+    pub fn set_http(&self, h: Arc<WebHttp>) {
+        if let Ok(mut g) = self.http.lock() {
+            *g = h;
+        }
+    }
+
+    pub fn http(&self) -> Arc<WebHttp> {
+        self.http.lock().map(|g| g.clone()).unwrap_or_else(|_| Arc::new(WebHttp::anon()))
+    }
+
+    pub fn set_ctx(&self, ctx: &egui::Context) {
+        if let Ok(mut g) = self.ctx.lock() {
+            if g.is_none() {
+                *g = Some(ctx.clone());
+            }
+        }
+    }
+
+    pub fn spawn_web<F>(&self, f: impl FnOnce(Arc<WebHttp>) -> F + 'static)
+    where
+        F: std::future::Future<Output = Option<Msg>> + 'static,
+    {
+        let h = self.http();
+        let tx = self.tx.clone();
+        let busy = self.busy.clone();
+        let ctx = self.ctx.lock().ok().and_then(|g| g.clone());
+        busy.fetch_add(1, Ordering::SeqCst);
+        wasm_bindgen_futures::spawn_local(async move {
+            let out = f(h).await;
+            busy.fetch_sub(1, Ordering::SeqCst);
+            if let Some(m) = out {
+                let _ = tx.send(m);
+            }
+            if let Some(c) = ctx {
+                c.request_repaint();
+            }
+        });
+    }
+
+    pub fn queued(&self) -> usize {
+        self.busy.load(Ordering::Relaxed)
+    }
+}
 
 /// An insert in progress (the line under the search bar).
 #[derive(Debug)]
@@ -344,7 +428,10 @@ impl Default for Toolbox {
             preview: preview::Previews::default(),
             log: Vec::new(),
             ui: ui::UiState::default(),
+            #[cfg(not(target_arch = "wasm32"))]
             dry_run: std::env::var_os("RUSTUDIO_TOOLBOX_DRY_RUN").is_some_and(|v| v != "0"),
+            #[cfg(target_arch = "wasm32")]
+            dry_run: false,
             sent: Vec::new(),
             harness: serde_json::Map::new(),
             frame_ms: Vec::new(),
@@ -353,6 +440,7 @@ impl Default for Toolbox {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn persist_path() -> std::path::PathBuf {
     if let Some(p) = std::env::var_os("RUSTUDIO_TOOLBOX_STATE") {
         return p.into();
@@ -360,8 +448,18 @@ fn persist_path() -> std::path::PathBuf {
     rustudio_core::paths::config().join("rustudio").join("toolbox.json")
 }
 
+#[cfg(target_arch = "wasm32")]
+const WEB_PERSIST_KEY: &str = "rustudio_toolbox_state";
+
 fn load_persist() -> Persist {
+    #[cfg(not(target_arch = "wasm32"))]
     let mut p: Persist = std::fs::read_to_string(persist_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    #[cfg(target_arch = "wasm32")]
+    let mut p: Persist = web_sys::window()
+        .and_then(|w| w.local_storage().ok().flatten())
+        .and_then(|s| s.get_item(WEB_PERSIST_KEY).ok().flatten())
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
     if p.nav.is_empty() {
         p.nav.push(Nav::Home);
     }
@@ -382,10 +480,16 @@ impl Toolbox {
         if now_in == self.signed_in && uid == self.user_id {
             return;
         }
+        #[cfg(not(target_arch = "wasm32"))]
         let h: Arc<dyn Http> = match s {
             Some((_, uid)) if std::env::var_os("RUSTUDIO_TOOLBOX_OFFLINE").is_some() => Arc::new(api::OfflineHttp(uid)),
             Some((s, _)) => Arc::new(api::SessionHttp(s)),
             None => Arc::new(api::AnonHttp),
+        };
+        #[cfg(target_arch = "wasm32")]
+        let h: Arc<WebHttp> = match s {
+            Some((s, _)) => Arc::new(WebHttp::from_session(s)),
+            None => Arc::new(WebHttp::anon()),
         };
         self.pool.set_http(h.clone());
         self.thumbs.set_http(h);
@@ -409,6 +513,7 @@ impl Toolbox {
     }
 
     /// Test seam: a fixed Http (fixtures).
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn set_http(&mut self, h: Arc<dyn Http>) {
         self.signed_in = h.signed_in();
         self.user_id = h.user_id();
@@ -445,8 +550,15 @@ impl Toolbox {
             return;
         }
         let req = r.clone();
+        #[cfg(not(target_arch = "wasm32"))]
         self.pool.run(move |h| {
             let result = api::fetch_page(h, &req, cursor.as_deref(), &|| false);
+            Some(Msg::Page { req, cursor, result })
+        });
+        #[cfg(target_arch = "wasm32")]
+        self.pool.spawn_web(move |h| async move {
+            let never = AtomicBool::new(false);
+            let result = api::fetch_page_async(&h, &req, cursor.as_deref(), &never).await;
             Some(Msg::Page { req, cursor, result })
         });
     }
@@ -483,8 +595,15 @@ impl Toolbox {
         for &i in &ids {
             self.assets.entry(i).or_insert_with(|| Asset { id: i, ..Default::default() });
         }
+        #[cfg(not(target_arch = "wasm32"))]
         self.pool.run(move |h| {
             let found = api::fetch_details(h, &ids, &|| false).unwrap_or_default();
+            Some(Msg::Details(ids, found))
+        });
+        #[cfg(target_arch = "wasm32")]
+        self.pool.spawn_web(move |h| async move {
+            let never = AtomicBool::new(false);
+            let found = api::fetch_details_async(&h, &ids, &never).await.unwrap_or_default();
             Some(Msg::Details(ids, found))
         });
     }
@@ -508,10 +627,20 @@ impl Toolbox {
         let kind = categories::find(&cat).map(|c| c.kind).unwrap_or(Kind::Model);
         let others: Vec<(&'static str, Kind)> = SUGGEST_OTHERS.iter().filter(|o| categories::top_of(&cat).key != **o && !(cat == "models" && **o == "3d")).filter_map(|o| Some((*o, categories::find(o)?.kind))).collect();
         let t = text.to_string();
+        #[cfg(not(target_arch = "wasm32"))]
         self.pool.run(move |h| {
             let current = api::fetch_suggestions(h, kind, &t);
             let others = others.into_iter().map(|(k, kind)| (k, api::fetch_suggestions(h, kind, &t))).collect();
             Some(Msg::Suggest { key, current, others })
+        });
+        #[cfg(target_arch = "wasm32")]
+        self.pool.spawn_web(move |h| async move {
+            let current = api::fetch_suggestions_async(&h, kind, &t).await;
+            let mut other_res = Vec::with_capacity(others.len());
+            for (k, kind) in others {
+                other_res.push((k, api::fetch_suggestions_async(&h, kind, &t).await));
+            }
+            Some(Msg::Suggest { key, current, others: other_res })
         });
     }
 
@@ -556,7 +685,10 @@ impl Toolbox {
             return;
         }
         self.groups = Some(Ok(Vec::new()));
+        #[cfg(not(target_arch = "wasm32"))]
         self.pool.run(|h| Some(Msg::Groups(api::fetch_groups(h))));
+        #[cfg(target_arch = "wasm32")]
+        self.pool.spawn_web(|h| async move { Some(Msg::Groups(api::fetch_groups_async(&h).await)) });
     }
 
     pub fn want_favorites(&mut self, id: u64) {
@@ -564,7 +696,14 @@ impl Toolbox {
             return;
         }
         self.favorites.insert(id, (None, None));
+        #[cfg(not(target_arch = "wasm32"))]
         self.pool.run(move |h| Some(Msg::Favorites { id, count: api::favorite_count(h, id), mine: api::is_favorited(h, id) }));
+        #[cfg(target_arch = "wasm32")]
+        self.pool.spawn_web(move |h| async move {
+            let count = api::favorite_count_async(&h, id).await;
+            let mine = api::is_favorited_async(&h, id).await;
+            Some(Msg::Favorites { id, count, mine })
+        });
     }
 
     pub fn want_owned(&mut self, id: u64) {
@@ -572,7 +711,12 @@ impl Toolbox {
             return;
         }
         self.owned.insert(id, false);
+        #[cfg(not(target_arch = "wasm32"))]
         self.pool.run(move |h| api::owns(h, id).ok().map(|owned| Msg::Owned { id, owned }));
+        #[cfg(target_arch = "wasm32")]
+        self.pool.spawn_web(move |h| async move {
+            api::owns_async(&h, id).await.ok().map(|owned| Msg::Owned { id, owned })
+        });
     }
 
     /// Account-changing buttons (vote, favorite): built exactly; sent only
@@ -584,6 +728,7 @@ impl Toolbox {
             return;
         }
         let what = what.to_string();
+        #[cfg(not(target_arch = "wasm32"))]
         self.pool.run(move |h| {
             let r = h.send(m.method, &m.url, "application/json", m.body.as_bytes());
             let result = match r {
@@ -592,6 +737,53 @@ impl Toolbox {
                 Err(e) => Err(Failure::Offline(e)),
             };
             Some(Msg::Sent { what, result })
+        });
+        #[cfg(target_arch = "wasm32")]
+        self.pool.spawn_web(move |h| async move {
+            let r = h.send(m.method, &m.url, "application/json", m.body.as_bytes()).await;
+            let result = match r {
+                Ok((st, _)) if (200..300).contains(&st) => Ok(()),
+                Ok((st, t)) => Err(Failure::from_status(st, &t)),
+                Err(e) => Err(Failure::Offline(e)),
+            };
+            Some(Msg::Sent { what, result })
+        });
+    }
+
+    /// Downloads and decodes the 3D preview model for a detail page.
+    pub fn load_preview(&mut self, id: u64) {
+        self.preview.start(id);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.pool.run(move |h| {
+            let r = insert::download(h, id, &|| false)
+                .and_then(|b| rustudio_core::doc::Document::decode(&b).map_err(api::Failure::Other));
+            Some(Msg::PreviewModel { id, result: r })
+        });
+        #[cfg(target_arch = "wasm32")]
+        self.pool.spawn_web(move |h| async move {
+            let never = AtomicBool::new(false);
+            let r = insert::download_async(&h, id, &never)
+                .await
+                .and_then(|b| rustudio_core::doc::Document::decode(&b).map_err(api::Failure::Other));
+            Some(Msg::PreviewModel { id, result: r })
+        });
+    }
+
+    /// Reports an insert to Roblox's insert-tracking endpoint (updates Recent).
+    pub fn track_insert(&mut self, id: u64) {
+        if self.dry_run {
+            return;
+        }
+        let m = api::insert_tracking_request(id);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.pool.run(move |h| {
+            let _ = h.post(&m.url, "application/json", b"");
+            None::<Msg>
+        });
+        #[cfg(target_arch = "wasm32")]
+        self.pool.spawn_web(move |h| async move {
+            let _ = h.post(&m.url, "application/json", b"").await;
+            None::<Msg>
         });
     }
 
@@ -603,9 +795,15 @@ impl Toolbox {
         let stage = Arc::new(AtomicUsize::new(0));
         let cancel = Arc::new(AtomicBool::new(false));
         self.inserts.push(InsertJob { job, id, name: asset.name.clone(), stage: stage.clone(), cancel: cancel.clone(), started: Instant::now() });
+        #[cfg(not(target_arch = "wasm32"))]
         self.pool.run(move |h| {
             let c = cancel.clone();
             let r = insert::prepare(h, job, asset, target, &move || c.load(Ordering::Relaxed), &|s| stage.store(s, Ordering::Relaxed));
+            Some(Msg::Insert(r.map_err(|e| (job, id, e))))
+        });
+        #[cfg(target_arch = "wasm32")]
+        self.pool.spawn_web(move |h| async move {
+            let r = insert::prepare_async(&h, job, asset, target, cancel, stage).await;
             Some(Msg::Insert(r.map_err(|e| (job, id, e))))
         });
         job
@@ -614,6 +812,14 @@ impl Toolbox {
     pub fn cancel_insert(&mut self, job: u64) {
         if let Some(j) = self.inserts.iter().find(|j| j.job == job) {
             j.cancel.store(true, Ordering::Relaxed);
+        }
+        self.inserts.retain(|j| j.job != job);
+        self.pending_drop_targets.remove(&job);
+        if matches!(
+            &self.ask,
+            Some(Ask::Scripts { ready, .. } | Ask::ToolHome { ready }) if ready.job == job
+        ) {
+            self.ask = None;
         }
     }
 
@@ -743,6 +949,7 @@ impl Toolbox {
             if self.player.loading != Some(id) {
                 self.player.loading = Some(id);
                 self.player.error = None;
+                #[cfg(not(target_arch = "wasm32"))]
                 self.pool.run(move |h| {
                     let r = (|| {
                         let a = api::fetch_details(h, &[id], &|| false).ok().and_then(|d| d.into_iter().next());
@@ -751,6 +958,17 @@ impl Toolbox {
                         }
                         insert::download(h, id, &|| false).map(Arc::new)
                     })();
+                    Some(Msg::AudioBytes { id, result: r })
+                });
+                #[cfg(target_arch = "wasm32")]
+                self.pool.spawn_web(move |h| async move {
+                    let never = AtomicBool::new(false);
+                    let a = api::fetch_details_async(&h, &[id], &never).await.ok().and_then(|d| d.into_iter().next());
+                    let r = if a.as_ref().is_some_and(|a| a.type_id != 0 && a.type_id != 3) {
+                        Err(Failure::Other("Not an audio asset.".into()))
+                    } else {
+                        insert::download_async(&h, id, &never).await.map(Arc::new)
+                    };
                     Some(Msg::AudioBytes { id, result: r })
                 });
             }
@@ -785,13 +1003,24 @@ impl Toolbox {
         if self.saved.as_deref() == Some(t.as_str()) {
             return;
         }
-        let p = persist_path();
-        if let Some(d) = p.parent() {
-            let _ = std::fs::create_dir_all(d);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let p = persist_path();
+            if let Some(d) = p.parent() {
+                let _ = std::fs::create_dir_all(d);
+            }
+            let tmp = p.with_extension("json.tmp");
+            if std::fs::write(&tmp, &t).is_ok() && std::fs::rename(&tmp, &p).is_ok() {
+                self.saved = Some(t);
+            }
         }
-        let tmp = p.with_extension("json.tmp");
-        if std::fs::write(&tmp, &t).is_ok() && std::fs::rename(&tmp, &p).is_ok() {
-            self.saved = Some(t);
+        #[cfg(target_arch = "wasm32")]
+        {
+            if let Some(s) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
+                if s.set_item(WEB_PERSIST_KEY, &t).is_ok() {
+                    self.saved = Some(t);
+                }
+            }
         }
     }
 
@@ -1015,7 +1244,7 @@ pub fn suggestion_rows(cat: &str, text: &str, current: &[String], others: &[(&'s
     rows
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use api::tests::Mock;

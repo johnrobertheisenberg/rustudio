@@ -539,11 +539,9 @@ hub:ToggleVisibility()"#,
             // GameSettings.lua: each ValueChanged plays VolumeChangeSound
             // (rbxasset://sounds/uuhhh.mp3) from the start at Volume = level / 10.
             if changed {
-                if let Some(b) = rustudio_core::assets::resolve("rbxasset://sounds/uuhhh.mp3", None)
-                    .and_then(|p| std::fs::read(p).ok())
-                {
+                if let Some(b) = rustudio_core::assets::read_local_bytes("rbxasset://sounds/uuhhh.mp3", None) {
                     let a = g.audio.get_or_insert_with(rustudio_engine::audio::Audio::new);
-                    let _ = a.play(u64::MAX, std::sync::Arc::new(b), f, 1.0, false, 0.0, Default::default());
+                    let _ = a.play(u64::MAX, b, f, 1.0, false, 0.0, Default::default());
                 }
             }
         }

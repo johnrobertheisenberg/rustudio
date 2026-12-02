@@ -42,13 +42,15 @@ jobs:
         run: WASI_SDK_PATH="$HOME/.local/wasi-sdk" cargo check -p rustudio-web --target wasm32-unknown-unknown --locked
       - name: Guard against wasm32 runtime panics
         run: python3 tools/web/check-wasm-panics.py
-      - name: Test Team Create UDP & Web MCP relays
+      - name: Test Team Create UDP, Web MCP, and Realtime WS relays
         run: |
           node --check scripts/serve-web.mjs
           node --check scripts/tc-udp-relay.mjs
           node --check scripts/mcp-relay.mjs
+          node --check scripts/rbx-ws-relay.mjs
           node --test scripts/tc-udp-relay.test.mjs
           node --test scripts/mcp-relay.test.mjs
+          node --test scripts/rbx-ws-relay.test.mjs
       - name: Test Cloudflare Worker proxy
         working-directory: proxy
         run: npm test

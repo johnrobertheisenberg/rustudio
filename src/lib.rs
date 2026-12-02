@@ -25,7 +25,6 @@ pub mod command_bar;
 pub mod asset_manager;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod plugin_store;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod toolbox;
 pub mod ui_pointer;
 #[cfg(not(target_arch = "wasm32"))]
@@ -38,9 +37,7 @@ pub mod ribbon_quick;
 pub mod macos;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod cloud_ui;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod collaborate_ui;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod game_settings_ui;
 pub mod join_ui;
 pub mod app;
@@ -72,6 +69,7 @@ pub mod drafts_panel;
 pub mod live_drafts;
 pub mod live_sync;
 pub mod mcp;
+pub mod assistant;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod file_sync;
 pub mod layout_store;
@@ -135,10 +133,10 @@ pub mod plugin_host {
 }
 #[cfg(target_arch = "wasm32")]
 pub use wasm_stubs::{
-    asset_manager, char_builder, cloud_ui, collaborate_ui, file_sync, frame_watchdog, game_settings_ui,
+    asset_manager, char_builder, cloud_ui, file_sync, frame_watchdog,
     hypr, native_loop, plugin_store, project,
     project_config, project_export, project_sync, project_ui, selftest, studio_hooks,
-    toolbox, ui_shots, update,
+    ui_shots, update,
 };
 
 #[cfg(not(target_arch = "wasm32"))]

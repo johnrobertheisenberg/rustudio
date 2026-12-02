@@ -13,7 +13,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::Read;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
 #[cfg(target_arch = "wasm32")]
@@ -155,7 +155,14 @@ impl DynamicRbxStore {
 
 static LOADED: AtomicBool = AtomicBool::new(false);
 static BG_LOADING: AtomicUsize = AtomicUsize::new(0);
+static GENERATION: AtomicU64 = AtomicU64::new(0);
 static BUNDLE: LazyLock<RwLock<Bundle>> = LazyLock::new(|| RwLock::new(Bundle::default()));
+
+/// Bumped whenever files are added to the VFS or a background pack finishes
+/// loading, so the renderer retries `rbxasset://` assets that were pending.
+pub fn generation() -> u64 {
+    GENERATION.load(Ordering::Acquire)
+}
 
 /// Marks a background Studio asset pack download as in-flight so `rbxasset://`
 /// lookups return `Fetch::Pending` instead of permanently failing before the
@@ -167,12 +174,34 @@ pub fn begin_bg_load() {
 /// Balances a prior [`begin_bg_load`] call once the background pack finishes.
 pub fn end_bg_load() {
     let _ = BG_LOADING.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| Some(n.saturating_sub(1)));
+    GENERATION.fetch_add(1, Ordering::Release);
 }
 
 /// True while background Studio asset packs (`studio-extra`, `studio-coreui`)
 /// are still downloading and unpacking into the VFS.
 pub fn is_bg_loading() -> bool {
     BG_LOADING.load(Ordering::Acquire) > 0
+}
+
+/// On `wasm32`, lazily starts a one-time CDN download of `content-sounds.zip`
+/// (plus classic Oof) if a `rbxasset://sounds/*` asset is requested after boot
+/// and wasn't present in the loaded pack (e.g. mobile browsers that skipped
+/// `studio-extra.pack.gz`). Returns `true` if a load is now in flight.
+#[cfg(target_arch = "wasm32")]
+pub fn ensure_sounds_loading() -> bool {
+    static SOUNDS_STARTED: AtomicBool = AtomicBool::new(false);
+    if SOUNDS_STARTED.swap(true, Ordering::AcqRel) {
+        return is_bg_loading();
+    }
+    begin_bg_load();
+    wasm_bindgen_futures::spawn_local(async move {
+        match cdn::load_sounds_from_cdn().await {
+            Ok(n) => log::info!("Loaded Studio sounds from Roblox CDN ({n} files)"),
+            Err(e) => log::warn!("Studio sounds CDN fetch failed: {e}"),
+        }
+        end_bg_load();
+    });
+    true
 }
 static RBX_DYNAMIC: LazyLock<Mutex<DynamicRbxStore>> =
     LazyLock::new(|| Mutex::new(DynamicRbxStore::default()));
@@ -269,6 +298,7 @@ pub fn install_bundle(gz_bytes: &[u8]) -> Result<usize, String> {
     }
 
     LOADED.store(true, Ordering::Release);
+    GENERATION.fetch_add(1, Ordering::Release);
     Ok(added)
 }
 
@@ -281,6 +311,7 @@ pub fn insert_studio_file(orig_path: &str, data: Vec<u8>) -> Result<(), String> 
     let mut b = BUNDLE.write().map_err(|_| "studio vfs poisoned".to_string())?;
     b.insert_entry(orig_path, data, mobile);
     LOADED.store(true, Ordering::Release);
+    GENERATION.fetch_add(1, Ordering::Release);
     Ok(())
 }
 
@@ -377,6 +408,7 @@ pub fn install_zip_entries(
 
     if added > 0 {
         LOADED.store(true, Ordering::Release);
+        GENERATION.fetch_add(1, Ordering::Release);
     }
     Ok(added)
 }

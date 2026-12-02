@@ -314,6 +314,8 @@ pub struct GameSettingsState {
 
     tx: Sender<WorkerMsg>,
     rx: Receiver<WorkerMsg>,
+    #[cfg(target_arch = "wasm32")]
+    repaint_ctx: Option<egui::Context>,
 }
 
 impl Default for GameSettingsState {
@@ -347,12 +349,15 @@ impl Default for GameSettingsState {
             dev_product_draft: None,
             tx,
             rx,
+            #[cfg(target_arch = "wasm32")]
+            repaint_ctx: None,
         }
     }
 }
 
-// ------------------------------------------------------------------ Local Secrets disk store
+// ------------------------------------------------------------------ Local Secrets store
 
+#[cfg(not(target_arch = "wasm32"))]
 fn secrets_path() -> PathBuf {
     dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from("."))
@@ -362,20 +367,45 @@ fn secrets_path() -> PathBuf {
 
 /// Loads Studio-compatible `StudioService.Secrets` JSON (`{ "name": ["base64", "domain"] }`).
 pub fn load_local_secrets() -> Vec<SecretRow> {
-    let Ok(text) = std::fs::read_to_string(secrets_path()) else {
-        return Vec::new();
-    };
-    parse_secrets_json(&text)
+    #[cfg(target_arch = "wasm32")]
+    {
+        let Some(text) = web_sys::window()
+            .and_then(|w| w.local_storage().ok().flatten())
+            .and_then(|s| s.get_item("rustudio_local_secrets_v1").ok().flatten())
+        else {
+            return Vec::new();
+        };
+        return parse_secrets_json(&text);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let Ok(text) = std::fs::read_to_string(secrets_path()) else {
+            return Vec::new();
+        };
+        parse_secrets_json(&text)
+    }
 }
 
 /// Saves Studio-compatible `StudioService.Secrets` JSON (`{ "name": ["base64", "domain"] }`).
 pub fn save_local_secrets(rows: &[SecretRow]) -> Result<(), String> {
-    let path = secrets_path();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
     let text = encode_secrets_json(rows);
-    std::fs::write(&path, text).map_err(|e| e.to_string())
+    #[cfg(target_arch = "wasm32")]
+    {
+        let storage = web_sys::window()
+            .and_then(|w| w.local_storage().ok().flatten())
+            .ok_or_else(|| "Browser localStorage is unavailable".to_string())?;
+        storage
+            .set_item("rustudio_local_secrets_v1", &text)
+            .map_err(|e| format!("Failed to save local secrets: {e:?}"))
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let path = secrets_path();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(&path, text).map_err(|e| e.to_string())
+    }
 }
 
 pub fn parse_secrets_json(text: &str) -> Vec<SecretRow> {
@@ -811,6 +841,27 @@ impl Editor {
         self.game_settings.load_error = None;
         let api = self.cloud.factory(self.game.account.shared_client());
         let tx = self.game_settings.tx.clone();
+        #[cfg(target_arch = "wasm32")]
+        {
+            let ctx = self.game_settings.repaint_ctx.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                let result = match api() {
+                    Some(a) => a
+                        .fetch_game_settings_async(universe_id, root_place_id)
+                        .await
+                        .map_err(|e| e.0),
+                    None => Err(
+                        "Sign in to your Roblox account to load and edit cloud experience settings."
+                            .into(),
+                    ),
+                };
+                let _ = tx.send(WorkerMsg::Loaded { universe_id, result });
+                if let Some(c) = &ctx {
+                    c.request_repaint();
+                }
+            });
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         std::thread::spawn(move || {
             let result = match api() {
                 Some(a) => a.fetch_game_settings(universe_id, root_place_id).map_err(|e| e.0),
@@ -830,6 +881,22 @@ impl Editor {
         self.game_settings.remote_requested.insert(asset_id, true);
         let api = self.cloud.factory(self.game.account.shared_client());
         let tx = self.game_settings.tx.clone();
+        #[cfg(target_arch = "wasm32")]
+        {
+            let ctx = self.game_settings.repaint_ctx.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                let Some(a) = api() else { return };
+                if let Ok(bytes) = a.fetch_asset_thumbnail_bytes_async(asset_id, size).await {
+                    if let Some(image) = decode_color_image(&bytes) {
+                        let _ = tx.send(WorkerMsg::ImageLoaded { asset_id, image });
+                        if let Some(c) = &ctx {
+                            c.request_repaint();
+                        }
+                    }
+                }
+            });
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         std::thread::spawn(move || {
             let Some(a) = api() else { return };
             if let Ok(bytes) = a.fetch_asset_thumbnail_bytes(asset_id, size) {
@@ -846,15 +913,21 @@ impl Editor {
             self.game_settings.save_status = Some(Err(format!("Could not read {}", path.display())));
             return;
         };
-        if bytes.len() > MAX_IMAGE_BYTES {
-            self.game_settings.save_status = Some(Err("Image exceeds Roblox's 20 MB upload limit.".into()));
-            return;
-        }
         let filename = path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("image.png")
             .to_string();
+        self.game_settings_picked_image_bytes(is_icon, filename, bytes);
+    }
+
+    /// Handles picked image bytes (used directly by the browser file picker on `wasm32`).
+    pub fn game_settings_picked_image_bytes(&mut self, is_icon: bool, filename: String, bytes: Vec<u8>) {
+        if bytes.len() > MAX_IMAGE_BYTES {
+            self.game_settings.save_status = Some(Err("Image exceeds Roblox's 20 MB upload limit.".into()));
+            return;
+        }
+        let filename = if filename.is_empty() { "image.png".into() } else { filename };
         let preview = decode_color_image(&bytes);
         let pending = PendingImage { filename, bytes, preview };
         if is_icon {
@@ -1049,6 +1122,118 @@ impl Editor {
         let tx = self.game_settings.tx.clone();
         self.game_settings.saving = true;
 
+        #[cfg(target_arch = "wasm32")]
+        {
+            let ctx = self.game_settings.repaint_ctx.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                let notify = |ctx: &Option<egui::Context>| {
+                    if let Some(c) = ctx {
+                        c.request_repaint();
+                    }
+                };
+                let Some(a) = api() else {
+                    let _ = tx.send(WorkerMsg::Saved {
+                        universe_id,
+                        result: Err(SaveFailure {
+                            message: "Sign in to Roblox to save cloud experience settings.".into(),
+                            name_moderated: false,
+                            description_moderated: false,
+                            vip_price_cooldown: None,
+                        }),
+                    });
+                    notify(&ctx);
+                    return;
+                };
+                let fail = |message: String| SaveFailure {
+                    message,
+                    name_moderated: false,
+                    description_moderated: false,
+                    vip_price_cooldown: None,
+                };
+
+                if let Some(active) = active_change {
+                    if let Err(e) = a.set_universe_active_async(universe_id, active).await {
+                        let _ = tx.send(WorkerMsg::Saved { universe_id, result: Err(fail(e.0)) });
+                        notify(&ctx);
+                        return;
+                    }
+                }
+                if !patch.is_empty() {
+                    if let Err(e) = a.patch_universe_configuration_async(universe_id, &patch).await {
+                        let _ = tx.send(WorkerMsg::Saved {
+                            universe_id,
+                            result: Err(SaveFailure {
+                                message: e.message,
+                                name_moderated: e.name_moderated,
+                                description_moderated: e.description_moderated,
+                                vip_price_cooldown: e.vip_price_cooldown,
+                            }),
+                        });
+                        notify(&ctx);
+                        return;
+                    }
+                }
+                if comm_audio.is_some() || comm_video.is_some() || comm_chat.is_some() {
+                    if let Err(e) = a
+                        .set_communication_settings_async(
+                            universe_id,
+                            comm_audio,
+                            comm_video,
+                            comm_chat,
+                        )
+                        .await
+                    {
+                        let _ = tx.send(WorkerMsg::Saved { universe_id, result: Err(fail(e.0)) });
+                        notify(&ctx);
+                        return;
+                    }
+                }
+                if let Some((fname, bytes)) = pending_icon {
+                    if let Err(e) = a.upload_universe_icon_async(universe_id, &fname, &bytes).await {
+                        let _ = tx.send(WorkerMsg::Saved { universe_id, result: Err(fail(e.0)) });
+                        notify(&ctx);
+                        return;
+                    }
+                }
+                for tid in deleted_thumbs {
+                    if let Err(e) = a.delete_universe_thumbnail_async(universe_id, tid).await {
+                        let _ = tx.send(WorkerMsg::Saved { universe_id, result: Err(fail(e.0)) });
+                        notify(&ctx);
+                        return;
+                    }
+                }
+                let mut final_order = new_order.clone();
+                for (fname, bytes) in pending_thumbs {
+                    match a.upload_universe_thumbnail_async(universe_id, &fname, &bytes).await {
+                        Ok(new_id) if new_id != 0 => final_order.push(new_id),
+                        Ok(_) => {}
+                        Err(e) => {
+                            let _ = tx.send(WorkerMsg::Saved { universe_id, result: Err(fail(e.0)) });
+                            notify(&ctx);
+                            return;
+                        }
+                    }
+                }
+                if final_order != orig_order && !final_order.is_empty() {
+                    if let Err(e) = a.set_thumbnail_order_async(universe_id, &final_order).await {
+                        let _ = tx.send(WorkerMsg::Saved { universe_id, result: Err(fail(e.0)) });
+                        notify(&ctx);
+                        return;
+                    }
+                }
+                for (tid, alt) in alt_changes {
+                    if let Err(e) = a.set_thumbnail_alt_text_async(universe_id, tid, &alt).await {
+                        let _ = tx.send(WorkerMsg::Saved { universe_id, result: Err(fail(e.0)) });
+                        notify(&ctx);
+                        return;
+                    }
+                }
+                let refreshed = a.fetch_game_settings_async(universe_id, root_place_id).await.ok();
+                let _ = tx.send(WorkerMsg::Saved { universe_id, result: Ok(refreshed) });
+                notify(&ctx);
+            });
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         std::thread::spawn(move || {
             let Some(a) = api() else {
                 let _ = tx.send(WorkerMsg::Saved {
@@ -1139,6 +1324,10 @@ impl Editor {
 
     /// Studio's Experience Settings dialog (replaces the old read-only `place_info_window`).
     pub fn game_settings_window(&mut self, ctx: &egui::Context) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.game_settings.repaint_ctx = Some(ctx.clone());
+        }
         self.poll_game_settings(ctx);
         if !self.cloud.settings_open {
             return;
@@ -1345,6 +1534,52 @@ impl Editor {
         let universe_id = o.universe_id;
         let api = self.cloud.factory(self.game.account.shared_client());
         let tx = self.game_settings.tx.clone();
+        #[cfg(target_arch = "wasm32")]
+        {
+            let ctx = self.game_settings.repaint_ctx.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                let Some(a) = api() else {
+                    let _ = tx.send(WorkerMsg::DevProductSaved {
+                        universe_id,
+                        result: Err("Sign in to manage developer products.".into()),
+                    });
+                    if let Some(c) = &ctx {
+                        c.request_repaint();
+                    }
+                    return;
+                };
+                let res = match dp.product_id {
+                    Some(pid) => a
+                        .update_developer_product_async(
+                            universe_id,
+                            pid,
+                            dp.name.trim(),
+                            price,
+                            dp.description.trim(),
+                        )
+                        .await
+                        .map(|_| ()),
+                    None => a
+                        .create_developer_product_async(
+                            universe_id,
+                            dp.name.trim(),
+                            price,
+                            dp.description.trim(),
+                        )
+                        .await
+                        .map(|_| ()),
+                };
+                let out = match res {
+                    Ok(()) => Ok(a.fetch_monetization_summary_async(universe_id).await.dev_products),
+                    Err(e) => Err(e.0),
+                };
+                let _ = tx.send(WorkerMsg::DevProductSaved { universe_id, result: out });
+                if let Some(c) = &ctx {
+                    c.request_repaint();
+                }
+            });
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         std::thread::spawn(move || {
             let Some(a) = api() else {
                 let _ = tx.send(WorkerMsg::DevProductSaved {

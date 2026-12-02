@@ -363,6 +363,7 @@ pub fn fitted(doc: &Document, model: Ref) -> Lookup {
     s.insert(key.clone(), State::Pending);
     drop(s);
     let job = Job { targets, layers };
+    #[cfg(not(target_arch = "wasm32"))]
     std::thread::Builder::new()
         .name("layered clothing".into())
         .spawn(move || {
@@ -377,6 +378,34 @@ pub fn fitted(doc: &Document, model: Ref) -> Lookup {
             GENERATION.fetch_add(1, Ordering::Relaxed);
         })
         .ok();
+    #[cfg(target_arch = "wasm32")]
+    wasm_bindgen_futures::spawn_local(async move {
+        let mut ids: Vec<String> = Vec::new();
+        for t in &job.targets {
+            ids.push(t.mesh.clone());
+            ids.push(t.cage.clone());
+        }
+        for l in &job.layers {
+            ids.push(l.mesh.clone());
+            ids.push(l.inner.clone());
+            ids.push(l.outer.clone());
+        }
+        ids.sort();
+        ids.dedup();
+        for id in &ids {
+            let _ = rustudio_core::assets::prefetch_content_async(id).await;
+        }
+        rustudio_core::studio_vfs::sleep_ms(0).await;
+        let st = match fit(&job) {
+            Ok(f) => State::Ready(Arc::new(f)),
+            Err(e) => State::Failed(e),
+        };
+        states()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, st);
+        GENERATION.fetch_add(1, Ordering::Relaxed);
+    });
     Lookup::Pending
 }
 

@@ -316,6 +316,7 @@ impl Editor {
             "panel_properties" => (true, open("Properties")),
             "panel_explorer" => (true, open("Explorer")),
             "panel_output" => (true, open("Output")),
+            "panel_assistant" => (true, open("AI Assistant")),
             "insert_object" => (true, None),
             "reset_layout" => (true, None),
             "dock_all" => (!self.ui.popped.is_empty(), None),
@@ -475,21 +476,18 @@ impl Editor {
             "save" => self.save(),
             "save_as" => self.save_as(),
             "save_roblox" | "save_roblox_as" | "publish" | "publish_as" => {
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    use rustudio_account::VersionType;
-                    let vt = match a {
-                        "publish" | "publish_as" => VersionType::Published,
-                        _ => VersionType::Saved,
-                    };
-                    let linked = self.game.doc.cloud.is_some() || self.live_team_create_ids().is_some();
-                    if matches!(a, "save_roblox_as" | "publish_as") || !linked {
-                        self.open_roblox_destination(vt);
-                    } else if self.game.doc.cloud.as_ref().is_some_and(|o| o.local_copy) {
-                        self.cloud.confirm_copy_save = Some(vt);
-                    } else {
-                        self.save_cloud(vt, false);
-                    }
+                use rustudio_account::VersionType;
+                let vt = match a {
+                    "publish" | "publish_as" => VersionType::Published,
+                    _ => VersionType::Saved,
+                };
+                let linked = self.game.doc.cloud.is_some() || self.live_team_create_ids().is_some();
+                if matches!(a, "save_roblox_as" | "publish_as") || !linked {
+                    self.open_roblox_destination(vt);
+                } else if self.game.doc.cloud.as_ref().is_some_and(|o| o.local_copy) {
+                    self.cloud.confirm_copy_save = Some(vt);
+                } else {
+                    self.save_cloud(vt, false);
                 }
             }
             "account" => self.game.account.open = true,
@@ -810,6 +808,7 @@ impl Editor {
             "panel_properties" => self.ui.panel_requests.push((Tab::Properties, None)),
             "panel_explorer" => self.ui.panel_requests.push((Tab::Explorer, None)),
             "panel_output" => self.ui.panel_requests.push((Tab::Output, None)),
+            "panel_assistant" => self.ui.panel_requests.push((Tab::Assistant, None)),
             "insert_object" => {
                 let parent = self.insert_parent();
                 let at = ctx.content_rect().center() - Vec2::new(120.0, 200.0);

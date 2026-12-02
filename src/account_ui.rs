@@ -13,19 +13,12 @@ use rustudio_account::{CookieSource, SavedAccount};
 use rustudio_engine::theme;
 
 use crate::app::Editor;
-#[cfg(not(target_arch = "wasm32"))]
 use crate::account::client_snapshot;
 pub use crate::account::SessionState;
 
-#[cfg(not(target_arch = "wasm32"))]
 #[path = "account_destination.rs"]
 mod destination;
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use destination::Picker;
-
-#[cfg(target_arch = "wasm32")]
-#[derive(Default)]
-pub(crate) struct Picker;
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum AuthHostMode {
@@ -63,10 +56,7 @@ fn auth_host_mode() -> AuthHostMode {
 
 impl Editor {
     pub fn account_window(&mut self, ctx: &egui::Context) {
-        #[cfg(not(target_arch = "wasm32"))]
         let uploading = self.cloud_upload_mode().is_some();
-        #[cfg(target_arch = "wasm32")]
-        let uploading = false;
 
         if (self.game.account.open || uploading) && auth_host_mode() != AuthHostMode::StaticUnavailable {
             self.game.account.restore();
@@ -81,7 +71,6 @@ impl Editor {
         if self.game.account.open {
             self.account_popover(ctx);
         }
-        #[cfg(not(target_arch = "wasm32"))]
         self.roblox_destination_window(ctx);
     }
 

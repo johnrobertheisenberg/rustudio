@@ -9,8 +9,10 @@
 //! The joint frame is each attachment's frame in its body: Roblox's axes
 //! are the attachments' (X primary: the hinge / slide axis; Y secondary:
 //! the angle's zero), which is also rapier's generic-joint X axis. A
-//! constraint doesn't merge assemblies, and its parts still collide (as in
-//! Studio), except NoCollisionConstraint's.
+//! constraint doesn't merge assemblies. As in Roblox, `NoCollisionConstraint`,
+//! `BallSocketConstraint`, `HingeConstraint`, `UniversalConstraint`, and legacy
+//! `Rotate*` joints disable collisions between their two connected parts while
+//! enabled; the other constraints keep colliding.
 //!
 //! Before this, only ropes and rigid joints existed: a Hinge / BallSocket
 //! bob fell freely (a pendulum fixture).
@@ -128,7 +130,8 @@ impl Physics {
 
     /// Creates, updates or drops the joints for the joint constraints.
     pub(super) fn apply_joints(&mut self, doc: &Document) {
-        if self.joint_cons.is_empty() && self.live_joints.is_empty() {
+        let has_no_collide = self.studio.as_ref().is_some_and(|sv| !sv.contacts.no_collide.is_empty());
+        if self.joint_cons.is_empty() && self.live_joints.is_empty() && !has_no_collide {
             return;
         }
         let Some(ws) = self.root_of(doc) else { return };
@@ -265,13 +268,13 @@ impl Physics {
         pose_sig(&e0.frame, &mut sig);
         pose_sig(&e1.frame, &mut sig);
         let mut j = match class {
-            "HingeConstraint" => GenericJointBuilder::new(Mask::LOCKED_REVOLUTE_AXES),
-            "BallSocketConstraint" => GenericJointBuilder::new(Mask::LOCKED_SPHERICAL_AXES),
+            "HingeConstraint" => GenericJointBuilder::new(Mask::LOCKED_REVOLUTE_AXES).contacts_enabled(false),
+            "BallSocketConstraint" => GenericJointBuilder::new(Mask::LOCKED_SPHERICAL_AXES).contacts_enabled(false),
             "PrismaticConstraint" => GenericJointBuilder::new(Mask::LOCKED_PRISMATIC_AXES),
             "CylindricalConstraint" => GenericJointBuilder::new(
                 Mask::LIN_Y | Mask::LIN_Z | Mask::ANG_Y | Mask::ANG_Z,
             ),
-            "UniversalConstraint" => GenericJointBuilder::new(Mask::LIN_AXES | Mask::ANG_X),
+            "UniversalConstraint" => GenericJointBuilder::new(Mask::LIN_AXES | Mask::ANG_X).contacts_enabled(false),
             "PlaneConstraint" | "Plane" => GenericJointBuilder::new(Mask::LIN_X),
             "NoCollisionConstraint" => GenericJointBuilder::new(Mask::empty()).contacts_enabled(false),
             _ => return None,
@@ -515,6 +518,9 @@ pub(super) struct SjCache {
     refs: Vec<Ref>,
     known: HashSet<Ref>,
     descs: Vec<Option<solver_joints::Desc>>,
+    /// Per-constraint collider pair (lower index first) whose collisions are disabled
+    /// while enabled (`BallSocketConstraint`, `HingeConstraint`, `UniversalConstraint`, `Rotate*`).
+    no_collide_pairs: Vec<Option<(u32, u32)>>,
     /// Indices read every frame (ends on a Humanoid's body, client-owned movers).
     volatile: Vec<usize>,
     /// Constraint / attachment / part → the indices whose description reads it.
@@ -687,13 +693,23 @@ impl Physics {
                 for &i in &dirty {
                     let r = c.refs[i];
                     c.descs[i] = self.studio_desc_of(doc, ws, r);
+                    c.no_collide_pairs[i] = self.studio_no_collide_pair(doc, ws, r);
                 }
                 c
             }
             None => {
-                let mut c = SjCache { sig, known: refs.iter().copied().collect(), refs: refs.clone(), descs: Vec::with_capacity(refs.len()), volatile: Vec::new(), deps: HashMap::default() };
+                let mut c = SjCache {
+                    sig,
+                    known: refs.iter().copied().collect(),
+                    refs: refs.clone(),
+                    descs: Vec::with_capacity(refs.len()),
+                    no_collide_pairs: Vec::with_capacity(refs.len()),
+                    volatile: Vec::new(),
+                    deps: HashMap::default(),
+                };
                 for (i, &r) in refs.iter().enumerate() {
                     c.descs.push(self.studio_desc_of(doc, ws, r));
+                    c.no_collide_pairs.push(self.studio_no_collide_pair(doc, ws, r));
                     let mut dep = vec![r];
                     let mut live = self.hums.owned_movers.contains(&r)
                         || doc.class_of(r).is_some_and(|cl| matches!(cl.as_str(), "RocketPropulsion" | "RotateV" | "RotateP"));
@@ -776,9 +792,42 @@ impl Physics {
                 sv.property_wake(body);
             }
         }
-        sv.joints.end_sync();
+        for body in sv.joints.end_sync() {
+            sv.property_wake(body);
+        }
+        sv.contacts.no_collide.extend(c.no_collide_pairs.iter().flatten().copied());
         c.sig = sig;
         self.sj_cache = Some(c);
+    }
+
+    /// Collider pair (lower index first) whose collisions are disabled by an enabled
+    /// mechanical joint constraint (`BallSocketConstraint`, `HingeConstraint`,
+    /// `UniversalConstraint`, and legacy `Rotate*` joints).
+    fn studio_no_collide_pair(&self, doc: &Document, ws: Ref, r: Ref) -> Option<(u32, u32)> {
+        let class = doc.class_of(r)?;
+        if !doc.is_ancestor(ws, r) || !bool_prop(doc, r, "Enabled", true) {
+            return None;
+        }
+        let (p0, p1) = match class.as_str() {
+            "BallSocketConstraint" | "HingeConstraint" | "UniversalConstraint" => {
+                let a0 = ref_prop(doc, r, "Attachment0")?;
+                let a1 = ref_prop(doc, r, "Attachment1")?;
+                (attachment_part(doc, a0)?, attachment_part(doc, a1)?)
+            }
+            "Rotate" | "RotateV" | "RotateP" => joint_parts(doc, r)?,
+            _ => return None,
+        };
+        let p0 = self.hums.desc_remap.get(&p0).copied().unwrap_or(p0);
+        let p1 = self.hums.desc_remap.get(&p1).copied().unwrap_or(p1);
+        if p0 == p1 {
+            return None;
+        }
+        let c0 = self.collider_of_part(p0)?.into_raw_parts().0;
+        let c1 = self.collider_of_part(p1)?.into_raw_parts().0;
+        if c0 == c1 {
+            return None;
+        }
+        Some((c0.min(c1), c0.max(c1)))
     }
 
     /// Whether a constraint or mover can act on something this world simulates:
@@ -1501,5 +1550,117 @@ mod tests {
         let want = 300.0 - 4.0 - mass * p.gravity / 200.0;
         let b = pos(&doc, bob);
         assert!((b.y - want).abs() < 0.05, "spring rests at {want}: {b:?}");
+    }
+
+    /// Enabled `BallSocketConstraint`, `HingeConstraint`, and `UniversalConstraint`
+    /// disable collisions between their two connected parts, so overlapping
+    /// endpoints (such as ropes embedded inside a windlass drum) stay calm instead
+    /// of fighting contacts. Disabling the constraint restores collisions.
+    #[test]
+    fn mechanical_joints_disable_self_collision_when_enabled() {
+        for class in ["BallSocketConstraint", "HingeConstraint", "UniversalConstraint"] {
+            let mut doc = Document::new_place();
+            let ws = doc.workspace().unwrap();
+            let top = doc.dom.insert(
+                ws,
+                part("Top", Vec3::new(0.0, 300.0, 0.0), true)
+                    .with_property("Size", Vector3::new(2.0, 2.0, 2.0)),
+            );
+            // Overlaps Top by 0.5 studs along Z while pinned at (0, 300, 0.5).
+            let bob = doc.dom.insert(ws, part("Bob", Vec3::new(0.0, 300.0, 0.5), false));
+            let a0 = doc.dom.insert(
+                top,
+                InstanceBuilder::new("Attachment").with_property(
+                    "CFrame",
+                    CFrame::new(Vector3::new(0.0, 0.0, 0.5), CFrame::identity().orientation),
+                ),
+            );
+            let a1 = doc.dom.insert(bob, InstanceBuilder::new("Attachment"));
+            let con = doc.dom.insert(
+                top,
+                InstanceBuilder::new(class)
+                    .with_property("Attachment0", a0)
+                    .with_property("Attachment1", a1),
+            );
+            let mut p = Physics::new(&mut doc);
+            for _ in 0..60 {
+                p.sync(&mut doc);
+                p.step(&mut doc, 1.0 / 60.0);
+            }
+            let b = pos(&doc, bob);
+            assert!(
+                (b - Vec3::new(0.0, 300.0, 0.5)).length() < 0.05,
+                "{class}: overlapping connected part should stay calm at pivot, got {b:?}"
+            );
+            let vel = p.parts.get(&bob).and_then(|pb| pb.asm)
+                .and_then(|id| p.asms.get(&id))
+                .and_then(|a| p.world.bodies.get(a.body))
+                .map(|body| body.linvel().length())
+                .unwrap();
+            assert!(vel < 0.2, "{class}: overlapping connected part jittered: v={vel}");
+            if let Some(sv) = &p.studio {
+                assert!(!sv.contacts.no_collide.is_empty(), "{class}: expected no_collide pair while enabled");
+            }
+
+            // Disabling the constraint must remove the pair from no_collide and restore contacts.
+            doc.set_prop_live(con, "Enabled".into(), false.into());
+            for _ in 0..15 {
+                p.sync(&mut doc);
+                p.step(&mut doc, 1.0 / 60.0);
+            }
+            if let Some(sv) = &p.studio {
+                assert!(sv.contacts.no_collide.is_empty(), "{class}: disabled constraint kept no_collide pair");
+            }
+            let after = pos(&doc, bob);
+            assert!(
+                after.z > 0.7 || after.y < 299.5,
+                "{class}: disabled constraint should allow separation/fall, got {after:?}"
+            );
+        }
+    }
+
+    /// Non-mechanical constraints (`PrismaticConstraint` and `RopeConstraint`)
+    /// keep collisions enabled between their connected parts.
+    #[test]
+    fn non_mechanical_constraints_keep_collisions_enabled() {
+        for class in ["PrismaticConstraint", "RopeConstraint"] {
+            let mut doc = Document::new_place();
+            let ws = doc.workspace().unwrap();
+            let top = doc.dom.insert(
+                ws,
+                part("Top", Vec3::new(0.0, 300.0, 0.0), true)
+                    .with_property("Size", Vector3::new(2.0, 2.0, 2.0)),
+            );
+            let bob = doc.dom.insert(ws, part("Bob", Vec3::new(0.5, 300.0, 0.0), false));
+            let a0 = doc.dom.insert(
+                top,
+                InstanceBuilder::new("Attachment").with_property(
+                    "CFrame",
+                    CFrame::new(Vector3::new(0.5, 0.0, 0.0), CFrame::identity().orientation),
+                ),
+            );
+            let a1 = doc.dom.insert(bob, InstanceBuilder::new("Attachment"));
+            let mut b = InstanceBuilder::new(class)
+                .with_property("Attachment0", a0)
+                .with_property("Attachment1", a1);
+            if class == "RopeConstraint" {
+                b = b.with_property("Length", 5.0f32);
+            }
+            doc.dom.insert(top, b);
+            let mut p = Physics::new(&mut doc);
+            for _ in 0..10 {
+                p.sync(&mut doc);
+                p.step(&mut doc, 1.0 / 60.0);
+            }
+            if let Some(sv) = &p.studio {
+                assert!(sv.contacts.no_collide.is_empty(), "{class} must not disable collisions");
+            }
+            // Contact separation pushes Bob out along +X past the overlap.
+            let after = pos(&doc, bob);
+            assert!(
+                after.x > 1.0,
+                "{class}: expected contact separation along +X, got {after:?}"
+            );
+        }
     }
 }

@@ -67,6 +67,8 @@ pub enum Tab {
     AssetManager,
     /// File Sync (src/file_sync): the project attached to the place.
     FileSync,
+    /// Roblox AI Assistant (Window > AI Assistant, Ctrl+J): src/assistant.
+    Assistant,
     /// The Device Simulator's Controller Emulator (src/device_sim/controller.rs):
     /// open, the virtual controller is on.
     ControllerEmulator,
@@ -93,6 +95,7 @@ impl Tab {
             Tab::Toolbox => "Toolbox",
             Tab::AssetManager => "Asset Manager",
             Tab::FileSync => "File Sync",
+            Tab::Assistant => "AI Assistant",
             Tab::ControllerEmulator => "Controller Emulator",
             Tab::Profiler => "MicroProfiler",
             Tab::Script(_) => "Script",
@@ -288,6 +291,8 @@ pub struct Editor {
     pub control: Option<crate::control::Control>,
     /// The built-in MCP server and its panel (src/mcp).
     pub mcp: crate::mcp::Mcp,
+    /// Roblox AI Assistant panel and agent loop (src/assistant).
+    pub assistant: crate::assistant::Assistant,
     /// File Sync: a project folder attached to the open place (src/file_sync).
     pub file_sync: crate::file_sync::FileSync,
     /// The Terrain Editor's tools and settings.
@@ -689,6 +694,7 @@ impl RustudioApp {
             #[cfg(unix)]
             control: None,
             mcp: Default::default(),
+            assistant: Default::default(),
             file_sync: Default::default(),
             terrain_ed: Default::default(),
             toolbox: Default::default(),
@@ -1304,6 +1310,12 @@ impl Editor {
                         self.info(format!("Inserted {} object(s) from {name}", refs.len()));
                         self.select(refs);
                     }
+                    Purpose::GameSettingsIcon => {
+                        self.game_settings_picked_image_bytes(true, name, bytes);
+                    }
+                    Purpose::GameSettingsThumbnail => {
+                        self.game_settings_picked_image_bytes(false, name, bytes);
+                    }
                     _ => {}
                 }
             }
@@ -1392,15 +1404,16 @@ impl Editor {
             return self.save_project();
         }
         // A local copy of a Team Create place saves to a file.
-        #[cfg(not(target_arch = "wasm32"))]
         if self.game.doc.cloud.as_ref().is_some_and(|o| o.local_copy) {
+            #[cfg(target_arch = "wasm32")]
+            return self.save_as();
+            #[cfg(not(target_arch = "wasm32"))]
             return match self.game.doc.path.clone() {
                 Some(p) => self.save_to(p),
                 None => self.save_as(),
             };
         }
         // A place opened from Roblox: Ctrl+S is Save to Roblox, as in Studio.
-        #[cfg(not(target_arch = "wasm32"))]
         if self.game.doc.cloud.is_some() || self.live_team_create_ids().is_some() {
             return self.save_cloud(rustudio_account::VersionType::Saved, false);
         }
@@ -2548,6 +2561,7 @@ impl TabViewer for Viewer<'_> {
             Tab::Toolbox => self.ed.toolbox_ui(ui),
             Tab::AssetManager => self.ed.asset_manager_ui(ui),
             Tab::FileSync => self.ed.file_sync_panel_ui(ui),
+            Tab::Assistant => self.ed.assistant_ui(ui),
             Tab::ControllerEmulator => self.ed.controller_emulator_ui(ui),
             Tab::Profiler => {
                 let rect = ui.available_rect_before_wrap();
@@ -2866,10 +2880,28 @@ impl eframe::App for RustudioApp {
                     css_w = rect.width() as f32;
                     css_h = rect.height() as f32;
                 }
-                let phys_w = canvas.width() as f32;
-                let phys_h = canvas.height() as f32;
+                let mut phys_w = canvas.width() as f32;
+                let mut phys_h = canvas.height() as f32;
+                // Clamp the backing canvas to the GPU's max_texture_dimension_2d
+                // before eframe's WebPainterWgpu calls Surface::configure (e.g.
+                // Firefox/LibreWolf RFP caps WebGL2 MAX_TEXTURE_SIZE to 2048px
+                // on 1440p/4K screens, which would otherwise fail validation and
+                // panic on Surface::get_current_texture).
+                if let Some(max_side) = raw.max_texture_side.filter(|&m| m >= 256) {
+                    let max_u32 = max_side.min(u32::MAX as usize) as u32;
+                    let max_f = max_u32 as f32;
+                    if phys_w > max_f || phys_h > max_f {
+                        let scale = max_f / phys_w.max(phys_h);
+                        let new_w = ((phys_w * scale).floor() as u32).clamp(1, max_u32);
+                        let new_h = ((phys_h * scale).floor() as u32).clamp(1, max_u32);
+                        canvas.set_width(new_w);
+                        canvas.set_height(new_h);
+                        phys_w = new_w as f32;
+                        phys_h = new_h as f32;
+                    }
+                }
                 if css_w > 0.0 && css_h > 0.0 && phys_w > 0.0 && phys_h > 0.0 {
-                    let actual_dpr = (phys_w / css_w).clamp(0.25, 8.0);
+                    let actual_dpr = (phys_w / css_w).clamp(0.1, 8.0);
                     let zoom = ctx.zoom_factor().max(0.1);
                     let ppp = actual_dpr * zoom;
                     raw.viewports
@@ -3254,7 +3286,7 @@ impl RustudioApp {
             for t in popped {
                 if self.dock.find_tab(&t).is_none()
                     && native_tab_enabled(t, &self.ed)
-                    && !matches!(t, Tab::AvatarSettings | Tab::TerrainEditor | Tab::Toolbox | Tab::AssetManager | Tab::FileSync | Tab::ControllerEmulator)
+                    && !matches!(t, Tab::AvatarSettings | Tab::TerrainEditor | Tab::Toolbox | Tab::AssetManager | Tab::FileSync | Tab::Assistant | Tab::ControllerEmulator)
                 {
                     crate::panels::place(&mut self.dock, t, &self.panels.homes);
                 }
@@ -3499,6 +3531,7 @@ impl RustudioApp {
             (Tab::Toolbox, "Toolbox"),
             (Tab::AssetManager, "Asset Manager"),
             (Tab::FileSync, "File Sync"),
+            (Tab::Assistant, "AI Assistant"),
             (Tab::ControllerEmulator, "Controller Emulator"),
             (Tab::Profiler, "MicroProfiler"),
         ]
@@ -3574,6 +3607,7 @@ impl RustudioApp {
         #[cfg(unix)]
         ed.control_tick(&ctx);
         ed.mcp_tick(&ctx);
+        ed.assistant_tick(&ctx);
         ed.edit_audio_tick();
         ed.ui_shots_tick(&ctx);
         let work_ms = frame_start.elapsed().as_secs_f32() * 1000.0;

@@ -820,16 +820,7 @@ impl Editor {
         let ctx = ui.ctx().clone();
         let vp_layer = ui.layer_id();
         let modal_open = ctx.memory(|m| m.top_modal_layer()).is_some();
-        let game_settings_open = {
-            #[cfg(target_arch = "wasm32")]
-            {
-                self.game_settings.open
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                false
-            }
-        };
+        let game_settings_open = self.cloud.settings_open;
         let ui_popup_open = !immersive && (modal_open
             || self.mobile_ui.menu_open
             || self.mobile_ui.insert_open

@@ -4,7 +4,6 @@ pub mod account;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod asset_report;
 pub mod device_view;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod edit_audio;
 pub mod emote_wheel;
 pub mod game;
@@ -32,6 +31,5 @@ pub mod run_harness;
 mod wasm_stubs;
 #[cfg(target_arch = "wasm32")]
 pub use wasm_stubs::{
-    asset_report, edit_audio, gamepad, offscreen, play_teleport, play_worker, player_app,
-    run_harness,
+    asset_report, gamepad, offscreen, play_teleport, play_worker, player_app, run_harness,
 };

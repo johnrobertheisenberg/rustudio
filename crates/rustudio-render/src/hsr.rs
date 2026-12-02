@@ -232,6 +232,7 @@ pub fn body_mesh(doc: &Document, part: Ref, mesh_id: &str) -> Look {
     s.insert(key.clone(), State::Pending);
     drop(s);
     let mesh_id = mesh_id.to_string();
+    #[cfg(not(target_arch = "wasm32"))]
     std::thread::Builder::new()
         .name("hsr".into())
         .spawn(move || {
@@ -248,6 +249,27 @@ pub fn body_mesh(doc: &Document, part: Ref, mesh_id: &str) -> Look {
             crate::wrap::bump_generation();
         })
         .ok();
+    #[cfg(target_arch = "wasm32")]
+    wasm_bindgen_futures::spawn_local(async move {
+        let mut ids: Vec<String> = vec![
+            mesh_id.clone(),
+            cage.clone(),
+            format!("rbxassetid://{body_hsr}"),
+        ];
+        for g in &garments {
+            ids.push(format!("rbxassetid://{}", g.hsr));
+            ids.push(g.inner.clone());
+        }
+        ids.sort();
+        ids.dedup();
+        for id in &ids {
+            let _ = rustudio_core::assets::prefetch_content_async(id).await;
+        }
+        rustudio_core::studio_vfs::sleep_ms(0).await;
+        let out = hidden_mesh(&mesh_id, body_hsr, &cage, &garments).unwrap_or(None);
+        states().lock().unwrap_or_else(|e| e.into_inner()).insert(key, State::Ready(out));
+        crate::wrap::bump_generation();
+    });
     Look::Pending
 }
 

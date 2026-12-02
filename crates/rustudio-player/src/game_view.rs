@@ -1396,9 +1396,12 @@ impl Game {
                         renderer.add_texture(&device, &queue, c.image.width, c.image.height, &c.image.pixels)
                     };
                     // Composites start once both images settled (loaded, or
-                    // absent): one started before has no inputs, fails, and
-                    // stays failed (an R6 Torso drew grey under its shirt).
-                    let settled = !(shirt.is_some() && s.is_none()) && !(pants.is_some() && p.is_none());
+                    // absent/failed): one started before has no inputs, fails,
+                    // and stays failed (an R6 Torso drew grey under its shirt).
+                    let is_settled = |id: &Option<String>, got: Option<rustudio_core::assets::LoadedTexture>| {
+                        id.as_ref().is_none_or(|id| got.is_some() || textures.failed(id))
+                    };
+                    let settled = is_settled(shirt, s) && is_settled(pants, p);
                     let r15_tex = r15.filter(|_| settled).and_then(|look| {
                         let key = format!("r15|{shirt:?}|{pants:?}|{}", look.key());
                         if let Some(i) = textures.composite_index(&key) {

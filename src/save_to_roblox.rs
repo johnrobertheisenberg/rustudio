@@ -13,12 +13,11 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use egui::{Align, Align2, Color32, Context, Id, Layout, RichText, Stroke, Vec2};
 use rbx_dom_weak::types::Ref;
 
-#[cfg(not(target_arch = "wasm32"))]
-use rustudio_account::cloud::AssetUploadRequest;
-use rustudio_account::cloud::UploadedAsset;
+use rustudio_account::cloud::{AssetUploadRequest, UploadedAsset};
 #[cfg(not(target_arch = "wasm32"))]
 use rustudio_account::{AccountConfig, Client};
 use rustudio_account::{CloudApi, Endpoints, Session};
+#[cfg(not(target_arch = "wasm32"))]
 use rustudio_core::assets::AssetRef;
 use rustudio_core::doc::{self, Document};
 
@@ -186,6 +185,21 @@ impl SaveToRobloxDialog {
         };
         if signed_in {
             let tx_c = tx.clone();
+            #[cfg(target_arch = "wasm32")]
+            wasm_bindgen_futures::spawn_local(async move {
+                let list = match open_session() {
+                    Ok(session) => {
+                        let api = CloudApi::new(session, Endpoints::default(), None);
+                        fetch_creators_async(&api).await
+                    }
+                    Err(_) => vec![CreatorOption {
+                        group_id: None,
+                        label: "Me".to_string(),
+                    }],
+                };
+                let _ = tx_c.send(WorkerMsg::CreatorsLoaded(list));
+            });
+            #[cfg(not(target_arch = "wasm32"))]
             std::thread::spawn(move || {
                 let list = match open_session() {
                     Ok(session) => {
@@ -634,6 +648,19 @@ impl SaveToRobloxDialog {
                         };
                         let tx = self.tx.clone();
                         let ctx2 = ctx.clone();
+                        #[cfg(target_arch = "wasm32")]
+                        wasm_bindgen_futures::spawn_local(async move {
+                            let res = match open_session() {
+                                Ok(session) => {
+                                    let api = CloudApi::new(session, Endpoints::default(), None);
+                                    upload_async(&api, &job).await
+                                }
+                                Err(e) => Err(e),
+                            };
+                            let _ = tx.send(WorkerMsg::UploadFinished(res));
+                            ctx2.request_repaint();
+                        });
+                        #[cfg(not(target_arch = "wasm32"))]
                         std::thread::spawn(move || {
                             let res = open_session().and_then(|session| {
                                 let api = CloudApi::new(session, Endpoints::default(), None);
@@ -665,6 +692,33 @@ impl SaveToRobloxDialog {
         self.existing_error = None;
         let kind = self.kind;
         let tx = self.tx.clone();
+        #[cfg(target_arch = "wasm32")]
+        wasm_bindgen_futures::spawn_local(async move {
+            let msg = match open_session() {
+                Ok(session) => {
+                    let api = CloudApi::new(session, Endpoints::default(), None);
+                    match fetch_existing_async(&api, kind, group_id).await {
+                        Ok(items) => WorkerMsg::ExistingLoaded {
+                            group_id,
+                            items,
+                            error: None,
+                        },
+                        Err(e) => WorkerMsg::ExistingLoaded {
+                            group_id,
+                            items: Vec::new(),
+                            error: Some(e),
+                        },
+                    }
+                }
+                Err(e) => WorkerMsg::ExistingLoaded {
+                    group_id,
+                    items: Vec::new(),
+                    error: Some(e),
+                },
+            };
+            let _ = tx.send(msg);
+        });
+        #[cfg(not(target_arch = "wasm32"))]
         std::thread::spawn(move || {
             let msg = match open_session() {
                 Ok(session) => {
@@ -737,12 +791,138 @@ pub fn fetch_creators_with(api: &CloudApi) -> Vec<CreatorOption> {
 }
 
 #[cfg(target_arch = "wasm32")]
+pub async fn fetch_creators_async(api: &CloudApi) -> Vec<CreatorOption> {
+    crate::anim_editor::publish::fetch_creators_async(api)
+        .await
+        .into_iter()
+        .map(|c| CreatorOption {
+            group_id: c.group_id,
+            label: c.label,
+        })
+        .collect()
+}
+
+#[cfg(target_arch = "wasm32")]
+pub async fn fetch_existing_async(
+    api: &CloudApi,
+    kind: SaveAssetKind,
+    group_id: Option<u64>,
+) -> Result<Vec<ExistingAsset>, String> {
+    let owner = match group_id {
+        Some(gid) => format!("group/{gid}"),
+        None => format!("user/{}", api.session.profile.id),
+    };
+    let url = format!(
+        "{}/toolbox-service/v1/creations/{owner}/{}?limit=50",
+        api.ep.apis,
+        kind.creations_name()
+    );
+    let (status, text) = api.session.get_text_async(&url).await.map_err(|e| e.0)?;
+    if !(200..300).contains(&status) {
+        return Err(format!(
+            "Could not load existing {} (HTTP {status})",
+            kind.plural_lower()
+        ));
+    }
+    let val: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("Invalid creations reply: {e}"))?;
+    let mut items: Vec<ExistingAsset> = Vec::new();
+    let mut missing_names: Vec<u64> = Vec::new();
+    if let Some(arr) = val.get("data").and_then(|d| d.as_array()) {
+        for entry in arr {
+            let Some(id) = entry
+                .get("id")
+                .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                .filter(|&id| id > 0)
+            else {
+                continue;
+            };
+            let name = entry
+                .get("name")
+                .and_then(|n| n.as_str())
+                .unwrap_or("")
+                .to_string();
+            if name.is_empty() {
+                missing_names.push(id);
+            }
+            items.push(ExistingAsset { id, name });
+        }
+    }
+    if !missing_names.is_empty() {
+        let mut names: HashMap<u64, String> = HashMap::new();
+        for chunk in missing_names.chunks(50) {
+            let list = chunk.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
+            let durl = format!("{}/v1/assets?assetIds={list}", api.ep.develop);
+            if let Ok((200..=299, body)) = api.session.get_text_async(&durl).await {
+                if let Ok(dv) = serde_json::from_str::<serde_json::Value>(&body) {
+                    if let Some(arr) = dv.get("data").and_then(|d| d.as_array()) {
+                        for entry in arr {
+                            let id = entry.get("id").and_then(|v| v.as_u64());
+                            let name = entry.get("name").and_then(|v| v.as_str());
+                            if let (Some(id), Some(name)) = (id, name) {
+                                if !name.is_empty() {
+                                    names.insert(id, name.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for item in &mut items {
+            if item.name.is_empty() {
+                item.name = names
+                    .remove(&item.id)
+                    .unwrap_or_else(|| format!("{} {}", kind.label(), item.id));
+            }
+        }
+    }
+    Ok(items)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub async fn upload_async(api: &CloudApi, job: &UploadJob) -> Result<UploadedAsset, String> {
+    let title = job.title.trim();
+    if title.is_empty() {
+        return Err(format!(
+            "Enter a title for the {}.",
+            job.kind.label().to_ascii_lowercase()
+        ));
+    }
+    if job.rbxm_bytes.is_empty() {
+        return Err("Selection encoded to empty bytes.".into());
+    }
+    let out = api
+        .upload_asset_ex_async(&AssetUploadRequest {
+            asset_type: job.kind.api_type(),
+            display_name: title,
+            description: job.description.trim(),
+            group_id: job.group_id,
+            asset_id: job.overwrite_asset_id,
+            expected_price: job.kind.expected_price(),
+            filename: job.kind.filename(),
+            mime: "model/x-rbxm",
+            bytes: &job.rbxm_bytes,
+            resolve_image_id: false,
+        })
+        .await
+        .map_err(|e| e.0)?;
+    rustudio_core::studio_vfs::insert_rbx_asset(
+        out.asset_id,
+        std::sync::Arc::new(job.rbxm_bytes.clone()),
+    );
+    rustudio_core::assets::forget_refusals();
+    rustudio_core::assets::content_track(&format!("rbxassetid://{}", out.asset_id), 2);
+    Ok(out)
+}
+
+#[cfg(target_arch = "wasm32")]
 pub fn fetch_existing_with(
     _api: &CloudApi,
     _kind: SaveAssetKind,
     _group_id: Option<u64>,
 ) -> Result<Vec<ExistingAsset>, String> {
-    Err("Saving assets to Roblox is not supported on web yet.".into())
+    Err("Use fetch_existing_async on web.".into())
 }
 
 #[cfg(not(target_arch = "wasm32"))]

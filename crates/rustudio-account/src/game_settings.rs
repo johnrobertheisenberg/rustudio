@@ -536,6 +536,7 @@ fn parse_configuration(universe_id: u64, cfg: &Value, univ: Option<&Value>) -> U
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl CloudApi {
     /// Fetches the complete Game Settings snapshot for a universe by fanning
     /// out all read endpoints in parallel (mirroring Studio's `GameSettings.rbxm`
@@ -1112,7 +1113,818 @@ impl CloudApi {
     }
 }
 
-#[cfg(test)]
+#[cfg(target_arch = "wasm32")]
+async fn join2<A, B, FA: std::future::Future<Output = A>, FB: std::future::Future<Output = B>>(
+    fa: FA,
+    fb: FB,
+) -> (A, B) {
+    let mut fa = std::pin::pin!(fa);
+    let mut fb = std::pin::pin!(fb);
+    let mut a = None;
+    let mut b = None;
+    std::future::poll_fn(|cx| {
+        if a.is_none() {
+            if let std::task::Poll::Ready(v) = fa.as_mut().poll(cx) {
+                a = Some(v);
+            }
+        }
+        if b.is_none() {
+            if let std::task::Poll::Ready(v) = fb.as_mut().poll(cx) {
+                b = Some(v);
+            }
+        }
+        if a.is_some() && b.is_some() {
+            std::task::Poll::Ready((a.take().unwrap(), b.take().unwrap()))
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await
+}
+
+#[cfg(target_arch = "wasm32")]
+impl CloudApi {
+    /// Async browser equivalent of `fetch_game_settings`, fanning out all read
+    /// endpoints concurrently via `join2`.
+    pub async fn fetch_game_settings_async(
+        &self,
+        universe_id: u64,
+        root_place_id: u64,
+    ) -> Result<GameSettingsSnapshot> {
+        if universe_id == 0 {
+            return Err(Error::new("Universe ID must be positive"));
+        }
+        let cfg_fut = async {
+            match self
+                .get_json(
+                    &format!("{}/v2/universes/{universe_id}/configuration", self.ep.develop),
+                    "develop.roblox.com/v2/universes/{id}/configuration",
+                )
+                .await
+            {
+                Ok(v) => Ok(v),
+                Err(e) => self
+                    .get_json(
+                        &format!("{}/v1/universes/{universe_id}/configuration", self.ep.develop),
+                        "develop.roblox.com/v1/universes/{id}/configuration",
+                    )
+                    .await
+                    .map_err(|_| e),
+            }
+        };
+        let univ_fut = async {
+            self.get_json(
+                &format!("{}/v1/universes/{universe_id}", self.ep.develop),
+                "develop.roblox.com/v1/universes/{id}",
+            )
+            .await
+            .ok()
+        };
+
+        let (
+            (((cfg_res, univ_val), (icon, thumbnails)), ((guidelines, experience_genre), (communication, mesh_texture_amp))),
+            (monetization, team_create),
+        ) = join2(
+            join2(
+                join2(
+                    join2(cfg_fut, univ_fut),
+                    join2(
+                        self.fetch_experience_icon_async(universe_id),
+                        self.fetch_experience_thumbnails_async(universe_id),
+                    ),
+                ),
+                join2(
+                    join2(
+                        self.fetch_age_guidelines_async(universe_id),
+                        self.fetch_experience_genre_async(universe_id),
+                    ),
+                    join2(
+                        self.fetch_communication_settings_async(universe_id),
+                        self.fetch_mesh_texture_amp_status_async(),
+                    ),
+                ),
+            ),
+            join2(
+                self.fetch_monetization_summary_async(universe_id),
+                self.team_create_async(universe_id),
+            ),
+        )
+        .await;
+
+        let (can_manage_config, config) = match cfg_res {
+            Ok(cfg_val) => (true, parse_configuration(universe_id, &cfg_val, univ_val.as_ref())),
+            Err(err) => {
+                let is_forbidden = err.0.contains("HTTP 403") || err.0.contains("HTTP 401");
+                let public_game = self
+                    .get_json(
+                        &format!("{}/v1/games?universeIds={universe_id}", self.ep.games),
+                        "games.roblox.com/v1/games",
+                    )
+                    .await
+                    .ok()
+                    .and_then(|v| v.pointer("/data/0").cloned());
+                if is_forbidden && (univ_val.is_some() || public_game.is_some()) {
+                    let fallback = public_game
+                        .as_ref()
+                        .or(univ_val.as_ref())
+                        .cloned()
+                        .unwrap_or_default();
+                    let mut cfg = parse_configuration(universe_id, &fallback, univ_val.as_ref());
+                    if let Some(pg) = &public_game {
+                        if cfg.name.is_empty() {
+                            cfg.name = str_field(pg, "name");
+                        }
+                        if cfg.description.is_empty() {
+                            cfg.description = str_field(pg, "description");
+                        }
+                        if cfg.genre.is_empty() {
+                            cfg.genre = str_field(pg, "genre");
+                        }
+                        if cfg.price.is_none() {
+                            cfg.price = u64_field(pg, "price");
+                            cfg.is_for_sale = cfg.price.is_some_and(|p| p > 0);
+                        }
+                    }
+                    (false, cfg)
+                } else {
+                    return Err(err);
+                }
+            }
+        };
+        let effective_root = if root_place_id != 0 {
+            root_place_id
+        } else {
+            config.root_place_id
+        };
+        let has_published_version = if effective_root != 0 {
+            self.has_published_version_async(effective_root).await
+        } else {
+            false
+        };
+
+        Ok(GameSettingsSnapshot {
+            can_manage_config,
+            config,
+            icon,
+            thumbnails,
+            guidelines,
+            experience_genre,
+            communication,
+            mesh_texture_amp,
+            monetization,
+            has_published_version,
+            team_create,
+        })
+    }
+
+    pub async fn fetch_experience_icon_async(&self, universe_id: u64) -> ExperienceIcon {
+        let Ok(v) = self
+            .get_json(
+                &format!("{}/v1/universes/{universe_id}/icon", self.ep.develop),
+                "universe icon",
+            )
+            .await
+        else {
+            return ExperienceIcon::default();
+        };
+        ExperienceIcon {
+            image_id: u64_field(&v, "imageId").filter(|&id| id != 0),
+            is_approved: bool_field(&v, "isApproved"),
+        }
+    }
+
+    pub async fn fetch_experience_thumbnails_async(
+        &self,
+        universe_id: u64,
+    ) -> Vec<ExperienceThumbnail> {
+        let Ok(v) = self
+            .get_json(
+                &format!("{}/v1/games/{universe_id}/media", self.ep.games),
+                "universe media",
+            )
+            .await
+        else {
+            return Vec::new();
+        };
+        v.get("data")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        let id = u64_field(item, "id")?;
+                        Some(ExperienceThumbnail {
+                            id,
+                            image_id: u64_field(item, "imageId").filter(|&x| x != 0),
+                            asset_type: str_field(item, "assetType"),
+                            approved: bool_field(item, "approved"),
+                            alt_text: str_field(item, "altText"),
+                            video_hash: item
+                                .get("videoHash")
+                                .and_then(Value::as_str)
+                                .map(str::to_string),
+                            video_title: item
+                                .get("videoTitle")
+                                .and_then(Value::as_str)
+                                .map(str::to_string),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub async fn fetch_age_guidelines_async(&self, universe_id: u64) -> Option<AgeGuidelines> {
+        let url = format!(
+            "{}/experience-guidelines-service/v1beta1/multi-age-recommendation",
+            self.ep.apis
+        );
+        let body = json!({ "universeIds": [universe_id] }).to_string();
+        let (status, text) = self
+            .session
+            .post_csrf_async(&url, "application/json", body.as_bytes(), &[])
+            .await
+            .ok()?;
+        if !(200..300).contains(&status) {
+            return None;
+        }
+        let v = parse_json(&text)?;
+        let entry = v
+            .get("ageRecommendationDetailsByUniverse")
+            .and_then(Value::as_array)?
+            .iter()
+            .find(|e| e.get("universeId").and_then(Value::as_u64) == Some(universe_id))
+            .or_else(|| {
+                v.get("ageRecommendationDetailsByUniverse")
+                    .and_then(Value::as_array)
+                    .and_then(|a| a.first())
+            })?;
+        let rec = entry
+            .pointer("/ageRecommendationDetails/ageRecommendationSummary/ageRecommendation")?;
+        let content_maturity = rec
+            .get("contentMaturity")
+            .and_then(Value::as_str)
+            .unwrap_or("unrated")
+            .to_string();
+        let display_name = rec
+            .get("displayName")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        Some(AgeGuidelines {
+            content_maturity,
+            display_name,
+        })
+    }
+
+    pub async fn fetch_experience_genre_async(&self, universe_id: u64) -> Option<String> {
+        let url = format!(
+            "{}/experience-genre-api/v1/Creator/ExperienceGenre?universeId={universe_id}&genreTaxonomyVersion=1",
+            self.ep.apis
+        );
+        let v = self.get_json(&url, "experience genre").await.ok()?;
+        v.get("genre")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    }
+
+    pub async fn has_published_version_async(&self, place_id: u64) -> bool {
+        let Ok(v) = self
+            .get_json(
+                &format!("{}/v1/assets/{place_id}/published-versions", self.ep.develop),
+                "published versions",
+            )
+            .await
+        else {
+            return false;
+        };
+        v.get("data")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+    }
+
+    pub async fn fetch_communication_settings_async(
+        &self,
+        universe_id: u64,
+    ) -> CommunicationSettings {
+        let mut out = CommunicationSettings::default();
+        if let Ok(v) = self
+            .get_json(&format!("{}/v1/settings", self.ep.voice), "voice user settings")
+            .await
+        {
+            out.user_avatar_chat_enabled = bool_field(&v, "isAvatarChatEnabled");
+        }
+        if let Ok(v) = self
+            .get_json(
+                &format!("{}/v1/settings/universe/{universe_id}", self.ep.voice),
+                "voice universe settings",
+            )
+            .await
+        {
+            out.audio_enabled = bool_field(&v, "isUniverseEnabledForVoice");
+            out.video_enabled = bool_field(&v, "isUniverseEnabledForAvatarVideo");
+            out.chat_group_api_enabled = bool_field(&v, "isChatGroupsApiEnabled");
+        }
+        out
+    }
+
+    pub async fn fetch_mesh_texture_amp_status_async(&self) -> MeshTextureAmpStatus {
+        let url = format!(
+            "{}/access-management/v1/feature-access?featureNames=CanEnableMeshTextureApi",
+            self.ep.apis
+        );
+        let Ok(v) = self.get_json(&url, "feature access").await else {
+            return MeshTextureAmpStatus::Unknown;
+        };
+        v.pointer("/features/0/access")
+            .and_then(Value::as_str)
+            .map(MeshTextureAmpStatus::parse)
+            .unwrap_or(MeshTextureAmpStatus::Unknown)
+    }
+
+    pub async fn fetch_monetization_summary_async(
+        &self,
+        universe_id: u64,
+    ) -> MonetizationSummary {
+        let mut out = MonetizationSummary {
+            tax_rate: 0.3,
+            ..Default::default()
+        };
+        if let Ok(v) = self
+            .get_json(&format!("{}/v1/resale-tax-rate", self.ep.economy), "resale tax rate")
+            .await
+        {
+            if let Some(r) = v.get("taxRate").and_then(Value::as_f64) {
+                out.tax_rate = r;
+            }
+            if let Some(m) = u64_field(&v, "minimumFee") {
+                out.minimum_fee = m;
+            }
+        }
+        if let Ok(v) = self
+            .get_json(
+                &format!(
+                    "{}/v1/universes/{universe_id}/configuration/vip-servers",
+                    self.ep.develop
+                ),
+                "vip servers",
+            )
+            .await
+        {
+            out.active_vip_servers = u64_field(&v, "activeServersCount").unwrap_or(0);
+            out.active_vip_subscriptions = u64_field(&v, "activeSubscriptionsCount").unwrap_or(0);
+        }
+        if let Ok(v) = self
+            .get_json(
+                &format!(
+                    "{}/developer-ads-stats-api/v1/universe-suitability-criteria/{universe_id}",
+                    self.ep.apis
+                ),
+                "rewarded ads eligibility",
+            )
+            .await
+        {
+            out.rewarded_ads_eligible = v.get("isUniverseEligible").and_then(Value::as_bool);
+        }
+        if let Ok(v) = self
+            .get_json(
+                &format!(
+                    "{}/developer-products/v2/universes/{universe_id}/developerproducts",
+                    self.ep.apis
+                ),
+                "developer products",
+            )
+            .await
+        {
+            if let Some(arr) = v.get("developerProducts").and_then(Value::as_array) {
+                out.dev_products = arr
+                    .iter()
+                    .filter_map(|p| {
+                        let id = p
+                            .get("id")
+                            .or_else(|| p.get("ProductId"))
+                            .and_then(Value::as_u64)?;
+                        let product_id = p
+                            .get("ProductId")
+                            .or_else(|| p.get("productId"))
+                            .and_then(Value::as_u64)
+                            .unwrap_or(id);
+                        let name = p
+                            .get("Name")
+                            .or_else(|| p.get("name"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let price = p
+                            .get("PriceInRobux")
+                            .or_else(|| p.get("priceInRobux"))
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        let description = p
+                            .get("Description")
+                            .or_else(|| p.get("description"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        Some(DeveloperProduct {
+                            id,
+                            product_id,
+                            name,
+                            price_in_robux: price,
+                            description,
+                        })
+                    })
+                    .collect();
+            }
+        }
+        if let Ok(v) = self
+            .get_json(
+                &format!("{}/v1/universes/{universe_id}/badges?limit=50", self.ep.badges),
+                "badges",
+            )
+            .await
+        {
+            if let Some(arr) = v.get("data").and_then(Value::as_array) {
+                out.badges = arr
+                    .iter()
+                    .filter_map(|b| {
+                        Some(ExperienceBadge {
+                            id: u64_field(b, "id")?,
+                            name: str_field(b, "name"),
+                            description: str_field(b, "description"),
+                            enabled: b.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+                            icon_image_id: u64_field(b, "iconImageId").unwrap_or(0),
+                        })
+                    })
+                    .collect();
+            }
+        }
+        out
+    }
+
+    pub async fn patch_universe_configuration_async(
+        &self,
+        universe_id: u64,
+        patch: &ConfigurationPatch,
+    ) -> std::result::Result<(), ConfigSaveError> {
+        if patch.is_empty() {
+            return Ok(());
+        }
+        let url = format!("{}/v2/universes/{universe_id}/configuration", self.ep.develop);
+        let body = patch.to_json().to_string();
+        let (status, text) = self
+            .session
+            .send_csrf_async("PATCH", &url, "application/json", body.as_bytes())
+            .await
+            .map_err(|e| ConfigSaveError {
+                message: format!("Update experience configuration failed: {e}"),
+                name_moderated: false,
+                description_moderated: false,
+                vip_price_cooldown: None,
+            })?;
+        if (200..300).contains(&status) {
+            return Ok(());
+        }
+        let mut name_moderated = false;
+        let mut description_moderated = false;
+        let mut vip_price_cooldown = None;
+        if let Some(v) = parse_json(&text) {
+            if let Some(errs) = v.get("errors").and_then(Value::as_array) {
+                for err in errs {
+                    let code = err.get("code").and_then(Value::as_i64).unwrap_or(0);
+                    let msg = err.get("message").and_then(Value::as_str).unwrap_or("");
+                    let user_msg = err
+                        .get("userFacingMessage")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if code == 7
+                        || msg.to_ascii_lowercase().contains("name")
+                            && msg.to_ascii_lowercase().contains("moderat")
+                    {
+                        name_moderated = true;
+                    }
+                    if code == 8
+                        || msg.to_ascii_lowercase().contains("description")
+                            && msg.to_ascii_lowercase().contains("moderat")
+                    {
+                        description_moderated = true;
+                    }
+                    if user_msg.contains("UTC") || msg.contains("UTC") {
+                        vip_price_cooldown = Some(
+                            if !user_msg.is_empty() { user_msg } else { msg }.to_string(),
+                        );
+                    }
+                }
+            }
+        }
+        let why = error_message(&text)
+            .map(|m| format!(": {m}"))
+            .unwrap_or_default();
+        Err(ConfigSaveError {
+            message: format!("Update experience configuration returned HTTP {status}{why}"),
+            name_moderated,
+            description_moderated,
+            vip_price_cooldown,
+        })
+    }
+
+    pub async fn set_universe_active_async(&self, universe_id: u64, active: bool) -> Result<()> {
+        let verb = if active { "activate" } else { "deactivate" };
+        let url = format!("{}/v1/universes/{universe_id}/{verb}", self.ep.develop);
+        let (status, text) = self
+            .session
+            .post_csrf_async(&url, "application/json", b"{}", &[])
+            .await?;
+        if !(200..300).contains(&status) {
+            let why = error_message(&text)
+                .map(|m| format!(": {m}"))
+                .unwrap_or_default();
+            return Err(Error::new(format!(
+                "Set experience playability ({verb}) returned HTTP {status}{why}"
+            )));
+        }
+        Ok(())
+    }
+
+    pub async fn set_communication_settings_async(
+        &self,
+        universe_id: u64,
+        audio: Option<bool>,
+        video: Option<bool>,
+        chat_group_api: Option<bool>,
+    ) -> Result<()> {
+        let calls: [(&str, String, Option<bool>); 3] = [
+            (
+                "Microphone",
+                format!("{}/v1/settings/universe/{universe_id}", self.ep.voice),
+                audio,
+            ),
+            (
+                "Camera",
+                format!("{}/v1/settings/universe/avatarvideo/{universe_id}", self.ep.voice),
+                video,
+            ),
+            (
+                "Chat Group API",
+                format!(
+                    "{}/v1/settings/universe/chat-group-api/{universe_id}",
+                    self.ep.voice
+                ),
+                chat_group_api,
+            ),
+        ];
+        for (label, url, opt_in) in calls {
+            let Some(opt_in) = opt_in else { continue };
+            let body = json!({ "optIn": opt_in }).to_string();
+            let (status, text) = self
+                .session
+                .post_csrf_async(&url, "application/json", body.as_bytes(), &[])
+                .await?;
+            if !(200..300).contains(&status) {
+                let why = error_message(&text)
+                    .map(|m| format!(": {m}"))
+                    .unwrap_or_default();
+                return Err(Error::new(format!(
+                    "Update {label} returned HTTP {status}{why}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn upload_universe_icon_async(
+        &self,
+        universe_id: u64,
+        filename: &str,
+        bytes: &[u8],
+    ) -> Result<u64> {
+        let (ct, body) = build_publish_image_multipart(filename, bytes);
+        let url = format!("{}/v1/games/{universe_id}/icon", self.ep.publish);
+        let (status, text) = self
+            .session
+            .post_csrf_async(&url, &ct, &body, &[])
+            .await?;
+        if !(200..300).contains(&status) {
+            let why = error_message(&text)
+                .map(|m| format!(": {m}"))
+                .unwrap_or_default();
+            return Err(Error::new(format!(
+                "Upload experience icon returned HTTP {status}{why}"
+            )));
+        }
+        let target_id = parse_json(&text)
+            .and_then(|v| u64_field(&v, "targetId").or_else(|| u64_field(&v, "imageId")))
+            .unwrap_or(0);
+        Ok(target_id)
+    }
+
+    pub async fn upload_universe_thumbnail_async(
+        &self,
+        universe_id: u64,
+        filename: &str,
+        bytes: &[u8],
+    ) -> Result<u64> {
+        let (ct, body) = build_publish_image_multipart(filename, bytes);
+        let url = format!("{}/v1/games/{universe_id}/thumbnail/image", self.ep.publish);
+        let (status, text) = self
+            .session
+            .post_csrf_async(&url, &ct, &body, &[])
+            .await?;
+        if !(200..300).contains(&status) {
+            let why = error_message(&text)
+                .map(|m| format!(": {m}"))
+                .unwrap_or_default();
+            return Err(Error::new(format!(
+                "Upload screenshot returned HTTP {status}{why}"
+            )));
+        }
+        let target_id = parse_json(&text)
+            .and_then(|v| u64_field(&v, "targetId"))
+            .unwrap_or(0);
+        Ok(target_id)
+    }
+
+    pub async fn delete_universe_thumbnail_async(
+        &self,
+        universe_id: u64,
+        thumbnail_id: u64,
+    ) -> Result<()> {
+        let url = format!(
+            "{}/v1/universes/{universe_id}/thumbnails/{thumbnail_id}",
+            self.ep.develop
+        );
+        let (status, text) = self
+            .session
+            .send_csrf_async("DELETE", &url, "application/json", b"")
+            .await?;
+        if !(200..300).contains(&status) {
+            let why = error_message(&text)
+                .map(|m| format!(": {m}"))
+                .unwrap_or_default();
+            return Err(Error::new(format!(
+                "Delete screenshot returned HTTP {status}{why}"
+            )));
+        }
+        Ok(())
+    }
+
+    pub async fn set_thumbnail_order_async(
+        &self,
+        universe_id: u64,
+        thumbnail_ids: &[u64],
+    ) -> Result<()> {
+        let url = format!("{}/v1/universes/{universe_id}/thumbnails/order", self.ep.develop);
+        let body = json!({ "thumbnailIds": thumbnail_ids }).to_string();
+        let (status, text) = self
+            .session
+            .post_csrf_async(&url, "application/json", body.as_bytes(), &[])
+            .await?;
+        if !(200..300).contains(&status) {
+            let why = error_message(&text)
+                .map(|m| format!(": {m}"))
+                .unwrap_or_default();
+            return Err(Error::new(format!(
+                "Reorder screenshots returned HTTP {status}{why}"
+            )));
+        }
+        Ok(())
+    }
+
+    pub async fn set_thumbnail_alt_text_async(
+        &self,
+        universe_id: u64,
+        thumbnail_id: u64,
+        alt_text: &str,
+    ) -> Result<()> {
+        let url = format!(
+            "{}/v1/universes/{universe_id}/thumbnails/alt-text",
+            self.ep.develop
+        );
+        let body = json!({ "thumbnailId": thumbnail_id, "altText": alt_text }).to_string();
+        let (status, text) = self
+            .session
+            .post_csrf_async(&url, "application/json", body.as_bytes(), &[])
+            .await?;
+        if !(200..300).contains(&status) {
+            let why = error_message(&text)
+                .map(|m| format!(": {m}"))
+                .unwrap_or_default();
+            return Err(Error::new(format!(
+                "Update screenshot alt text returned HTTP {status}{why}"
+            )));
+        }
+        Ok(())
+    }
+
+    pub async fn create_developer_product_async(
+        &self,
+        universe_id: u64,
+        name: &str,
+        price_in_robux: u64,
+        description: &str,
+    ) -> Result<DeveloperProduct> {
+        let url = format!(
+            "{}/developer-products/v1/universes/{universe_id}/developerproducts",
+            self.ep.apis
+        );
+        let body = json!({
+            "name": name,
+            "price": price_in_robux,
+            "priceInRobux": price_in_robux,
+            "description": description,
+        })
+        .to_string();
+        let (status, text) = self
+            .session
+            .post_csrf_async(&url, "application/json", body.as_bytes(), &[])
+            .await?;
+        if !(200..300).contains(&status) {
+            let why = error_message(&text)
+                .map(|m| format!(": {m}"))
+                .unwrap_or_default();
+            return Err(Error::new(format!(
+                "Create developer product returned HTTP {status}{why}"
+            )));
+        }
+        let v = parse_json(&text).unwrap_or_default();
+        let id = v
+            .get("id")
+            .or_else(|| v.get("productId"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let product_id = v
+            .get("productId")
+            .or_else(|| v.get("ProductId"))
+            .and_then(Value::as_u64)
+            .unwrap_or(id);
+        Ok(DeveloperProduct {
+            id,
+            product_id,
+            name: name.to_string(),
+            price_in_robux,
+            description: description.to_string(),
+        })
+    }
+
+    pub async fn update_developer_product_async(
+        &self,
+        universe_id: u64,
+        product_id: u64,
+        name: &str,
+        price_in_robux: u64,
+        description: &str,
+    ) -> Result<()> {
+        let url = format!(
+            "{}/developer-products/v1/universes/{universe_id}/developerproducts/{product_id}/update",
+            self.ep.apis
+        );
+        let body = json!({
+            "Name": name,
+            "PriceInRobux": price_in_robux,
+            "Description": description,
+        })
+        .to_string();
+        let (status, text) = self
+            .session
+            .post_csrf_async(&url, "application/json", body.as_bytes(), &[])
+            .await?;
+        if !(200..300).contains(&status) {
+            let why = error_message(&text)
+                .map(|m| format!(": {m}"))
+                .unwrap_or_default();
+            return Err(Error::new(format!(
+                "Update developer product returned HTTP {status}{why}"
+            )));
+        }
+        Ok(())
+    }
+
+    pub async fn fetch_asset_thumbnail_bytes_async(
+        &self,
+        asset_id: u64,
+        size: &str,
+    ) -> Result<Vec<u8>> {
+        let url = format!(
+            "{}/v1/assets?assetIds={asset_id}&returnPolicy=PlaceHolder&size={size}&format=Png&isCircular=false",
+            self.ep.thumbnails
+        );
+        let v = self.get_json(&url, "asset thumbnail").await?;
+        let image_url = v
+            .pointer("/data/0/imageUrl")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| Error::new("Thumbnail image URL missing"))?;
+        let (status, bytes) = self.session.fetch_bytes_async(image_url, false).await?;
+        if status != 200 {
+            return Err(Error::new(format!(
+                "Thumbnail download returned HTTP {status}"
+            )));
+        }
+        Ok(bytes)
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use std::sync::Arc;
 
