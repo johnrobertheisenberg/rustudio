@@ -20,3 +20,6 @@ tools/fidelity/truss/tests.log
 # fingerprint ... Permission denied").
 checks/**/dosdevices/
 checks/**/waxley-data/
+
+
+/compress.sh
