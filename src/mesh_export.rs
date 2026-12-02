@@ -176,7 +176,7 @@ fn build(doc: &Document, roots: &[Ref], scale: f32, mtl_name: &str, mut gltf: Op
                 eprintln!("[glTF export] {message}");
                 gltf.notes.push(message);
             }
-            gltf.writer.object(object);
+            gltf.writer.object(doc, object);
             return Ok((obj, mtl, next));
         }
         writeln!(mtl,"newmtl mat_{count}\nKd {} {} {}\nd {alpha}\nillum 1\n",c[0],c[1],c[2]).unwrap();
@@ -368,7 +368,8 @@ struct GltfScene { writer: GltfWriter, warnings: Vec<String>, notes: Vec<String>
 struct GltfWriter {
     bin: Vec<u8>, views: Vec<Value>, accessors: Vec<Value>, nodes: Vec<Value>,
     meshes: Vec<Value>, materials: Vec<Value>, skins: Vec<Value>, roots: Vec<usize>,
-    groups: HashMap<Ref,usize>,
+    // Cache the node and its world-space pivot (studs) once per group.
+    groups: HashMap<Ref,(usize,Xform)>,
 }
 impl GltfWriter {
     fn accessor(&mut self, bytes: &[u8], component: u32, kind: &str, count: usize, target: Option<u32>, bounds: Option<([f32;3],[f32;3])>) -> usize {
@@ -391,13 +392,34 @@ impl GltfWriter {
             self.nodes[p]["children"].as_array_mut().unwrap().push(json!(child));
         } else {self.roots.push(child);}
     }
-    fn object(&mut self, obj:GltfObject) {
+    fn object(&mut self, doc: &Document, obj:GltfObject) {
         let mut parent=None;
+        let mut parent_world = Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY };
         for (id,name) in &obj.parents {
-            let n=if let Some(&n)=self.groups.get(id){n}else{
-                let n=self.node(json!({"name":name}));self.attach(parent,n);self.groups.insert(*id,n);n
-            };parent=Some(n);
+            let (node, world) = if let Some(&cached) = self.groups.get(id) {
+                cached
+            } else {
+                // Use exactly the Studio's Model pivot policy: PrimaryPart +
+                // PivotOffset, explicit WorldPivotData, or descendant bounds.
+                // Non-spatial containers inherit their parent's frame.
+                let world = crate::part_drag::editor_model_pivot(doc, *id)
+                    .filter(|p| finite_xf(*p) && (p.pos * obj.unit).is_finite()
+                        && p.rot.determinant() > 0.0)
+                    .map(Xform::orthonormalized)
+                    .unwrap_or(parent_world);
+                let local = compose(parent_world.inverse(), world);
+                let (translation, rotation) = trs(local, obj.unit);
+                let node = self.node(json!({"name":name,"translation":translation,"rotation":rotation}));
+                self.attach(parent,node);
+                self.groups.insert(*id,(node,world));
+                (node,world)
+            };
+            parent=Some(node);
+            parent_world=world;
         }
+        // Part frames are already in world space in Roblox. glTF node TRS is
+        // parent-local; rebasing avoids applying a Model's transform twice.
+        let local_xf = compose(parent_world.inverse(), obj.xf);
         let mut obj=obj;
         let mut index_accessor=None;
         if obj.rig.is_none() && obj.vertices.len() <= u32::MAX as usize {
@@ -428,7 +450,7 @@ impl GltfWriter {
             // Inverse bind transforms map part-local vertices to joint-local
             // space. Joint globals include the original part transform.
             let ib=self.floats(bind.iter().flat_map(|b|matrix(b.inverse(),obj.unit)),"MAT4",bind.len(),None,None);
-            let (translation,rotation)=trs(obj.xf,obj.unit);
+            let (translation,rotation)=trs(local_xf,obj.unit);
             let skeleton=self.node(json!({"name":format!("{}_Skeleton",obj.name),"translation":translation,"rotation":rotation}));
             self.attach(parent,skeleton);
             let mut joints=Vec::new();
@@ -455,7 +477,7 @@ impl GltfWriter {
         if let Some(i)=index_accessor{primitive["indices"]=json!(i);}
         let mesh=self.meshes.len();self.meshes.push(json!({"name":obj.name,"primitives":[primitive]}));
         let node=if let Some(s)=skin_idx{json!({"name":obj.name,"mesh":mesh,"skin":s})}else{
-            let (translation,rotation)=trs(obj.xf,obj.unit);json!({"name":obj.name,"mesh":mesh,"translation":translation,"rotation":rotation})
+            let (translation,rotation)=trs(local_xf,obj.unit);json!({"name":obj.name,"mesh":mesh,"translation":translation,"rotation":rotation})
         };
         let i=self.node(node);self.attach(parent,i);
     }
@@ -506,7 +528,7 @@ mod gltf_tests {
     #[test] fn skin_bind_identity(){let x=Xform{pos:Vec3::new(1.0,2.0,3.0),rot:glam::Mat3::IDENTITY};let m=Mat4::from_cols_array(&matrix(x,0.28))*Mat4::from_cols_array(&matrix(x.inverse(),0.28));assert!(m.abs_diff_eq(Mat4::IDENTITY,1e-5));}
     #[test] fn static_triangle_document(){
         let mut w=GltfWriter::default();
-        w.object(GltfObject{name:"Triangle".into(),parents:vec![],xf:Xform{pos:Vec3::Y,rot:glam::Mat3::IDENTITY},unit:0.28,
+        w.object(&Document::empty(), GltfObject{name:"Triangle".into(),parents:vec![],xf:Xform{pos:Vec3::Y,rot:glam::Mat3::IDENTITY},unit:0.28,
             vertices:[Vec3::ZERO,Vec3::X,Vec3::Y].into_iter().map(|p|Corner{p,n:Vec3::Z,uv:Vec2::ZERO}).collect(),source:vec![0,1,2],color:[1.0;3],alpha:1.0,rig:None});
         let (j,b)=w.finish(vec![],vec![],true);
         assert_eq!(j["asset"]["version"],json!("2.0"));
@@ -576,6 +598,116 @@ mod export_integration_tests {
         if fixture_dir.is_none(){fs::remove_dir_all(dir).unwrap();}
     }
 
+    // Read the serialized TRS back, rather than testing only the helper math.
+    fn node_frame(node: &Value, unit: f32) -> Xform {
+        let t: [f32;3] = serde_json::from_value(node["translation"].clone()).unwrap();
+        let q: [f32;4] = serde_json::from_value(node["rotation"].clone()).unwrap();
+        Xform { pos: Vec3::from_array(t) / unit,
+            rot: glam::Mat3::from_quat(Quat::from_array(q)) }
+    }
+
+    fn assert_frame(actual: Xform, expected: Xform) {
+        assert!(actual.pos.abs_diff_eq(expected.pos, 1e-4), "{actual:?} != {expected:?}");
+        assert!(actual.rot.abs_diff_eq(expected.rot, 1e-5), "{actual:?} != {expected:?}");
+    }
+
+    #[test]
+    fn gltf_model_pivots_preserve_nested_world_transforms() {
+        let mut doc = Document::new_place();
+        let parent = doc.default_parent();
+        let outer = Xform::from_orientation_deg(Vec3::new(35.0, 8.0, -20.0), Vec3::new(0.0, 37.0, 0.0));
+        let inner = Xform::from_orientation_deg(Vec3::new(39.0, 12.0, -17.0), Vec3::new(15.0, -25.0, 30.0));
+        let part_frame = Xform::from_orientation_deg(Vec3::new(41.0, 13.0, -15.0), Vec3::new(20.0, 60.0, -10.0));
+        let offset = Xform::from_orientation_deg(Vec3::new(0.5, 1.0, -0.25), Vec3::new(0.0, 10.0, 0.0));
+        let root = doc.insert(parent, InstanceBuilder::new("Model").with_name("OuterPivot")
+            .with_property("WorldPivotData", Variant::OptionalCFrame(Some(outer.to_cframe()))));
+        let nested = doc.insert(root, InstanceBuilder::new("Model").with_name("InnerPivot")
+            .with_property("WorldPivotData", Variant::OptionalCFrame(Some(inner.to_cframe()))));
+        let folder = doc.insert(nested, InstanceBuilder::new("Folder").with_name("Container"));
+        let part = doc.insert(folder, InstanceBuilder::new("Part").with_name("PivotPart")
+            .with_property("Size", Vector3::new(2.0, 4.0, 3.0))
+            .with_property("CFrame", part_frame.to_cframe())
+            .with_property("PivotOffset", offset.to_cframe()));
+        doc.set_prop_live(nested, rbx_dom_weak::ustr("PrimaryPart"), Variant::Ref(part));
+        let fallback = doc.insert(root, InstanceBuilder::new("Model").with_name("BoundsPivot"));
+        let bounds_center = Vec3::new(50.0, 4.0, -10.0);
+        doc.insert(fallback, doc::new_part("BoundsPart", 1, bounds_center, Vec3::splat(2.0), [200,100,50]));
+        let unit = 0.28;
+        let mut scene = GltfScene::default();
+        let (_,_,count,skipped) = build(&doc,&[root],unit,"",Some(&mut scene)).unwrap();
+        assert_eq!((count,skipped),(2,0));
+        let (json,_) = scene.writer.finish(scene.warnings,scene.notes,false);
+        let nodes = json["nodes"].as_array().unwrap();
+        let find = |name: &str| nodes.iter().position(|n| n["name"] == name).unwrap();
+        let root_i = find("OuterPivot"); let nested_i = find("InnerPivot");
+        let folder_i = find("Container"); let part_i = find("PivotPart");
+        let fallback_i = find("BoundsPivot");
+        assert_eq!(json["scenes"][0]["nodes"],json!([root_i]));
+        assert!(nodes[root_i]["children"].as_array().unwrap().contains(&json!(nested_i)));
+        assert_eq!(nodes[nested_i]["children"],json!([folder_i]));
+        assert_eq!(nodes[folder_i]["children"],json!([part_i]));
+        let root_world = node_frame(&nodes[root_i],unit);
+        let nested_world = compose(root_world,node_frame(&nodes[nested_i],unit));
+        let folder_world = compose(nested_world,node_frame(&nodes[folder_i],unit));
+        assert_frame(root_world,outer);
+        assert_frame(nested_world,compose(part_frame,offset)); // PrimaryPart overrides WorldPivotData.
+        assert_frame(folder_world,nested_world);
+        assert_frame(compose(folder_world,node_frame(&nodes[part_i],unit)),part_frame);
+        let fallback_world = compose(root_world,node_frame(&nodes[fallback_i],unit));
+        assert_frame(fallback_world,Xform{pos:bounds_center,rot:glam::Mat3::IDENTITY});
+    }
+
+    #[test]
+    fn gltf_model_pivot_keeps_skin_joint_world_frame() {
+        let mut doc = Document::new_place();
+        let parent = doc.default_parent();
+        let model_frame = Xform::from_orientation_deg(Vec3::new(9.0, 12.0, -8.0), Vec3::new(10.0, 30.0, 0.0));
+        let part_frame = Xform::from_orientation_deg(Vec3::new(12.0, 16.0, -7.0), Vec3::new(0.0, 45.0, 15.0));
+        let model = doc.insert(parent, InstanceBuilder::new("Model").with_name("SkinModel")
+            .with_property("WorldPivotData", Variant::OptionalCFrame(Some(model_frame.to_cframe()))));
+        let bone = Xform::from_orientation_deg(Vec3::new(0.0, 2.0, 0.0), Vec3::new(10.0, 0.0, 0.0));
+        let identity = Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY };
+        let positions = vec![Vec3::ZERO, Vec3::X, Vec3::Y];
+        let base = std::sync::Arc::new(skin::Base {
+            positions: positions.clone(), normals: vec![Vec3::Z;3], uvs: vec![Vec2::ZERO;3],
+            colors: vec![glam::Vec4::ONE;3], extent: Vec3::ONE, center: Vec3::ZERO,
+            skin: mesh::Skin {
+                bones: vec![mesh::SkinBone { name: "Joint".into(), parent: None, rot: bone.rot, pos: bone.pos }],
+                corner_bones: vec![[0;4];3], corner_weights: vec![[1.0,0.0,0.0,0.0];3],
+                corner_vertex: vec![0,1,2], vertex_bones: vec![], vertex_weights: vec![],
+            }, firsts: vec![0,1,2], corner_unique: vec![0,1,2], facs: None, whole: true,
+        });
+        let unit = 0.28;
+        let mut writer = GltfWriter::default();
+        writer.object(&doc, GltfObject { name: "SkinMesh".into(), parents: vec![(model,"SkinModel".into())],
+            xf: part_frame, unit, vertices: positions.into_iter().map(|p| Corner {p,n:Vec3::Z,uv:Vec2::ZERO}).collect(),
+            source: vec![0,1,2], color:[1.0;3], alpha:1.0,
+            rig: Some(Rig {base,palette:vec![identity],scale:Vec3::ONE}) });
+        let (json,bin) = writer.finish(vec![],vec![],false);
+        let nodes = json["nodes"].as_array().unwrap();
+        let find = |name: &str| nodes.iter().position(|n| n["name"] == name).unwrap();
+        let model_i = find("SkinModel"); let skel_i = find("SkinMesh_Skeleton");
+        let joint_i = find("Joint"); let mesh_i = find("SkinMesh");
+        assert!(nodes[model_i]["children"].as_array().unwrap().contains(&json!(skel_i)));
+        assert!(nodes[model_i]["children"].as_array().unwrap().contains(&json!(mesh_i)));
+        assert_eq!(nodes[skel_i]["children"],json!([joint_i]));
+        let skeleton_world = compose(node_frame(&nodes[model_i],unit),node_frame(&nodes[skel_i],unit));
+        assert_frame(skeleton_world,part_frame);
+        let joint_world = compose(skeleton_world,node_frame(&nodes[joint_i],unit));
+        assert_frame(joint_world,compose(part_frame,bone));
+        // The joint global matrix times the unchanged inverse bind must still
+        // map bind-pose vertices into the original part's world frame.
+        let ib = json["skins"][0]["inverseBindMatrices"].as_u64().unwrap() as usize;
+        let view = json["accessors"][ib]["bufferView"].as_u64().unwrap() as usize;
+        let start = json["bufferViews"][view]["byteOffset"].as_u64().unwrap() as usize;
+        let mut values = [0.0f32;16];
+        for (v,b) in values.iter_mut().zip(bin[start..start+64].chunks_exact(4)) {
+            *v = f32::from_le_bytes(b.try_into().unwrap());
+        }
+        let skin_world = Mat4::from_cols_array(&matrix(joint_world,unit)) * Mat4::from_cols_array(&values);
+        assert!(skin_world.abs_diff_eq(Mat4::from_cols_array(&matrix(part_frame,unit)),1e-5));
+    }
+
     #[test]
     fn obj_preserves_y_up_world_geometry() {
         let mut doc = Document::new_place();
@@ -624,7 +756,7 @@ mod export_integration_tests {
         let mut w=GltfWriter::default();
         let vertices=[Vec3::ZERO,Vec3::X,Vec3::Y,Vec3::ZERO,Vec3::Y,Vec3::NEG_X]
             .into_iter().map(|p|Corner{p,n:Vec3::Z,uv:Vec2::ZERO}).collect();
-        w.object(GltfObject{name:"Quad".into(),parents:vec![],xf:Xform{pos:Vec3::ZERO,rot:glam::Mat3::IDENTITY},unit:1.0,
+        w.object(&Document::empty(), GltfObject{name:"Quad".into(),parents:vec![],xf:Xform{pos:Vec3::ZERO,rot:glam::Mat3::IDENTITY},unit:1.0,
             vertices,source:(0..6).collect(),color:[1.0;3],alpha:1.0,rig:None});
         let prim=&w.meshes[0]["primitives"][0];
         let ia=prim["indices"].as_u64().unwrap() as usize;
