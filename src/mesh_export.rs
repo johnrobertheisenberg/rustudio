@@ -1,6 +1,7 @@
 //! Editor-only OBJ and glTF export. Never changes the document; optional permitted asset prefetch.
 use std::{collections::{HashMap, HashSet}, fmt::Write as _, io::Write as _, path::{Path, PathBuf}, fs::{self, OpenOptions}, sync::atomic::{AtomicU64, Ordering}};
 use glam::{Vec2, Vec3};
+use crate::export_progress as progress;
 use rbx_dom_weak::types::{Ref, Variant};
 use rustudio_core::{assets, doc::{self, Document}, mesh};
 use rustudio_render::{render::{self, MeshKind}, scene, skin};
@@ -49,6 +50,8 @@ fn color(doc: &Document, r: Ref) -> [f32;3] {
 // Roblox asset in the background. No network wait in the export UI. Retry the
 // export after Pending settles. Never fetch a different asset version.
 fn export_asset_bytes(doc:&Document,id:&str)->Result<Arc<Vec<u8>>,String>{
+    progress::check()?;
+    progress::phase("Assets", id);
     if !assets::place_content_ok(id){return Err(format!("asset access denied: {id}"));}
     if let Some(bytes)=assets::cached_bytes(id,doc.path.as_deref().and_then(Path::parent)){return Ok(Arc::new(bytes));}
     if assets::offline() || std::env::var_os("RUSTUDIO_EXPORT_FETCH").as_deref()!=Some(std::ffi::OsStr::new("1")){
@@ -112,11 +115,14 @@ fn srgb_linear(v: f32) -> f32 { if v <= 0.04045 { v / 12.92 } else { ((v+0.055)/
 fn linear_srgb(v: f32) -> f32 { let v=v.clamp(0.0,1.0); if v<=0.0031308 {v*12.92} else {1.055*v.powf(1.0/2.4)-0.055} }
 fn pixel_byte(v:f32)->u8 { (v.clamp(0.0,1.0)*255.0).round() as u8 }
 fn image_png(image: &Rgba) -> Result<Vec<u8>, String> {
+    progress::check()?;
+    progress::phase("Textures", "Encoding PNG");
     use image::ImageEncoder;
     let mut bytes=Vec::new();
     image::codecs::png::PngEncoder::new(&mut bytes)
         .write_image(&image.pixels,image.width,image.height,image::ExtendedColorType::Rgba8)
         .map_err(|e|format!("PNG encode: {e}"))?;
+    progress::check()?;
     Ok(bytes)
 }
 #[derive(Clone)]
@@ -383,7 +389,7 @@ impl ObjImages {
         if self.files.is_empty(){return Ok(None);}
         let folder=path.with_file_name(&self.folder);
         fs::create_dir(&folder).map_err(|e|io_error(&folder,e))?;
-        for (i,data) in self.files.iter().enumerate(){if let Err(e)=write_atomic(&folder.join(format!("tex_{i}.png")),data){let _=fs::remove_dir_all(&folder);return Err(e);}}
+        for (i,data) in self.files.iter().enumerate(){progress::item("Writing textures",&self.folder,i,self.files.len());if let Err(e)=write_atomic(&folder.join(format!("tex_{i}.png")),data){let _=fs::remove_dir_all(&folder);return Err(e);}}
         Ok(Some(folder))
     }
 }
@@ -643,7 +649,8 @@ fn terrain_blend_weights(b:Vec3,s:[TerrainSample;3],f:[&TerrainFace;3])->Vec3{
 }
 // Each page is at most 512 tiles. Padding is filled by extending the nearest
 // triangle edge; atlas images are owned by this batch, not the source cache.
-fn terrain_bake(tris:&[rustudio_core::terrain::TerrainVertex],faces:&HashMap<u8,TerrainFace>,tile:u32,key:&str,gltf:bool)->(Vec<Corner>,ExportMaterial){
+fn terrain_bake(tris:&[rustudio_core::terrain::TerrainVertex],faces:&HashMap<u8,TerrainFace>,tile:u32,key:&str,gltf:bool)->Result<(Vec<Corner>,ExportMaterial),String>{
+    progress::check()?;
     let count=tris.len()/3;let cols=(count as f32).sqrt().ceil().max(1.0) as u32;
     let rows=(count as u32).div_ceil(cols);let (width,height)=(cols*tile,rows*tile);
     let image=||Rgba{width,height,pixels:vec![0; width as usize*height as usize*4]};
@@ -651,6 +658,8 @@ fn terrain_bake(tris:&[rustudio_core::terrain::TerrainVertex],faces:&HashMap<u8,
     let mut corners=Vec::with_capacity(tris.len());
     let pad=2.0;let span=tile as f32-2.0*pad-1.0;
     for (i,tri) in tris.chunks_exact(3).enumerate(){
+        progress::check()?;
+        progress::item("Terrain texture baking",key,i,count);
         let f=[&faces[&tri[0].palette[0]],&faces[&tri[0].palette[1]],&faces[&tri[0].palette[2]]];
         let p=[0,1,2].map(|i|Vec3::from_array(tri[i].pos));
         let n=[0,1,2].map(|i|Vec3::new(tri[i].normal[0] as f32,tri[i].normal[1] as f32,tri[i].normal[2] as f32).normalize_or_zero());
@@ -700,13 +709,15 @@ fn terrain_bake(tris:&[rustudio_core::terrain::TerrainVertex],faces:&HashMap<u8,
         for px in metal.pixels.chunks_exact_mut(4){let v=px[2];px.copy_from_slice(&[v,v,v,255]);}
         mat.rough=Some(img("rough",rough));mat.metal=Some(img("metal",metal));
     }
-    (corners,mat)
+    Ok((corners,mat))
 }
 
 fn build(doc: &Document, roots: &[Ref], scale: f32, mtl_name: &str, gltf: Option<&mut GltfScene>) -> Result<(String,String,usize,usize),String> {
     build_with_images(doc,roots,scale,mtl_name,gltf,None)
 }
 fn build_with_images(doc: &Document, roots: &[Ref], scale: f32, mtl_name: &str, mut gltf: Option<&mut GltfScene>, mut obj_images: Option<&mut ObjImages>) -> Result<(String,String,usize,usize),String> {
+    progress::check()?;
+    progress::phase("Preparing geometry", "Inspecting selection");
     if !scale.is_finite() || scale <= 0.0 { return Err("Invalid export scale".into()); }
     let mut obj = format!("# RusTudio OBJ; Y-up; -Z-forward; meters per stud: {scale}\nmtllib {mtl_name}\n");
     let mut mtl = String::from("# RusTudio materials\n");
@@ -721,8 +732,26 @@ fn build_with_images(doc: &Document, roots: &[Ref], scale: f32, mtl_name: &str, 
         }
         true
     }).collect();
+    // Count unique geometry candidates, including nested Models, without
+    // changing the traversal or export result. Skip this pass for direct tests.
+    let mut total = 0usize;
+    if progress::active() {
+        let mut pending = roots.clone();
+        let mut visited = HashSet::new();
+        while let Some(r) = pending.pop() {
+            progress::check()?;
+            if !visited.insert(r) { continue; }
+            if let Some(inst) = doc.dom.get_by_ref(r) {
+                pending.extend(inst.children().iter().copied());
+                if inst.class == "Terrain" || doc::is_a(inst.class.as_str(), "BasePart") { total += 1; }
+            }
+        }
+    }
+    let mut done = 0usize;
     if let Some(scene) = gltf.as_deref_mut() {
+        progress::phase("Geometry", "Preparing skeletal hierarchy");
         let (rigs, membership, notes) = motor_rigs(doc, &roots, scale);
+        progress::check()?;
         scene.writer.motor_rigs = rigs;
         scene.writer.motor_membership = membership;
         for note in &notes { eprintln!("[glTF export] {note}"); }
@@ -738,12 +767,17 @@ fn build_with_images(doc: &Document, roots: &[Ref], scale: f32, mtl_name: &str, 
     let mut count = 0usize;
     let mut index = 1usize;
     while let Some((r, parent)) = stack.pop() {
+        progress::check()?;
         if !seen.insert(r) { continue; }
         let Some(inst) = doc.dom.get_by_ref(r) else { warnings.push(format!("Missing instance: {r:?}")); continue; };
         let name = safe_name(&inst.name);
         let group = if parent.is_empty() { name.clone() } else { format!("{parent}_{name}") };
         stack.extend(inst.children().iter().rev().copied().map(|c|(c,group.clone())));
         let class = inst.class.as_str();
+        if class == "Terrain" || doc::is_a(class, "BasePart") {
+            progress::item("Geometry", &inst.name, done, total);
+            done += 1;
+        }
         if class=="Terrain" {
             use rustudio_core::terrain::{self,Voxels};
             // Only the selected Terrain instance is exported. Its SmoothGrid
@@ -765,13 +799,17 @@ fn build_with_images(doc: &Document, roots: &[Ref], scale: f32, mtl_name: &str, 
             keys.sort_unstable();keys.dedup();
             let tile=std::env::var("RUSTUDIO_TERRAIN_EXPORT_TILE").ok().and_then(|s|s.parse::<u32>().ok()).unwrap_or(32).clamp(16,64);
             let mut faces=HashMap::new();let mut packs=HashMap::new();let mut page=0usize;
-            for key in keys {
+            let chunks = keys.len();
+            for (chunk, key) in keys.into_iter().enumerate() {
+                progress::check()?;
+                progress::item("Terrain geometry", &inst.name, chunk, chunks);
                 let triangles=terrain::chunk_triangles(&voxels,key,&cube);
                 for batch in triangles.chunks(512*3){
+                    progress::check()?;
                     let used=batch.chunks_exact(3).flat_map(|t|t[0].palette[..3].iter().copied()).collect::<HashSet<_>>();
                     terrain_faces(doc,r,&mut texture_cache,&mut material_notes,&used,&mut packs,&mut faces);
                     let label=format!("Terrain_Surface_{page}");
-                    let (vertices,material)=terrain_bake(batch,&faces,tile,&format!("{r:?}:{page}"),gltf.is_some());
+                    let (vertices,material)=terrain_bake(batch,&faces,tile,&format!("{r:?}:{page}"),gltf.is_some())?;
                     page+=1;
                     match extra_mesh(doc,r,&roots,&label,&group,Xform{pos:Vec3::ZERO,rot:glam::Mat3::IDENTITY},Vec3::ONE,scale,
                         &vertices,material,index,gltf.as_deref_mut(),obj_images.as_deref_mut()){
@@ -781,8 +819,10 @@ fn build_with_images(doc: &Document, roots: &[Ref], scale: f32, mtl_name: &str, 
                 }
             }
             // Water is still a static approximation; keep its existing path.
+            progress::check()?;
             for mesh in terrain::build_water_meshes(&voxels){
                 for (batch,indices) in mesh.indices.chunks(24_576).enumerate(){
+                    progress::check()?;
                     let label=format!("Terrain_Water_{batch}");
                     let result=terrain_corners(&mesh,indices).and_then(|vertices|{
                         let material=terrain_material(doc,r,mesh.material);
@@ -891,6 +931,8 @@ fn build_with_images(doc: &Document, roots: &[Ref], scale: f32, mtl_name: &str, 
         let c=color(doc,r).map(|v| if v.is_finite(){v.clamp(0.0,1.0)}else{1.0});
         let transparency=doc::f32_of(doc.prop(r,"Transparency")).unwrap_or(0.0);
         let alpha=if transparency.is_finite() {1.0-transparency.clamp(0.0,1.0)} else {1.0};
+        progress::check()?;
+        progress::item("Materials", &inst.name, done.saturating_sub(1), total);
         let mut material=if gltf.is_some() || obj_images.is_some() {
             export_material(doc,r,&sp,c,alpha,&mut texture_cache,gltf.is_some(),&mut material_notes)
         } else {ExportMaterial{color:c,alpha,..Default::default()}};
@@ -916,6 +958,8 @@ fn build_with_images(doc: &Document, roots: &[Ref], scale: f32, mtl_name: &str, 
             }
         }else if sp.decals.iter().any(|d|!d.base_surface){material_notes.push(format!("{}: weighted mesh decals require UV baking",inst.name));}
 
+        progress::check()?;
+        progress::item("Geometry", &inst.name, done.saturating_sub(1), total);
         if let Some(gltf) = gltf.as_deref_mut() {
             // Stage each complete object before mutating the output scene.
             let mut object = GltfObject::new(doc, r, &roots, &inst.name, xf, size, scale, &corners, c, alpha, rig)?;
@@ -936,6 +980,7 @@ fn build_with_images(doc: &Document, roots: &[Ref], scale: f32, mtl_name: &str, 
         obj.push_str(&o);mtl.push_str(&m);index=next;
         }
         for (layer,vertices,mat) in overlays {
+            progress::check()?;
             let label=format!("{name}_Decal_{layer}");
             match extra_mesh(doc,r,&roots,&label,&group,xf,size,scale,&vertices,mat,index,gltf.as_deref_mut(),obj_images.as_deref_mut()) {
                 Ok((o,m,next))=>{obj.push_str(&o);mtl.push_str(&m);index=next;},
@@ -944,11 +989,14 @@ fn build_with_images(doc: &Document, roots: &[Ref], scale: f32, mtl_name: &str, 
         }
         Ok((obj, mtl, index))
         })();
+        progress::check()?;
         match result {
             Ok((o, m, next)) => { obj.push_str(&o); mtl.push_str(&m); index = next; count += 1; }
             Err(e) => warnings.push(format!("{} ({class}, {r:?}): {e}", inst.name)),
         }
     }
+    progress::check()?;
+    progress::item("Geometry", "Objects processed", done, total);
     let format = if gltf.is_some() { "glTF" } else { "OBJ" };
     for w in &warnings { eprintln!("[{format} export] skipped: {w}"); }
     material_notes.sort();material_notes.dedup();
@@ -976,9 +1024,10 @@ fn output_path(path: &Path, default_ext: &str, extensions: &[&str]) -> Result<Pa
     Ok(path)
 }
 fn write_atomic(path: &Path, data: &[u8]) -> Result<(),String> {
-    write_atomic_with(path,|f|f.write_all(data))
+    write_atomic_with(path,Some(data.len()),|f|f.write_all(data))
 }
-fn write_atomic_with(path:&Path, write:impl FnOnce(&mut fs::File)->std::io::Result<()>) -> Result<(),String> {
+fn write_atomic_with(path:&Path, total:Option<usize>, write:impl FnOnce(&mut progress::CancelWriter<&mut fs::File>)->std::io::Result<()>) -> Result<(),String> {
+    progress::check()?;
     let (temp, mut f)=loop {
         let temp=path.with_file_name(format!(".rustudio_export_{}.tmp",unique_suffix()));
         match OpenOptions::new().write(true).create_new(true).open(&temp) {
@@ -987,9 +1036,12 @@ fn write_atomic_with(path:&Path, write:impl FnOnce(&mut fs::File)->std::io::Resu
             Err(e)=>return Err(io_error(&temp,e)),
         }
     };
-    let result=write(&mut f).and_then(|_|f.sync_all());
+    let result={
+        let mut out=progress::CancelWriter::new(&mut f,path.display().to_string(),total);
+        write(&mut out).and_then(|_|out.flush())
+    }.and_then(|_|f.sync_all());
     drop(f);
-    let result=result.and_then(|_|fs::rename(&temp,path));
+    let result=result.and_then(|_|progress::check().map_err(std::io::Error::other)).and_then(|_|fs::rename(&temp,path));
     if let Err(e)=result { let _=fs::remove_file(&temp); return Err(io_error(path,e)); }
     Ok(())
 }
@@ -1015,7 +1067,10 @@ impl MeshExporter for ObjExporter {
         let cleanup=||{if let Some(folder)=&textures{let _=fs::remove_dir_all(folder);}};
         // Reserve exclusively, never overwrite an existing material library.
         let mut f=OpenOptions::new().write(true).create_new(true).open(&mtl_path).map_err(|e|{cleanup();io_error(&mtl_path,e)})?;
-        let result=f.write_all(mtl.as_bytes()).and_then(|_|f.sync_all());
+        let result={
+            let mut out=progress::CancelWriter::new(&mut f,mtl_path.display().to_string(),Some(mtl.len()));
+            out.write_all(mtl.as_bytes()).and_then(|_|out.flush())
+        }.and_then(|_|f.sync_all());
         drop(f);
         if let Err(e)=result {let _=fs::remove_file(&mtl_path);cleanup();return Err(io_error(&mtl_path,e));}
         if let Err(e)=write_atomic(&path,obj.as_bytes()){let _=fs::remove_file(&mtl_path);cleanup();return Err(e);}
@@ -1560,16 +1615,19 @@ impl MeshExporter for GltfExporter {
         if !binary && !path.extension().is_some_and(|e|e.eq_ignore_ascii_case("gltf")){return Err("Choose a .gltf or .glb filename".into());}
         let mut scene=GltfScene::default();
         let (_,_,count,skipped)=build(doc,roots,self.meters_per_stud,"",Some(&mut scene))?;
+        progress::check()?;
+        progress::phase("Packaging", "Preparing glTF buffers");
         let (json,bin)=scene.writer.finish(scene.warnings,scene.notes,!binary);
+        progress::check()?;
         if binary {
             let json=serde_json::to_vec(&json).map_err(|e|e.to_string())?;
             let lengths=glb_lengths(json.len(),bin.len())?;
-            write_atomic_with(&path,|f|write_glb(f,&json,&bin,lengths))?;
+            write_atomic_with(&path,Some(lengths.2 as usize),|f|write_glb(f,&json,&bin,lengths))?;
         }else{
             // finish() already embedded the BIN as Base64. Release it before
             // serializing JSON, and serialize directly into the temp file.
             drop(bin);
-            write_atomic_with(&path,|f|{
+            write_atomic_with(&path,None,|f|{
                 let mut out=std::io::BufWriter::new(f);
                 serde_json::to_writer(&mut out,&json).map_err(std::io::Error::other)?;
                 out.flush()
@@ -1581,6 +1639,26 @@ impl MeshExporter for GltfExporter {
 #[cfg(test)]
 mod gltf_tests {
     use super::*;
+    #[test]
+    fn export_progress_cancelled_write_keeps_original_and_removes_temp() {
+        use std::sync::atomic::AtomicBool;
+        let dir = std::env::temp_dir().join(format!("rustudio-export-cancel-{}",unique_suffix()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("model.glb");
+        fs::write(&path,b"original").unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        progress::with_test_reporter(cancel.clone(), || {
+            let result = write_atomic_with(&path,Some(100_000),|out|{
+                out.write_all(b"partial output")?;
+                cancel.store(true,Ordering::Relaxed);
+                out.write_all(b"must not be written")
+            });
+            assert!(result.is_err());
+        });
+        assert_eq!(fs::read(&path).unwrap(), b"original");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(),1);
+        fs::remove_dir_all(dir).unwrap();
+    }
     #[test] fn base64_padding(){assert_eq!(base64_data(b""),"");assert_eq!(base64_data(b"f"),"Zg==");assert_eq!(base64_data(b"fo"),"Zm8=");assert_eq!(base64_data(b"foo"),"Zm9v");}
     #[test] fn glb_header_and_alignment(){let b=glb_bytes(b"{}".to_vec(),vec![1,2,3]).unwrap();assert_eq!(&b[..4],b"glTF");assert_eq!(u32::from_le_bytes(b[8..12].try_into().unwrap()) as usize,b.len());assert_eq!(&b[16..20],b"JSON");assert_eq!(&b[28..32],b"BIN\0");assert_eq!(b.len()%4,0);}
     #[test] fn skin_bind_identity(){let x=Xform{pos:Vec3::new(1.0,2.0,3.0),rot:glam::Mat3::IDENTITY};let m=Mat4::from_cols_array(&matrix(x,0.28))*Mat4::from_cols_array(&matrix(x.inverse(),0.28));assert!(m.abs_diff_eq(Mat4::IDENTITY,1e-5));}
@@ -2137,7 +2215,7 @@ mod terrain_bake_tests {
             let c=if pal%3==0{[0.0,1.0,0.0]}else{[0.6,0.0,0.0]};
             faces.insert(pal,TerrainFace{tex:rustudio_core::terrain_mat::Tex{tiling:0.25,blend_max:1.0,blend_scale:0.1,..Default::default()},maps:TerrainMaps::default(),color:c,avg:c,recolor:[1.0,1.0,0.0],tint:false});
         }}
-        let (corners,mat)=terrain_bake(&tris,&faces,16,"test",true);
+        let (corners,mat)=terrain_bake(&tris,&faces,16,"test",true).unwrap();
         assert_eq!(corners.len(),tris.len());assert!(corners.iter().all(|c|c.uv.is_finite()&&c.uv.min_element()>=0.0&&c.uv.max_element()<=1.0));
         let p=mat.base.unwrap().rgba;assert!(p.pixels.chunks_exact(4).any(|p|p[1]>p[0]&&p[3]==255));assert!(p.pixels.chunks_exact(4).any(|p|p[0]>p[1]&&p[3]==255));
         assert!(mat.normal.is_some()&&mat.packed.is_some());

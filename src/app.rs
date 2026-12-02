@@ -341,6 +341,8 @@ pub struct Editor {
     pub plugin_store: crate::plugin_store::manager::PluginManager,
     /// Open / save file dialogs, run off the UI thread (src/file_dialog.rs).
     pub dialogs: crate::file_dialog::Dialogs,
+    #[cfg(not(target_arch = "wasm32"))]
+    export_jobs: crate::export_progress::ExportJobs,
     /// Studio's chrome: ribbon tab, run type, panel toggles, popups (src/studio_ui.rs).
     pub ui: crate::studio_ui::UiState,
     /// View > Screenshot waiting for the frame.
@@ -642,6 +644,8 @@ impl RustudioApp {
         let mut ed = Editor {
             game: Game::new(render_state),
             dialogs: crate::file_dialog::Dialogs::new(egui_ctx.clone()),
+            #[cfg(not(target_arch = "wasm32"))]
+            export_jobs: Default::default(),
             tool: initial_tool,
             collisions: mech::COLLISIONS_ON_BY_DEFAULT,
             join_surfaces: mech::JOIN_SURFACES_ON_BY_DEFAULT,
@@ -1319,57 +1323,32 @@ impl Editor {
             Purpose::OpenFolder => self.open_folder(path, true),
             Purpose::SaveAs => self.save_to(path),
             Purpose::InsertModel => self.insert_model_file(path),
-            Purpose::SaveSelection(sel) => match self.game.doc.save_selection_to(&sel, &path) {
-                Ok(()) => self.system(format!("Saved to '{}'", path.display())),
-                Err(e) => self.error(format!("Save failed: {e}")),
-            },
-            Purpose::ExportObj { selection, document } => {
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    use crate::mesh_export::{MeshExporter, ObjExporter};
-                    if self.game.doc.id != document {
-                        self.error("OBJ export cancelled: document changed");
-                    } else {
-                        let scale = std::env::var("RUSTUDIO_OBJ_METERS_PER_STUD").ok()
-                            .map(|s| s.parse::<f32>().unwrap_or(f32::NAN)).unwrap_or(0.28);
-                        match (ObjExporter { meters_per_stud: scale }).export(&self.game.doc, &selection, &path) {
-                            Ok(report) => {
-                                self.system(format!("Exported {} objects to {}", report.count, report.path.display()));
-                                if report.skipped > 0 { self.warn(format!("{} objects skipped; see export diagnostics", report.skipped)); }
-                            },
-                            Err(e) => self.error(format!("OBJ export failed: {e}")),
-                        }
+            Purpose::SaveSelection { selection, document } => {
+                if self.game.doc.id != document {
+                    self.error("Model export cancelled: document changed");
+                } else {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    self.start_export(selection, path, crate::export_progress::Format::Roblox);
+                    #[cfg(target_arch = "wasm32")]
+                    match self.game.doc.save_selection_to(&selection, &path) {
+                        Ok(()) => self.system(format!("Saved to '{}'", path.display())),
+                        Err(e) => self.error(format!("Save failed: {e}")),
                     }
                 }
+            }
+            Purpose::ExportObj { selection, document } => {
+                #[cfg(not(target_arch = "wasm32"))]
+                if self.game.doc.id != document { self.error("OBJ export cancelled: document changed"); }
+                else { self.start_export(selection, path, crate::export_progress::Format::Obj); }
                 #[cfg(target_arch = "wasm32")]
-                {
-                    let _ = (selection, document, path);
-                    self.warn("OBJ export is only available on native builds");
-                }
+                { let _ = (selection, document, path); self.warn("OBJ export is only available on native builds"); }
             }
             Purpose::ExportGltf { selection, document } => {
                 #[cfg(not(target_arch = "wasm32"))]
-                {
-                    use crate::mesh_export::{MeshExporter, GltfExporter};
-                    if self.game.doc.id != document {
-                        self.error("glTF export cancelled: document changed");
-                    } else {
-                        let scale = std::env::var("RUSTUDIO_GLTF_METERS_PER_STUD").ok()
-                            .map(|s| s.parse::<f32>().unwrap_or(f32::NAN)).unwrap_or(0.28);
-                        match (GltfExporter { meters_per_stud: scale }).export(&self.game.doc, &selection, &path) {
-                            Ok(report) => {
-                                self.system(format!("Exported {} objects to {}", report.count, report.path.display()));
-                                if report.skipped > 0 { self.warn(format!("{} objects skipped; see export diagnostics", report.skipped)); }
-                            },
-                            Err(e) => self.error(format!("glTF export failed: {e}")),
-                        }
-                    }
-                }
+                if self.game.doc.id != document { self.error("glTF export cancelled: document changed"); }
+                else { self.start_export(selection, path, crate::export_progress::Format::Gltf); }
                 #[cfg(target_arch = "wasm32")]
-                {
-                    let _ = (selection, document, path);
-                    self.warn("glTF export is only available on native builds");
-                }
+                { let _ = (selection, document, path); self.warn("glTF export is only available on native builds"); }
             }
             Purpose::SaveLocalPlugin(sel) => {
                 self.game.doc.selection = sel;
@@ -1550,18 +1529,28 @@ impl Editor {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start_export(&mut self, selection: Vec<Ref>, path: PathBuf, format: crate::export_progress::Format) {
+        let Some(ctx) = self.dialogs.ctx.clone() else { self.error("Export UI context unavailable"); return; };
+        if let Err(e) = self.export_jobs.start(&self.game.doc, selection, path, format, ctx) { self.error(e); }
+    }
+
     pub fn save_selection(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.export_jobs.busy() { self.warn("An export is already running"); return; }
         if self.game.doc.selection.is_empty() {
             self.warn("Select something to save as a model");
             return;
         }
         use crate::file_dialog::{Kind, Purpose};
         let d = rfd::AsyncFileDialog::new().add_filter("Roblox model", &["rbxm", "rbxmx"]).set_file_name("model.rbxm");
-        self.dialogs.start(Purpose::SaveSelection(self.game.doc.selection.clone()), d, Kind::SaveFile);
+        self.dialogs.start(Purpose::SaveSelection { selection: self.game.doc.selection.clone(), document: self.game.doc.id }, d, Kind::SaveFile);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn export_obj_selection(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.export_jobs.busy() { self.warn("An export is already running"); return; }
         if self.game.doc.selection.is_empty() {
             self.warn("Select objects to export as OBJ");
             return;
@@ -1573,6 +1562,8 @@ impl Editor {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn export_gltf_selection(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.export_jobs.busy() { self.warn("An export is already running"); return; }
         if self.game.doc.selection.is_empty() {
             self.warn("Select objects to export as glTF");
             return;
@@ -3090,6 +3081,14 @@ impl RustudioApp {
         }
         ed.poll_file_dialogs();
         ed.poll_model_imports();
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(result) = ed.export_jobs.poll(&ctx) {
+            match result {
+                Ok((message, skipped)) => { ed.system(message); if skipped > 0 { ed.warn(format!("{skipped} objects skipped; see export diagnostics")); } }
+                Err(e) if e == "Export cancelled" => ed.info(e),
+                Err(e) => ed.error(format!("Export failed: {e}")),
+            }
+        }
         if ed.pending_model_imports > 0 {
             ctx.request_repaint_after(std::time::Duration::from_millis(33));
         }
@@ -3247,6 +3246,8 @@ impl RustudioApp {
             ed.mcp_windows(&ctx);
             ed.file_sync_popover_ui(&ctx);
             ed.mcp_tick(&ctx);
+            #[cfg(not(target_arch = "wasm32"))]
+            ed.export_jobs.modal(&ctx, true);
             if ed.harness.run.screenshot.is_some() {
                 ed.harness_tick(&ctx);
                 ctx.request_repaint();
@@ -3324,6 +3325,10 @@ impl RustudioApp {
                         .inner_margin(egui::Margin::symmetric(8, 3)),
                 )
                 .show(ui, |ui| ed.status_bar(ui));
+            #[cfg(not(target_arch = "wasm32"))]
+            if ed.export_jobs.inline_visible() {
+                egui::Panel::bottom("export_progress_inline").show(ui, |ui| ed.export_jobs.inline(ui));
+            }
             ed.native_plugins_bottom_bars(ui);
         }
 
@@ -3522,6 +3527,8 @@ impl RustudioApp {
     fn finish_frame(&mut self, ctx: &egui::Context, frame_start: Instant, dt: f32) {
         let ctx = ctx.clone();
         let ed = &mut self.ed;
+        #[cfg(not(target_arch = "wasm32"))]
+        ed.export_jobs.modal(&ctx, rustudio_core::rustudio_settings::mobile_ui());
         ed.harness_tick(&ctx);
         #[cfg(unix)]
         ed.control_tick(&ctx);
