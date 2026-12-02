@@ -52,8 +52,21 @@ use std::sync::Arc;
 #[derive(Clone)]
 struct ExportImage { key: String, rgba: Arc<Rgba> }
 #[derive(Default)]
-struct ExportImageCache { images: HashMap<String, Result<Arc<Rgba>, String>> }
+struct ExportImageCache {
+    images: HashMap<String, Result<Arc<Rgba>, String>>,
+    packs: HashMap<u64, Result<rustudio_core::texture_pack::Pack, String>>,
+}
 impl ExportImageCache {
+    fn native_pack(&mut self, doc: &Document, id: u64) -> Result<rustudio_core::texture_pack::Pack, String> {
+        self.packs.entry(id).or_insert_with(|| {
+            let uri = format!("rbxassetid://{id}");
+            if !assets::place_content_ok(&uri) { return Err(format!("material pack access denied: {id}")); }
+            let bytes = assets::cached_bytes(&uri, doc.path.as_deref().and_then(Path::parent))
+                .ok_or_else(|| format!("material pack {id} not cached; wait for its Studio textures to load and export again"))?;
+            rustudio_core::texture_pack::parse_pack(&String::from_utf8_lossy(&bytes))
+                .map_err(|e| format!("material pack {id}: {e}"))
+        }).clone()
+    }
     fn load(&mut self, doc: &Document, id: &str) -> Result<ExportImage, String> {
         let key = format!("source:{id}");
         let rgba = self.images.entry(key.clone()).or_insert_with(|| {
@@ -92,9 +105,10 @@ struct ExportMaterial {
     base: Option<ExportImage>, normal: Option<ExportImage>, rough: Option<ExportImage>, metal: Option<ExportImage>,
     packed: Option<ExportImage>, opacity: Option<ExportImage>, emissive: Option<ExportImage>, emission: [f32;3],
     texture_alpha: bool, name: String, variant_tiles: Option<f32>,
+    native_tile: Option<f32>,
 }
 impl Default for ExportMaterial {
-    fn default()->Self { Self {color:[1.0;3],alpha:1.0,roughness:1.0,metallic:0.0,base:None,normal:None,rough:None,metal:None,packed:None,opacity:None,emissive:None,emission:[0.0;3],texture_alpha:false,name:String::new(),variant_tiles:None} }
+    fn default()->Self { Self {color:[1.0;3],alpha:1.0,roughness:1.0,metallic:0.0,base:None,normal:None,rough:None,metal:None,packed:None,opacity:None,emissive:None,emission:[0.0;3],texture_alpha:false,name:String::new(),variant_tiles:None,native_tile:None} }
 }
 fn scalar_image(cache: &mut ExportImageCache, image: &ExportImage, channel: usize) -> ExportImage {
     cache.derived(format!("scalar:{channel}:{}",image.key), || {
@@ -141,6 +155,121 @@ fn variant_uvs(corners:&mut [Corner],size:Vec3,tile:f32){
         for v in tri {v.uv=scene::decal_face_uv(face,v.p)*repeat;}
     }
 }
+// Match the native material shader's raw colour multiplication and square,
+// then encode as sRGB for the standard diffuse texture. Alpha is a tint mask,
+// NOT object opacity. Keep transparency in the material factor.
+fn native_tinted_image(cache: &mut ExportImageCache, source: &ExportImage,
+    color: [f32; 3], tint_mask: bool) -> ExportImage {
+    cache.derived(format!("native-tint:{color:?}:{tint_mask}:{}", source.key), || {
+        let mut rgba = (*source.rgba).clone();
+        for px in rgba.pixels.chunks_exact_mut(4) {
+            let mask = if tint_mask { px[3] as f32 / 255.0 } else { 1.0 };
+            for k in 0..3 {
+                let raw = (px[k] as f32 / 255.0) * (1.0 - mask + mask * color[k]);
+                px[k] = pixel_byte(linear_srgb(raw * raw));
+            }
+            px[3] = 255;
+        }
+        rgba
+    })
+}
+
+// The renderer reads only the red/green channels and reconstructs Z. Export
+// a conventional RGB normal texture rather than the packed Roblox channels.
+fn native_normal_image(cache: &mut ExportImageCache, source: &ExportImage) -> ExportImage {
+    cache.derived(format!("native-normal:{}", source.key), || {
+        let mut rgba = (*source.rgba).clone();
+        for px in rgba.pixels.chunks_exact_mut(4) {
+            let x = px[0] as f32 / 255.0 * 2.0 - 1.0;
+            let y = px[1] as f32 / 255.0 * 2.0 - 1.0;
+            let z = (1.0 - x*x - y*y).max(0.0).sqrt();
+            let n = Vec3::new(x, y, z).normalize_or_zero();
+            px.copy_from_slice(&[pixel_byte(n.x*0.5+0.5), pixel_byte(n.y*0.5+0.5), pixel_byte(n.z*0.5+0.5), 255]);
+        }
+        rgba
+    })
+}
+
+// Native material UVs are based on object-local stud coordinates, not on the
+// normalized 0..1 Decal projection. Match shader.wgsl face_studs for flat faces.
+fn native_material_uvs(corners: &mut [Corner], size: Vec3, tile: f32, offset: Vec2, tiling: f32) {
+    let half = size * 0.5;
+    for tri in corners.chunks_exact_mut(3) {
+        let n = (tri[1].p - tri[0].p).cross(tri[2].p - tri[0].p).abs();
+        for v in tri {
+            let c = v.p * size + half;
+            let uv = if n.x >= n.y && n.x >= n.z { Vec2::new(c.z, size.y-c.y) }
+                else if n.y >= n.z { Vec2::new(c.x, c.z) }
+                else { Vec2::new(c.x, size.y-c.y) };
+            v.uv = (uv / tile + offset) * tiling;
+        }
+    }
+}
+
+// Only use built-in packs on untextured primitives. Authored mesh UVs,
+// SurfaceAppearance and variants keep their existing path. The native shader's
+// Wang/detiling/detail-normal effects are not portable as standard PBR maps.
+fn export_native_material(doc: &Document, r: Ref, sp: &scene::ScenePart,
+    color: [f32; 3], m: &mut ExportMaterial, cache: &mut ExportImageCache,
+    gltf: bool, notes: &mut Vec<String>) -> bool {
+    use rustudio_render::matpack;
+    if sp.variant || sp.texture_id.is_some() || sp.emissive.is_some()
+        || scene::surface_maps(doc, r).is_some() || sp.draw.placeholder || sp.draw.material >= 0.5 {
+        return false;
+    }
+    let use2022 = doc::use_2022_materials(doc);
+    let Some(entry) = matpack::entry(sp.draw.material_id, use2022) else { return false; };
+    if entry.pack == 0 { return false; }
+    if sp.mesh_asset.is_some() {
+        notes.push(format!("{r:?}: native {} material on custom mesh needs mesh-specific UV projection", m.name));
+        return false;
+    }
+    let pack = match cache.native_pack(doc, entry.pack) {
+        Ok(p) => p,
+        Err(e) => { notes.push(format!("{r:?}: {}: {e}", m.name)); return true; }
+    };
+    let constants = matpack::consts(entry.material, use2022);
+    let tile = constants[5];
+    if !tile.is_finite() || tile <= 0.0 { notes.push(format!("{r:?}: invalid native material tile size")); return true; }
+    let full = matpack::full_consts(entry.pack);
+    let tint_mask = full.is_some_and(|c| c[16] > 0.5 && c[0] != 10.0 && c[0] != 11.0);
+    let mut load = |id: Option<u64>| -> Option<ExportImage> {
+        let id = id?;
+        match cache.load(doc, &format!("rbxassetid://{id}")) {
+            Ok(img) => Some(img),
+            Err(e) => { notes.push(format!("{r:?}: native material map {id}: {e}")); None }
+        }
+    };
+    let base = load(pack.color);
+    let normal = load(pack.normal);
+    m.rough = load(pack.roughness);
+    m.metal = load(pack.metalness);
+    drop(load);
+    if let Some(base) = base {
+        m.base = Some(native_tinted_image(cache, &base, color, tint_mask));
+        m.color = [1.0; 3];
+    } else if pack.color.is_none() {
+        let rgb = matpack::rgb(entry.color);
+        m.color = [0,1,2].map(|k| linear_srgb((rgb[k] as f32 / 255.0 * color[k]).powi(2)));
+    }
+    m.normal = normal.as_ref().map(|i| native_normal_image(cache, i));
+    // Scalar defaults match the render pack's missing channels (rough=1, metal=0).
+    m.roughness = 1.0;
+    m.metallic = if m.metal.is_some() { 1.0 } else { 0.0 };
+    if m.base.is_some() || m.normal.is_some() || m.rough.is_some() || m.metal.is_some() {
+        m.native_tile = Some(tile);
+    }
+    if gltf { m.packed = packed_pbr(cache, m.rough.as_ref(), m.metal.as_ref()); }
+    else {
+        m.rough = m.rough.as_ref().map(|i| scalar_image(cache, i, 0));
+        m.metal = m.metal.as_ref().map(|i| scalar_image(cache, i, 0));
+    }
+    if full.is_some_and(|c| c[0] == 6.0 || c[0] == 21.0) || constants[4] > 0.5 || constants[2] != 0.0 {
+        notes.push(format!("{}: native shader variation/detail normals approximated by repeating PBR maps", m.name));
+    }
+    true
+}
+
 fn export_material(doc:&Document, r:Ref, sp:&scene::ScenePart, color:[f32;3], alpha:f32,
     cache:&mut ExportImageCache, gltf:bool, notes:&mut Vec<String>) -> ExportMaterial {
     use render::TexMode;
@@ -151,10 +280,11 @@ fn export_material(doc:&Document, r:Ref, sp:&scene::ScenePart, color:[f32;3], al
         "Plastic"=>(0.0,0.55), _=>(0.0,0.9),
     };
     let mut m=ExportMaterial {color,alpha,metallic,roughness,name,..Default::default()};
+    if sp.decals.iter().any(|d|!d.base_surface)||sp.clothing.is_some(){notes.push(format!("{r:?}: layered decals/clothing are not baked"));}
+    if export_native_material(doc, r, sp, color, &mut m, cache, gltf, notes) { return m; }
     let variant=if sp.variant && sp.mesh_asset.is_none(){export_variant_maps(doc,r,sp.draw.material_id)}else{None};
     let tile=if variant.is_some(){sp.decals.iter().find(|d|d.base_surface).and_then(|d|d.tiling).map(|t|t[0]).filter(|v|v.is_finite()&&*v>0.0)}else{None};
     if sp.variant && tile.is_none(){notes.push(format!("{r:?}: MaterialVariant projection unavailable for this mesh"));}
-    if sp.decals.iter().any(|d|!d.base_surface)||sp.clothing.is_some(){notes.push(format!("{r:?}: layered decals/clothing are not baked"));}
     let mut load=|id:&str| match cache.load(doc,id) {Ok(i)=>Some(i),Err(e)=>{notes.push(format!("{r:?}: {e}"));None}};
     let variant_base=tile.and_then(|_|variant.as_ref().and_then(|v|v[0].as_deref()));
     let source=sp.texture_id.as_deref().or(variant_base).and_then(&mut load);
@@ -380,6 +510,12 @@ fn build_with_images(doc: &Document, roots: &[Ref], scale: f32, mtl_name: &str, 
         let material=if gltf.is_some() || obj_images.is_some() {
             export_material(doc,r,&sp,c,alpha,&mut texture_cache,gltf.is_some(),&mut material_notes)
         } else {ExportMaterial{color:c,alpha,..Default::default()}};
+        if let Some(tile) = material.native_tile {
+            let identity = u64::from_str_radix(&r.to_string()[16..], 16).unwrap_or(0);
+            let offset = Vec2::from_array(rustudio_render::matpack::uv_offset(size.abs(), sp.draw.material_id, identity));
+            let tiling = rustudio_render::matpack::consts(sp.draw.material_id, doc::use_2022_materials(doc))[0];
+            native_material_uvs(&mut corners, size.abs(), tile, offset, tiling);
+        }
         if let Some(tile)=material.variant_tiles{variant_uvs(&mut corners,size.abs(),tile);}
         if let Some(gltf) = gltf.as_deref_mut() {
             // Stage each complete object before mutating the output scene.
@@ -1035,7 +1171,7 @@ mod gltf_tests {
     #[test] fn static_triangle_document(){
         let mut w=GltfWriter::default();
         let _ = w.object(&Document::empty(), GltfObject{name:"Triangle".into(),parents:vec![],xf:Xform{pos:Vec3::Y,rot:glam::Mat3::IDENTITY},unit:0.28,
-            vertices:[Vec3::ZERO,Vec3::X,Vec3::Y].into_iter().map(|p|Corner{p,n:Vec3::Z,uv:Vec2::ZERO}).collect(),source:vec![0,1,2],color:[1.0;3],alpha:1.0,rig:None},None);
+            vertices:[Vec3::ZERO,Vec3::X,Vec3::Y].into_iter().map(|p|Corner{p,n:Vec3::Z,uv:Vec2::ZERO}).collect(),source:vec![0,1,2],color:[1.0;3],alpha:1.0,rig:None,material:None},None);
         let (j,b)=w.finish(vec![],vec![],true);
         assert_eq!(j["asset"]["version"],json!("2.0"));
         assert_eq!(j["accessors"][0]["count"],json!(3));
@@ -1263,7 +1399,7 @@ mod export_integration_tests {
         let vertices=[Vec3::ZERO,Vec3::X,Vec3::Y,Vec3::ZERO,Vec3::Y,Vec3::NEG_X]
             .into_iter().map(|p|Corner{p,n:Vec3::Z,uv:Vec2::ZERO}).collect();
         let _ = w.object(&Document::empty(), GltfObject{name:"Quad".into(),parents:vec![],xf:Xform{pos:Vec3::ZERO,rot:glam::Mat3::IDENTITY},unit:1.0,
-            vertices,source:(0..6).collect(),color:[1.0;3],alpha:1.0,rig:None},None);
+            vertices,source:(0..6).collect(),color:[1.0;3],alpha:1.0,rig:None,material:None},None);
         let prim=&w.meshes[0]["primitives"][0];
         let ia=prim["indices"].as_u64().unwrap() as usize;
         let pa=prim["attributes"]["POSITION"].as_u64().unwrap() as usize;
@@ -1430,6 +1566,68 @@ mod material_export_tests {
     use super::*;
     fn tex(key:&str, width:u32,height:u32,pixels:Vec<u8>)->ExportImage{
         ExportImage{key:key.into(),rgba:Arc::new(Rgba{width,height,pixels})}
+    }
+    #[test]
+    fn native_material_pavement_is_a_real_pack_in_both_tables() {
+        use rustudio_render::matpack;
+        for modern in [false,true] {
+            let p = matpack::entry(836, modern).unwrap();
+            assert_ne!(p.pack, 0);
+            assert_eq!(matpack::consts(836, modern)[5], 8.0);
+        }
+    }
+    #[test]
+    fn native_material_dispatches_pavement_from_cached_pack() {
+        let mut doc = Document::new_place();
+        let parent = doc.default_parent();
+        let part = doc.insert(parent, doc::new_part("PavementProbe", 1, Vec3::ZERO,
+            Vec3::new(4.0,1.2,2.0), [255,255,0])
+            .with_property("Material", rbx_dom_weak::types::Enum::from_u32(836)));
+        let sp = scene::part_draw(&doc, doc.dom.get_by_ref(part).unwrap()).unwrap();
+        assert_eq!(sp.draw.material_id,836);
+        let entry = rustudio_render::matpack::entry(836,doc::use_2022_materials(&doc)).unwrap();
+        let mut cache = ExportImageCache::default();
+        let pack = rustudio_core::texture_pack::parse_pack("<roblox><texturepack_version>2</texturepack_version><color>10</color><normal>11</normal><roughness>12</roughness></roblox>").unwrap();
+        cache.packs.insert(entry.pack,Ok(pack));
+        for (id,px) in [(10,[180,180,180,255]),(11,[128,128,0,255]),(12,[96,0,0,255])] {
+            cache.images.insert(format!("source:rbxassetid://{id}"),Ok(Arc::new(Rgba{width:1,height:1,pixels:px.to_vec()})));
+        }
+        let mut notes = Vec::new();
+        let m = export_material(&doc,part,&sp,[1.0,1.0,0.0],1.0,&mut cache,true,&mut notes);
+        assert_eq!(m.native_tile,Some(8.0));
+        assert!(m.base.is_some() && m.normal.is_some() && m.packed.is_some());
+        assert_eq!(m.base.as_ref().unwrap().rgba.pixels[2],0);
+        assert_eq!(m.packed.as_ref().unwrap().rgba.pixels[1],96);
+        assert_eq!(m.metallic,0.0);
+        assert!(notes.is_empty(),"{notes:?}");
+    }
+    #[test]
+    fn native_material_mask_preserves_dark_grout_and_opaque_alpha() {
+        let img = tex("pavement", 2, 1, vec![180,180,180,255,32,32,32,0]);
+        let mut cache = ExportImageCache::default();
+        let baked = native_tinted_image(&mut cache, &img, [1.0,1.0,0.0], true);
+        let p = &baked.rgba.pixels;
+        assert!(p[0] > 100 && p[0] == p[1] && p[2] == 0 && p[3] == 255);
+        assert!(p[4] > 0 && p[4] == p[5] && p[5] == p[6] && p[7] == 255);
+        let normal = native_normal_image(&mut cache, &tex("normal",1,1,vec![128,128,0,0]));
+        assert_eq!(normal.rgba.pixels, vec![128,128,255,255]);
+        let mat = ExportMaterial {base: Some(baked), normal: Some(normal), ..Default::default()};
+        let mut w = GltfWriter::default();
+        let i = w.material("Pavement", &mat);
+        assert!(w.materials[i]["pbrMetallicRoughness"]["baseColorTexture"]["index"].is_number());
+        assert_eq!(w.materials[i]["alphaMode"], "OPAQUE");
+        let mut obj = ObjImages {folder:"fixture".into(), ..Default::default()};
+        let mut text = String::new();
+        obj.material(&mut text,&mat,1).unwrap();
+        assert!(text.contains("map_Kd fixture/tex_0.png"));
+    }
+    #[test]
+    fn native_material_uvs_use_studs_not_normalized_faces() {
+        let mut tri = [Vec3::new(-0.5,0.5,-0.5),Vec3::new(0.5,0.5,-0.5),Vec3::new(0.5,0.5,0.5)]
+            .map(|p| Corner{p,n:Vec3::Y,uv:Vec2::ZERO});
+        native_material_uvs(&mut tri,Vec3::new(4.0,1.2,2.0),8.0,Vec2::ZERO,1.0);
+        assert_eq!(tri[0].uv,Vec2::ZERO);
+        assert_eq!(tri[2].uv,Vec2::new(0.5,0.25));
     }
     #[test]
     fn material_packs_pbr_channels_and_deduplicates_images(){
