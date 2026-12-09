@@ -143,6 +143,11 @@ pub fn vec_any<T: 'static>(v: &Value) -> Option<T> {
     None
 }
 
+/// Public Vector3.Unit semantics, distinct from safe internal normalization.
+pub(crate) fn vector3_unit(v: Vec3) -> Vec3 {
+    if v == Vec3::ZERO { Vec3::splat(f32::NAN) } else { v / v.length() }
+}
+
 /// The vector type's metatable: Vector3's members (dtmeta builds the C
 /// index / newindex / namecall over these; arithmetic is the VM's).
 pub fn install_vector3(lua: &Lua) -> LResult<()> {
@@ -156,7 +161,7 @@ pub fn install_vector3(lua: &Lua) -> LResult<()> {
     }
     for n in ["Unit", "unit"] {
         // Studio: the zero vector's Unit is NaN, NaN, NaN (not zero).
-        getters.raw_set(n, get(|v| LVector3(if v == Vec3::ZERO { Vec3::splat(f32::NAN) } else { v / v.length() }).into_value())?)?;
+        getters.raw_set(n, get(|v| LVector3(vector3_unit(v)).into_value())?)?;
     }
     let methods = lua.create_table()?;
     macro_rules! method {
@@ -3956,7 +3961,7 @@ fn install_datatypes(lua: &Lua, g: &Table) -> LResult<()> {
         lua.create_function(|_, (lo, hi): (f32, Option<f32>)| {
             let hi = hi.unwrap_or(lo);
             if hi < lo {
-                return Err(rt_err("NumberRange: invalid range (max must be >= min)"));
+                return Err(rt_err("NumberRange: invalid range"));
             }
             Ok(LNumberRange { min: lo, max: hi })
         })?,

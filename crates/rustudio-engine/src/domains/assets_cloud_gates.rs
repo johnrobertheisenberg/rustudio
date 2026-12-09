@@ -57,9 +57,12 @@ local before={}
 for k,v in pairs(M) do before[k]=v end
 if Instance then
     local new=Instance.new
-    Instance.new=function(class,...)
+    -- Forward the original arity: a named first parameter would turn a
+    -- missing class argument into an explicit nil before the constructor.
+    Instance.new=function(...)
+        local class=...
         if class=='RealtimeMedia' then error("The current thread cannot create 'RealtimeMedia' (lacking capability InternalTest)",0) end
-        return new(class,...)
+        return new(...)
     end
 end
 local function disabled(message,yielding)

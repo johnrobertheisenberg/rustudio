@@ -1734,9 +1734,16 @@ fn lua_to_variant(
                 Value::Number(n) => *n as u32,
                 // A whole number reaches here as an integer (`TopSurface = 0`).
                 Value::Integer(n) => *n as u32,
-                Value::String(s) => LEnumItem::from_name(ename, &s.to_str()?)
-                    .map(|i| i.value)
-                    .ok_or_else(|| bad_assign(prop, "EnumItem", v))?,
+                Value::String(s) => {
+                    let name = s.to_str()?;
+                    LEnumItem::from_name(ename, &name).map(|i| i.value).ok_or_else(|| {
+                        if prop == "Material" && ename == "Material" {
+                            rt_err(format!("Unable to assign property {prop}. Invalid value \"{name}\" for enum {ename}"))
+                        } else {
+                            bad_assign(prop, "EnumItem", v)
+                        }
+                    })?
+                },
                 _ => return Err(bad_assign(prop, "EnumItem", v)),
             };
             Variant::Enum(Enum::from_u32(value))
@@ -2717,6 +2724,14 @@ fn camera_zoom_opposite(class: &str, property: &str) -> Option<&'static str> {
     }
 }
 
+// BasePart.Size's documented finite range, per axis. Reject NaN/inf rather
+// than handing invalid geometry to physics (nonfinite Roblox parity unknown).
+fn clamp_part_size(v: Vec3) -> mlua::Result<Vector3> {
+    if !v.is_finite() { return Err(rt_err("Size must be finite")); }
+    let v = v.clamp(Vec3::splat(0.001), Vec3::splat(2048.0));
+    Ok(Vector3::new(v.x, v.y, v.z))
+}
+
 /// `inst.key = value` for a reflected property stored as given: no domain,
 /// runtime_ext or capability rule takes the member, it isn't one of
 /// newindex_routed's own (Name, Parent, Attachment / BasePart frames, a
@@ -2796,13 +2811,21 @@ pub(crate) fn typed_write(lua: &Lua, r: Ref, key: &str, atom: i32, val: FastVal<
     let value = match (ty, val) {
         (VariantType::Float32, FastVal::Num(n)) => {
             let f = n as f32;
+            let f = if canon == "Transparency" && doc::is_a(class, "BasePart") { f.clamp(0.0, 1.0) } else { f };
             Variant::Float32(mech::setter_clamp(class, canon, f).unwrap_or(f))
         }
         (VariantType::Float64, FastVal::Num(n)) => Variant::Float64(n),
         (VariantType::Int32, FastVal::Num(n)) => Variant::Int32(n as i32),
-        (VariantType::Int64, FastVal::Num(n)) => Variant::Int64(n as i64),
+        (VariantType::Int64, FastVal::Num(n)) => Variant::Int64(
+            if class == "IntValue" && canon == "Value" { n.round() as i64 } else { n as i64 }
+        ),
         (VariantType::Bool, FastVal::Bool(b)) => Variant::Bool(b),
-        (VariantType::Vector3, FastVal::Vec3(v)) => Variant::Vector3(Vector3::new(v.x, v.y, v.z)),
+        (VariantType::Vector3, FastVal::Vec3(v)) => {
+            let v = if canon == "Size" && doc::is_a(class, "BasePart") {
+                match clamp_part_size(v) { Ok(v) => v, Err(e) => return Some(Err(e)) }
+            } else { Vector3::new(v.x, v.y, v.z) };
+            Variant::Vector3(v)
+        },
         (VariantType::CFrame, FastVal::CFrame(x)) => Variant::CFrame(x.orthonormalized().to_cframe()),
         (VariantType::Vector2, FastVal::Vec2(v)) => Variant::Vector2(Vector2::new(v.x, v.y)),
         (VariantType::Color3 | VariantType::Color3uint8, FastVal::Color3(c)) => {
@@ -3260,7 +3283,7 @@ fn prop_get_special(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<O
                 let v = match key {
                     "Position" => xf.pos,
                     "Rotation" => xf.rotation_deg(),
-                    _ => xf.orientation_deg(),
+                    _ => xf.orientation_deg().map(|x| if x == 0.0 { 0.0 } else { x }),
                 };
                 return Ok(Some(LVector3(v).into_value()));
             }
@@ -3445,7 +3468,11 @@ fn set_parent_opts(lua: &Lua, r: Ref, new_parent: Ref, replicate: bool, stop_scr
             return Err(rt_err("The Parent property of game is locked"));
         }
         if new_parent.is_some() {
-            if new_parent == r || w.d().is_ancestor(r, new_parent) {
+            if new_parent == r {
+                let class = w.d().class_of(r).map(|c| c.to_string()).unwrap_or_else(|| "Instance".into());
+                return Err(rt_err(format!("Attempt to set {class} as its own parent")));
+            }
+            if w.d().is_ancestor(r, new_parent) {
                 return Err(rt_err(
                     "Attempt to set parent of an Instance to itself or one of its descendants",
                 ));
@@ -4738,8 +4765,11 @@ fn newindex_routed(
                 Value::Integer(n) => n.to_string(),
                 _ => return Err(bad_assign("Name", "string", &value)),
             };
-            let pname = Value::String(lua.create_string("Name")?);
             let mut w = world(lua)?;
+            if w.d().dom.get_by_ref(r).is_some_and(|i| i.name == s) {
+                return Ok(());
+            }
+            let pname = Value::String(lua.create_string("Name")?);
             let rec = w.mode == RunMode::Edit && w.d().records_change(r);
             if let Some(i) = w.dm().dom.get_by_ref_mut(r) {
                 let old = std::mem::replace(&mut i.name, s.clone());
@@ -5002,7 +5032,27 @@ fn newindex_routed(
     } else {
         None
     };
+    let value = if class == "IntValue" && canon == "Value" {
+        match value {
+            Value::Number(n) => Value::Number(n.round()),
+            _ => value,
+        }
+    } else if canon == "Transparency" && class == "Part" && matches!(&value, Value::Table(t) if t.is_empty()) {
+        Value::Number(0.0)
+    } else {
+        value
+    };
     let mut v = lua_to_variant(key, &value, ty, enum_name, existing.as_ref())?;
+    if canon == "Size" && doc::is_a(class, "BasePart") {
+        if let Variant::Vector3(size) = &v {
+            v = Variant::Vector3(clamp_part_size(Vec3::new(size.x, size.y, size.z))?);
+        }
+    }
+    if canon == "Transparency" && doc::is_a(class, "BasePart") {
+        if let Variant::Float32(f) = &v {
+            v = Variant::Float32(f.clamp(0.0, 1.0));
+        }
+    }
     // Studio's own setters clamp these (mech::setter_clamp, with addresses).
     if let Variant::Float32(f) = v {
         if let Some(c) = mech::setter_clamp(class, canon, f) {
@@ -6286,8 +6336,8 @@ fn check_attribute_name(n: &str) -> mlua::Result<()> {
         .find(|c| !(c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b'/')))
     {
         return Err(rt_err(format!(
-            "Attribute name contains illegal character '{}'",
-            c as char
+            "Attribute name contains illegal character '{}' (\"{}\")",
+            c as char, n
         )));
     }
     Ok(())
@@ -6441,6 +6491,7 @@ fn check_server_attribute_limits(lua: &Lua, r: Ref, name: &str, var: Option<&Var
 fn attribute_value(v: &Value) -> mlua::Result<Option<Variant>> {
     Ok(match v {
         Value::Nil => None,
+        Value::Table(_) => return Err(rt_err("Array is not a supported attribute type")),
         Value::Boolean(b) => Some(Variant::Bool(*b)),
         Value::Number(x) => Some(Variant::Float64(*x)),
         Value::Integer(i) => Some(Variant::Float64(*i as f64)),
@@ -6488,6 +6539,73 @@ fn attribute_value(v: &Value) -> mlua::Result<Option<Variant>> {
             }
         }
     })
+}
+
+/// Same-VM Bindable transfer, deliberately separate from the Remote wire codec.
+/// Tables and buffers are copied; other values retain the existing same-VM
+/// semantics. One copy per transfer (Fire fanout shares that copy). The limits
+/// are local safety policy, not measured Roblox limits. Raw pairs/raw_set do
+/// not invoke user metamethods. Drop all temporary handles on any error.
+fn copy_bindable_args(lua: &Lua, args: MultiValue) -> mlua::Result<MultiValue> {
+    const MAX_DEPTH: usize = 64;
+    const MAX_VALUES: usize = 100_000;
+    const MAX_BUFFER_BYTES: usize = 16 * 1024 * 1024;
+    struct CopyState {
+        active: HashSet<usize>,
+        tables: HashMap<usize, mlua::Table>,
+        buffers: HashMap<usize, mlua::Buffer>,
+        remaining: usize,
+        buffer_bytes: usize,
+    }
+    fn copy(lua: &Lua, v: Value, depth: usize, state: &mut CopyState) -> mlua::Result<Value> {
+        state.remaining = state.remaining.checked_sub(1)
+            .ok_or_else(|| rt_err("Bindable arguments exceed transfer budget"))?;
+        match v {
+            Value::Table(src) => {
+                let id = src.to_pointer() as usize;
+                if state.active.contains(&id) {
+                    return Err(rt_err("Cannot transfer a cyclic table through a Bindable"));
+                }
+                if let Some(dst) = state.tables.get(&id) {
+                    return Ok(Value::Table(dst.clone()));
+                }
+                if depth >= MAX_DEPTH {
+                    return Err(rt_err("Bindable table exceeds transfer depth"));
+                }
+                state.active.insert(id);
+                let dst = lua.create_table()?;
+                for pair in src.pairs::<Value, Value>() {
+                    let (key, value) = pair?;
+                    let key = copy(lua, key, depth + 1, state)?;
+                    let value = copy(lua, value, depth + 1, state)?;
+                    dst.raw_set(key, value)?;
+                }
+                state.active.remove(&id);
+                state.tables.insert(id, dst.clone());
+                Ok(Value::Table(dst))
+            }
+            Value::Buffer(b) => {
+                let id = Value::Buffer(b.clone()).to_pointer() as usize;
+                if let Some(dst) = state.buffers.get(&id) {
+                    return Ok(Value::Buffer(dst.clone()));
+                }
+                state.buffer_bytes = state.buffer_bytes.checked_sub(b.len())
+                    .ok_or_else(|| rt_err("Bindable buffers exceed transfer budget"))?;
+                let dst = lua.create_buffer(b.to_vec())?;
+                state.buffers.insert(id, dst.clone());
+                Ok(Value::Buffer(dst))
+            }
+            other => Ok(other),
+        }
+    }
+    if args.len() <= MAX_VALUES && !args.iter().any(|v| matches!(v, Value::Table(_) | Value::Buffer(_))) {
+        return Ok(args);
+    }
+    let mut state = CopyState {
+        active: HashSet::new(), tables: HashMap::new(), buffers: HashMap::new(),
+        remaining: MAX_VALUES, buffer_bytes: MAX_BUFFER_BYTES,
+    };
+    args.into_iter().map(|v| copy(lua, v, 0, &mut state)).collect()
 }
 
 fn call_method(lua: &Lua, name: &str, args: MultiValue) -> mlua::Result<MultiValue> {
@@ -6751,6 +6869,11 @@ fn call_method_routed(
         }
         "SetAttribute" => {
             let n = arg_str(&args, 1, "string")?;
+            // Only the existing trusted CoreScript identity is allowed here;
+            // plugin/command identities do not acquire this privilege.
+            if n.starts_with("RBX") && security::current(lua) != security::CORE {
+                return Err(rt_err(format!("Attempt to assign attribute {n}. CoreScript permission required.")));
+            }
             let var = attribute_value(&arg(&args, 2))?;
             // (Server Authority's limits on the server come first, with
             // Studio's 50-character message for a long name.)
@@ -6882,8 +7005,8 @@ fn call_method_routed(
             none()
         }
         "Fire" => {
-            let rest: Vec<Value> = args.iter().skip(1).cloned().collect();
-            world(lua)?.fire(this, "Event", rest);
+            let rest = copy_bindable_args(lua, args.into_iter().skip(1).collect())?;
+            world(lua)?.fire(this, "Event", rest.into_iter().collect());
             none()
         }
         "FireServer" => {
@@ -7012,7 +7135,7 @@ fn call_method_routed(
 
 /// Lua side of the runtime: everything that yields, plus the signal type.
 const PRELUDE: &str = r##"
-local rs_wait, rs_wait_signal, rs_output, rs_connect, rs_load_module, rs_index, rs_newindex, rs_module_thread, rs_push_ctx, rs_restore_ctx, rs_child_wait, rs_child_wait_done = ...
+local rs_wait, rs_wait_signal, rs_output, rs_connect, rs_load_module, rs_index, rs_newindex, rs_module_thread, rs_push_ctx, rs_restore_ctx, rs_child_wait, rs_child_wait_done, rs_copy_bindable = ...
 local yield, running = coroutine.yield, coroutine.running
 -- A wait where the thread can't yield (called through an engine call: a
 -- GetCore handler run from Rust) fails as the yield would, before it is
@@ -7370,8 +7493,9 @@ function __rs_invoke_callback(cb, ident, owner, ...)
 end
 function __rs_lua_methods.Invoke(self, ...)
     member(self, "BindableFunction", "Invoke")
+    local args = table.pack(rs_copy_bindable(...))
     local cb, ident, owner = __rs_wait_callback(self, "OnInvoke")
-    return __rs_invoke_callback(cb, ident, owner, ...)
+    return rs_copy_bindable(__rs_invoke_callback(cb, ident, owner, table.unpack(args, 1, args.n)))
 end
 function __rs_lua_methods.InvokeServer(self, ...)
     member(self, "RemoteFunction", "InvokeServer")
@@ -7630,7 +7754,11 @@ impl Runtime {
         let inst = lua.create_table()?;
         inst.set(
             "new",
-            lua.create_function(|lua, (class, parent): (String, Value)| {
+            lua.create_function(|lua, args: MultiValue| {
+                if args.is_empty() {
+                    return Err(rt_err("missing argument #1 to 'new' (string expected)"));
+                }
+                let (class, parent) = <(String, Value) as mlua::FromLuaMulti>::from_lua_args(args, 1, None, lua)?;
                 let class = class.split('\0').next().unwrap_or(&class).to_string();
                 security::check_create(lua, &class)?;
                 if !doc::is_script_creatable(&class) {
@@ -8130,6 +8258,7 @@ impl Runtime {
                 rs_restore_ctx,
                 rs_child_wait,
                 rs_child_wait_done,
+                lua.create_function(copy_bindable_args)?,
             ))?;
         // Roblox's are C functions, and Adonis checks (crates/rustudio-engine/src/cmeta.rs); the
         // prelude's Lua shims stay for anything that calls them directly.
@@ -11106,6 +11235,8 @@ pub fn check_syntax(source: &str, name: &str) -> Option<(usize, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    include!("engine_api_parity_tests.rs");
 
     fn run(src: &str) -> Vec<(Level, String)> {
         run_in_place(Document::new_place(), src)
