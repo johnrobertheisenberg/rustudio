@@ -35,6 +35,14 @@ private typealias OrigBoolNoArgImp = @convention(c) (
     Selector
 ) -> Bool
 
+private typealias OrigOpenUrlImp = @convention(c) (
+    UnsafeMutableRawPointer,
+    Selector,
+    UnsafeMutableRawPointer,
+    UnsafeMutableRawPointer,
+    UnsafeMutableRawPointer
+) -> Bool
+
 private final class RustudioIosTextPosition: UITextPosition {
     let offset: Int
 
@@ -526,6 +534,7 @@ private final class RustudioIosBridge: NSObject {
     private var windowInputHooksInstalled = false
     private var editActionHooksInstalled = false
     private var responderHooksInstalled = false
+    private var openUrlHookInstalled = false
     private var isRedirectingFirstResponder = false
     private var textInputView: RustudioIosTextInputView?
     private var hardwareKeyboardConnected = false
@@ -539,6 +548,8 @@ private final class RustudioIosBridge: NSObject {
     private var pendingOpenPaths: [String] = []
     private var activeScopedURLs: [URL] = []
     private var activePickerDelegate: DocumentPickerCoordinator?
+    private var pickSequence: UInt64 = 0
+    private var backgroundTaskId: UIBackgroundTaskIdentifier = .invalid
 
     func install() {
         if Thread.isMainThread {
@@ -546,6 +557,11 @@ private final class RustudioIosBridge: NSObject {
             lock.lock()
             cachedIsIpad = pad
             lock.unlock()
+            installAppDelegateOpenURLHookIfNeeded()
+        } else {
+            DispatchQueue.main.async {
+                self.installAppDelegateOpenURLHookIfNeeded()
+            }
         }
         let hwKb = GCKeyboard.coalesced != nil
         lock.lock()
@@ -708,6 +724,74 @@ private final class RustudioIosBridge: NSObject {
             queue: .main
         ) { [weak self] _ in
             self?.releaseAllHardwareKeys()
+        }
+
+        // Request an iOS background execution window (~25-30s) when tabbing out
+        // so live Team Create QUIC keepalives and PingBack replies stay alive
+        // across short app switches instead of freezing the socket immediately.
+        nc.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.beginBackgroundKeepAliveTask()
+        }
+
+        nc.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.endBackgroundKeepAliveTask()
+        }
+
+        nc.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.endBackgroundKeepAliveTask()
+        }
+    }
+
+    private func beginBackgroundKeepAliveTask() {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.beginBackgroundKeepAliveTask() }
+            return
+        }
+        endBackgroundKeepAliveTask()
+        let app = UIApplication.shared
+        var taskId: UIBackgroundTaskIdentifier = .invalid
+        taskId = app.beginBackgroundTask(withName: "RustudioNetworkKeepAlive") { [weak self] in
+            if let self {
+                self.lock.lock()
+                let current = self.backgroundTaskId
+                if current == taskId {
+                    self.backgroundTaskId = .invalid
+                }
+                self.lock.unlock()
+            }
+            if taskId != .invalid {
+                app.endBackgroundTask(taskId)
+            }
+        }
+        lock.lock()
+        backgroundTaskId = taskId
+        lock.unlock()
+    }
+
+    private func endBackgroundKeepAliveTask() {
+        lock.lock()
+        let taskId = backgroundTaskId
+        backgroundTaskId = .invalid
+        lock.unlock()
+        guard taskId != .invalid else { return }
+        if Thread.isMainThread {
+            UIApplication.shared.endBackgroundTask(taskId)
+        } else {
+            DispatchQueue.main.async {
+                UIApplication.shared.endBackgroundTask(taskId)
+            }
         }
     }
 
@@ -902,8 +986,74 @@ private final class RustudioIosBridge: NSObject {
             || action == #selector(UIResponderStandardEditActions.selectAll(_:))
     }
 
+    private func installAppDelegateOpenURLHookIfNeeded() {
+        guard Thread.isMainThread else { return }
+        guard !openUrlHookInstalled else { return }
+        guard let delegate = UIApplication.shared.delegate else { return }
+        guard let delegateCls: AnyClass = object_getClass(delegate) else { return }
+        openUrlHookInstalled = true
+
+        let openSel = #selector(UIApplicationDelegate.application(_:open:options:))
+        let hadMethod = class_getInstanceMethod(delegateCls, openSel) != nil
+        let origImp = hadMethod ? class_getMethodImplementation(delegateCls, openSel) : nil
+        let openBlock: @convention(block) (AnyObject, UIApplication, NSURL, NSDictionary) -> Bool = { obj, app, nsUrl, options in
+            let url = nsUrl as URL
+            if RustudioIosBridge.shared.handleIncomingOpenURL(url) {
+                return true
+            }
+            if hadMethod, let origImp {
+                let origFn = unsafeBitCast(origImp, to: OrigOpenUrlImp.self)
+                return origFn(
+                    Unmanaged.passUnretained(obj).toOpaque(),
+                    openSel,
+                    Unmanaged.passUnretained(app).toOpaque(),
+                    Unmanaged.passUnretained(nsUrl).toOpaque(),
+                    Unmanaged.passUnretained(options).toOpaque()
+                )
+            }
+            return false
+        }
+        class_replaceMethod(delegateCls, openSel, imp_implementationWithBlock(openBlock), "B@:@@@")
+        if !hadMethod {
+            // Force UIKit to refresh its cached delegate `respondsToSelector:` bitmask.
+            let app = UIApplication.shared
+            app.delegate = nil
+            app.delegate = delegate
+        }
+    }
+
+    func handleIncomingOpenURL(_ url: URL) -> Bool {
+        guard url.isFileURL else { return false }
+        let ext = url.pathExtension.lowercased()
+        let supported = ["rbxl", "rbxlx", "rbxm", "rbxmx", "lua", "luau"]
+        guard supported.contains(ext) else {
+            NSLog("[RustudioIosBridge] handleIncomingOpenURL: ignoring unsupported file %@", url.path)
+            return false
+        }
+        let importedPath = retainScopedURL(url)
+        let resolvedIn = url.resolvingSymlinksInPath().standardizedFileURL
+        if let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
+            let inboxPrefix = docs
+                .appendingPathComponent("Inbox", isDirectory: true)
+                .resolvingSymlinksInPath()
+                .standardizedFileURL
+                .path + "/"
+            if resolvedIn.path.hasPrefix(inboxPrefix) && resolvedIn.path != importedPath {
+                try? FileManager.default.removeItem(at: resolvedIn)
+            }
+        }
+        lock.lock()
+        if !pendingOpenPaths.contains(importedPath) {
+            pendingOpenPaths.append(importedPath)
+        }
+        lock.unlock()
+        notifyInputWake()
+        return true
+    }
+
     private func installInputHooksIfNeeded() {
         guard Thread.isMainThread else { return }
+        installAppDelegateOpenURLHookIfNeeded()
         guard let win = activeWindow() else { return }
 
         if !editActionHooksInstalled, let root = win.rootViewController?.view {
@@ -1117,8 +1267,8 @@ private final class RustudioIosBridge: NSObject {
             modifierMask = mods
             lock.unlock()
 
-            // Cmd+V / Cmd+Shift+V / Cmd+C / Cmd+X (regardless of text focus)
-            if (mods & 8) != 0 && (mods & (2 | 4)) == 0 {
+            // Cmd/Ctrl+V / Cmd/Ctrl+Shift+V / Cmd/Ctrl+C / Cmd/Ctrl+X (regardless of text focus)
+            if (mods & (2 | 8)) != 0 && (mods & 4) == 0 {
                 let ch = key.charactersIgnoringModifiers.lowercased()
                 if ch == "v" || usage == 0x19 {
                     enqueuePaste(shift: (mods & 1) != 0)
@@ -1303,47 +1453,121 @@ private final class RustudioIosBridge: NSObject {
 
     func retainScopedURL(_ url: URL) -> String {
         let accessed = url.startAccessingSecurityScopedResource()
-        let path = url.path
-        let tmpRoot = NSTemporaryDirectory()
-        // UIDocumentPickerViewController(..., asCopy: true) places the picked
-        // file inside an ephemeral `tmp/...-Inbox/` directory that UIKit can
-        // purge shortly after the delegate callback returns. Always copy those
-        // ephemeral files into `Documents/Imported/` before handing the path to
-        // Rust so opening them asynchronously never races UIKit cleanup.
-        let isEphemeralCopy = path.hasPrefix(tmpRoot) || path.contains("-Inbox/")
-        if !isEphemeralCopy && FileManager.default.isReadableFile(atPath: path) {
+        let resolvedURL = url.resolvingSymlinksInPath().standardizedFileURL
+        let resolvedPath = resolvedURL.path
+        let fm = FileManager.default
+
+        // Directories (folder picker / Save-to-Folder) stay live via security-scoped URL.
+        var isDir: ObjCBool = false
+        let exists = fm.fileExists(atPath: resolvedPath, isDirectory: &isDir)
+        let resourceIsDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory)
+            ?? (try? resolvedURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory)
+            ?? false
+        if (exists && isDir.boolValue) || resourceIsDir || resolvedURL.hasDirectoryPath {
             lock.lock()
             activeScopedURLs.append(url)
             lock.unlock()
-            return path
+            return resolvedPath
         }
-        if let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
-            let imported = docs.appendingPathComponent("Imported", isDirectory: true)
-            try? FileManager.default.createDirectory(at: imported, withIntermediateDirectories: true)
-            let stamp = Int64(Date().timeIntervalSince1970 * 1000.0)
-            let slotDir = imported.appendingPathComponent("pick_\(stamp)", isDirectory: true)
-            try? FileManager.default.createDirectory(at: slotDir, withIntermediateDirectories: true)
-            let dest = slotDir.appendingPathComponent(url.lastPathComponent)
-            try? FileManager.default.removeItem(at: dest)
-            let copied: Bool
-            if (try? FileManager.default.copyItem(at: url, to: dest)) != nil {
-                copied = true
-            } else if let data = try? Data(contentsOf: url), (try? data.write(to: dest, options: .atomic)) != nil {
-                copied = true
-            } else {
-                copied = false
+
+        defer {
+            if accessed {
+                url.stopAccessingSecurityScopedResource()
             }
-            if copied {
-                if accessed {
-                    url.stopAccessingSecurityScopedResource()
+        }
+
+        // Unconditionally copy every picked/opened non-directory file into
+        // `Documents/Imported/pick_<ms>/<filename>` via NSFileCoordinator so
+        // iCloud/FileProvider downloads complete and UIKit sandbox/tmp purges
+        // never invalidate the path before Rust opens it asynchronously.
+        guard let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first else {
+            NSLog("[RustudioIosBridge] retainScopedURL: missing Documents directory for %@", resolvedPath)
+            return resolvedPath
+        }
+        let imported = docs.appendingPathComponent("Imported", isDirectory: true)
+        let stamp = Int64(Date().timeIntervalSince1970 * 1000.0)
+        let rawName = resolvedURL.lastPathComponent.isEmpty ? url.lastPathComponent : resolvedURL.lastPathComponent
+        let fileName = rawName.isEmpty ? "imported_file" : rawName
+        var slotDir = imported.appendingPathComponent("pick_\(stamp)", isDirectory: true)
+        if fm.fileExists(atPath: slotDir.appendingPathComponent(fileName).path) {
+            lock.lock()
+            pickSequence &+= 1
+            let seq = pickSequence
+            lock.unlock()
+            slotDir = imported.appendingPathComponent("pick_\(stamp)_\(seq)", isDirectory: true)
+        }
+        do {
+            try fm.createDirectory(at: slotDir, withIntermediateDirectories: true)
+        } catch {
+            NSLog("[RustudioIosBridge] retainScopedURL: createDirectory failed for %@: %@", slotDir.path, error.localizedDescription)
+            return resolvedPath
+        }
+
+        let dest = slotDir.appendingPathComponent(fileName)
+        var coordinatorError: NSError?
+        var copyError: Error?
+        var copiedPath: String?
+
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        coordinator.coordinate(readingItemAt: url, options: [], error: &coordinatorError) { coordinatedURL in
+            let srcURL = coordinatedURL.resolvingSymlinksInPath().standardizedFileURL
+            do {
+                if fm.fileExists(atPath: dest.path) {
+                    try fm.removeItem(at: dest)
                 }
-                return dest.path
+                try fm.copyItem(at: srcURL, to: dest)
+                copiedPath = dest.path
+            } catch let firstErr {
+                do {
+                    let data = try Data(contentsOf: srcURL)
+                    try data.write(to: dest, options: .atomic)
+                    copiedPath = dest.path
+                } catch let secondErr {
+                    copyError = secondErr
+                    NSLog(
+                        "[RustudioIosBridge] retainScopedURL: coordinated copy failed for %@ (copyItem: %@, Data: %@)",
+                        srcURL.path,
+                        firstErr.localizedDescription,
+                        secondErr.localizedDescription
+                    )
+                }
             }
         }
-        lock.lock()
-        activeScopedURLs.append(url)
-        lock.unlock()
-        return path
+
+        if let coordinatorError {
+            NSLog(
+                "[RustudioIosBridge] retainScopedURL: NSFileCoordinator error for %@: %@",
+                url.path,
+                coordinatorError.localizedDescription
+            )
+        }
+        if let copiedPath {
+            return copiedPath
+        }
+
+        if coordinatorError != nil || copyError != nil {
+            do {
+                if fm.fileExists(atPath: dest.path) {
+                    try fm.removeItem(at: dest)
+                }
+                try fm.copyItem(at: resolvedURL, to: dest)
+                return dest.path
+            } catch let directCopyErr {
+                do {
+                    let data = try Data(contentsOf: resolvedURL)
+                    try data.write(to: dest, options: .atomic)
+                    return dest.path
+                } catch let directDataErr {
+                    NSLog(
+                        "[RustudioIosBridge] retainScopedURL: direct fallback copy failed for %@ (copyItem: %@, Data: %@)",
+                        resolvedPath,
+                        directCopyErr.localizedDescription,
+                        directDataErr.localizedDescription
+                    )
+                }
+            }
+        }
+        return resolvedPath
     }
 
     func showKeyboard() {

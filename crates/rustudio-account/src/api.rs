@@ -473,8 +473,9 @@ impl Client {
         source: CookieSource,
     ) -> std::result::Result<Client, SignedOut> {
         let session = Session::validate(cookie).map_err(|e| SignedOut::Rejected(e.0))?;
-        let cached_avatar = ProfileCache::load(&session.cookie()).and_then(|c| c.avatar);
-        let avatar = if let Some(av) = cached_avatar {
+        let cached_entry = ProfileCache::load(&session.cookie());
+        let (avatar, avatar_fetched_at) = if let Some(av) = cached_entry.as_ref().and_then(|c| c.avatar.clone()) {
+            let prev_ts = cached_entry.as_ref().and_then(|c| c.avatar_fetched_at);
             // Reuse the cached avatar immediately so startup sign-in doesn't
             // block on a second round-trip to avatar.roblox.com; refresh it
             // quietly in the background.
@@ -487,19 +488,23 @@ impl Client {
                             key: c.cache_key(),
                             profile: bg.profile.clone(),
                             avatar: Some(fresh),
+                            avatar_fetched_at: Some(session::unix_now_secs()),
                         }
                         .save();
                     }
                 }
             });
-            Some(av)
+            (Some(av), prev_ts)
         } else {
-            session.avatar_json().ok()
+            let fetched = session.avatar_json().ok();
+            let ts = fetched.as_ref().map(|_| session::unix_now_secs());
+            (fetched, ts)
         };
         let _ = ProfileCache {
             key: session.cookie().cache_key(),
             profile: session.profile.clone(),
             avatar,
+            avatar_fetched_at,
         }
         .save();
         Ok(Client {
@@ -523,21 +528,47 @@ impl Client {
         self.session.profile.id
     }
 
-    /// The signed-in person's avatar description (avatar.roblox.com/v1/avatar),
-    /// from the cache when it belongs to this cookie.
-    pub fn avatar_json(&self) -> Result<serde_json::Value> {
+    /// Disk cache TTL (seconds) for `avatar.roblox.com/v2/avatar/avatar`.
+    pub const AVATAR_CACHE_TTL_SECS: u64 = 15;
+
+    /// Always re-fetches `https://avatar.roblox.com/v2/avatar/avatar` and updates
+    /// `session.json` with a fresh timestamp.
+    pub fn fetch_avatar_json_fresh(&self) -> Result<serde_json::Value> {
         let c = self.session.cookie();
-        if let Some(v) = ProfileCache::load(&c).and_then(|c| c.avatar) {
-            return Ok(v);
-        }
         let v = self.session.avatar_json()?;
         let _ = ProfileCache {
             key: c.cache_key(),
             profile: self.session.profile.clone(),
             avatar: Some(v.clone()),
+            avatar_fetched_at: Some(session::unix_now_secs()),
         }
         .save();
         Ok(v)
+    }
+
+    /// The signed-in person's avatar description (`avatar.roblox.com/v2/avatar/avatar`),
+    /// served from `session.json` while fresh (within `AVATAR_CACHE_TTL_SECS`)
+    /// and re-fetched when stale, falling back to the cached copy on network error.
+    pub fn avatar_json(&self) -> Result<serde_json::Value> {
+        let c = self.session.cookie();
+        let cached = ProfileCache::load(&c);
+        if let Some(entry) = &cached {
+            if entry.is_avatar_fresh(Self::AVATAR_CACHE_TTL_SECS) {
+                if let Some(v) = &entry.avatar {
+                    return Ok(v.clone());
+                }
+            }
+        }
+        match self.fetch_avatar_json_fresh() {
+            Ok(v) => Ok(v),
+            Err(err) => {
+                if let Some(v) = cached.and_then(|e| e.avatar) {
+                    Ok(v)
+                } else {
+                    Err(err)
+                }
+            }
+        }
     }
 
     /// The experiences the account owns, plus bookmarked ones.

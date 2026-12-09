@@ -827,10 +827,14 @@ impl Editor {
         let line_est = (self.assistant.input.lines().count().max(1)).min(max_lines) as f32;
         let composer_card_h = 84.0 + (line_est - 1.0) * 18.0;
         let hide_footer_caption = compact_ime || ime_open;
-        let footer_h = if hide_footer_caption {
+        let has_footer_caption =
+            !hide_footer_caption && self.assistant_footer_caption().is_some();
+        let footer_h = if has_footer_caption {
+            composer_card_h + 38.0
+        } else if hide_footer_caption {
             composer_card_h + 10.0
         } else {
-            composer_card_h + 38.0
+            composer_card_h + 16.0
         };
         let avail_h = ui.available_height();
         let transcript_h = (avail_h - footer_h).max(0.0);
@@ -1555,6 +1559,27 @@ impl Editor {
         }
     }
 
+    fn assistant_footer_caption(&self) -> Option<String> {
+        if self.assistant.byok.provider.is_byok() {
+            let prov_enum = self.assistant.byok.provider;
+            let prov = prov_enum.label();
+            let model = self.assistant.byok.active_model();
+            if self.assistant.byok.is_byok_ready() {
+                Some(format!("{prov} · {model}"))
+            } else if self.assistant.byok.has_credentials_for(prov_enum) {
+                if self.assistant.models_loading.contains(&prov_enum) {
+                    Some(format!("{prov} · Loading available models…"))
+                } else {
+                    Some(format!("{prov} · Pick a model from the model selector"))
+                }
+            } else {
+                Some(format!("{prov} selected — add your API key in API keys"))
+            }
+        } else {
+            roblox_footer_caption(&self.assistant.conn_state)
+        }
+    }
+
     fn assistant_composer_ui(
         &mut self,
         ui: &mut egui::Ui,
@@ -2119,37 +2144,17 @@ impl Editor {
                     });
                 card_rect = card_resp.response.rect;
 
-                // Subtle caption below composer (matching Studio)
+                // Optional status caption below composer (only for actionable status / BYOK info;
+                // omits the redundant AI disclaimer banner to maximize chat space).
                 let ime_open_footer =
                     crate::android_bridge::ime_height_dp(ui.ctx().pixels_per_point()) > 40.0;
                 if !compact_ime && !ime_open_footer {
-                ui.add_space(4.0);
-                ui.vertical_centered(|ui| {
-                    let footer = if self.assistant.byok.provider.is_byok() {
-                        let prov_enum = self.assistant.byok.provider;
-                        let prov = prov_enum.label();
-                        let model = self.assistant.byok.active_model();
-                        if self.assistant.byok.is_byok_ready() {
-                            format!("{prov} · {model}")
-                        } else if self.assistant.byok.has_credentials_for(prov_enum) {
-                            if self.assistant.models_loading.contains(&prov_enum) {
-                                format!("{prov} · Loading available models…")
-                            } else {
-                                format!("{prov} · Pick a model from the model selector")
-                            }
-                        } else {
-                            format!("{prov} selected — add your API key in API keys")
-                        }
-                    } else {
-                        match &self.assistant.conn_state {
-                            ConnState::Connecting => "Connecting to Roblox Assistant…".to_string(),
-                            ConnState::Disconnected => "Reconnecting to Roblox Assistant…".to_string(),
-                            ConnState::Error(_) => "Connection issue — check ⋯ menu".to_string(),
-                            _ => "This is an AI-powered conversation. It may make mistakes.".to_string(),
-                        }
-                    };
-                    ui.label(RichText::new(footer).size(10.5).color(text_faint()));
-                });
+                    if let Some(footer) = self.assistant_footer_caption() {
+                        ui.add_space(4.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(RichText::new(footer).size(10.5).color(text_faint()));
+                        });
+                    }
                 }
             });
 
@@ -4323,5 +4328,23 @@ mod tests {
             friendly_error_text(gemini),
             "Gemini HTTP 503: This model is currently experiencing high demand."
         );
+    }
+
+    #[test]
+    fn roblox_footer_caption_omits_ai_disclaimer_when_connected_or_signed_out() {
+        assert_eq!(roblox_footer_caption(&ConnState::Connected), None);
+        assert_eq!(roblox_footer_caption(&ConnState::SignedOut), None);
+        assert!(roblox_footer_caption(&ConnState::Connecting).is_some());
+        assert!(roblox_footer_caption(&ConnState::Disconnected).is_some());
+        assert!(roblox_footer_caption(&ConnState::Error("net".into())).is_some());
+    }
+}
+
+fn roblox_footer_caption(state: &ConnState) -> Option<String> {
+    match state {
+        ConnState::Connecting => Some("Connecting to Roblox Assistant…".to_string()),
+        ConnState::Disconnected => Some("Reconnecting to Roblox Assistant…".to_string()),
+        ConnState::Error(_) => Some("Connection issue — check ⋯ menu".to_string()),
+        ConnState::Connected | ConnState::SignedOut => None,
     }
 }

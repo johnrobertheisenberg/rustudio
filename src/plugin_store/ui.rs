@@ -92,10 +92,38 @@ pub struct PublishDialog {
     pub error: Option<String>,
 }
 
-const BLUE: Color32 = Color32::from_rgb(51, 95, 255);
+#[inline]
+fn accent_blue() -> Color32 {
+    theme::accent()
+}
+
 /// Studio's switch is green when on.
-const GREEN: Color32 = Color32::from_rgb(0, 176, 111);
-const LINK: Color32 = Color32::from_rgb(102, 145, 255);
+#[inline]
+fn switch_green() -> Color32 {
+    if theme::is_dark() {
+        Color32::from_rgb(0, 176, 111)
+    } else {
+        theme::success()
+    }
+}
+
+#[inline]
+fn link_color() -> Color32 {
+    if theme::is_dark() {
+        Color32::from_rgb(102, 145, 255)
+    } else {
+        theme::accent()
+    }
+}
+
+#[inline]
+fn is_syncing(m: &PluginManager, client: Option<&SharedClient>) -> bool {
+    m.synced.is_none()
+        && m.signed_in
+        && m.loading_on()
+        && client.is_some()
+        && m.store.user_id != 0
+}
 
 /// Studio's toggle switch.
 fn switch(ui: &mut egui::Ui, on: bool, enabled: bool) -> egui::Response {
@@ -110,7 +138,12 @@ fn switch_sized(ui: &mut egui::Ui, on: bool, enabled: bool, size: Vec2) -> egui:
     let (r, resp) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
     let p = ui.painter();
     let rad = size.y * 0.5;
-    let bg = if on { GREEN } else { Color32::from_rgb(110, 110, 110) };
+    let off_bg = if theme::is_dark() {
+        Color32::from_rgb(110, 110, 110)
+    } else {
+        Color32::from_rgb(168, 174, 184)
+    };
+    let bg = if on { switch_green() } else { off_bg };
     p.rect_filled(r, rad, if enabled { bg } else { bg.gamma_multiply(0.5) });
     let x = if on { r.right() - rad } else { r.left() + rad };
     p.circle_filled(egui::pos2(x, r.center().y), rad - 2.5, Color32::WHITE);
@@ -213,9 +246,14 @@ pub fn show_with_suite(
     let max_h = (screen.height() - 32.0).max(240.0);
     let win_w = 602.0_f32.min(max_w);
     let win_h = 554.0_f32.min(max_h);
+    let def_pos = egui::pos2(
+        (screen.center().x - win_w * 0.5).max(screen.min.x + 8.0),
+        (screen.center().y - win_h * 0.5).max(screen.min.y + 8.0),
+    );
     egui::Window::new("Plugin Management")
         .id(egui::Id::new("manage_plugins"))
         .open(&mut open)
+        .default_pos(def_pos)
         .default_size([win_w, win_h])
         .min_width(480.0_f32.min(max_w))
         .collapsible(false)
@@ -256,15 +294,6 @@ pub fn show_with_suite(
                     );
                 }
                 if m.ui.tab == ManageTab::Plugins {
-                    match &m.synced {
-                        None if m.signed_in => {
-                            ui.spinner();
-                        }
-                        Some(Err(e)) => {
-                            ui.label(RichText::new("⚠").color(theme::warn())).on_hover_text(e);
-                        }
-                        _ => {}
-                    }
                     if !narrow_header {
                         header_actions(ui, m, client.clone(), &list, false);
                     }
@@ -339,7 +368,7 @@ pub fn show_with_suite(
                     }
                     ManageTab::Plugins => {
                         if let Some((msg, is_err)) = m.ui.import_status.clone() {
-                            let tint = if is_err { theme::error() } else { GREEN };
+                            let tint = if is_err { theme::error() } else { switch_green() };
                             egui::Frame::NONE
                                 .fill(tint.gamma_multiply(0.16))
                                 .stroke(egui::Stroke::new(1.0, tint.gamma_multiply(0.55)))
@@ -391,9 +420,9 @@ pub fn show_with_suite(
                                     if ui
                                         .add(
                                             egui::Button::new(
-                                                RichText::new("Import Local Plugin (.rbxm / .lua)…").color(Color32::WHITE),
+                                                RichText::new("Import Local Plugin (.rbxm / .lua)…").color(theme::text_on(accent_blue())),
                                             )
-                                            .fill(BLUE)
+                                            .fill(accent_blue())
                                             .min_size(Vec2::new(210.0, 30.0)),
                                         )
                                         .clicked()
@@ -456,6 +485,7 @@ pub fn show_with_suite(
                         }
                     }
                 }
+                ui.add_space(12.0);
             });
         });
     m.ui.open = open;
@@ -674,12 +704,19 @@ fn header_actions(
     list: &[PluginSource],
     narrow: bool,
 ) {
+    let syncing = is_syncing(m, client.as_ref());
+    let sync_err = match &m.synced {
+        Some(Err(e)) => Some(e.clone()),
+        _ => None,
+    };
+    let blue = accent_blue();
+    let on_blue = theme::text_on(blue);
     let draw_items = |ui: &mut egui::Ui| {
         #[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
         if ui
             .add(
-                egui::Button::new(RichText::new("Import Local Plugin…").small().color(Color32::WHITE))
-                    .fill(BLUE)
+                egui::Button::new(RichText::new("Import Local Plugin…").small().color(on_blue))
+                    .fill(blue)
                     .min_size(Vec2::new(0.0, 26.0)),
             )
             .on_hover_text("Load a local .lua, .luau, .rbxm, or .rbxmx plugin file")
@@ -705,12 +742,18 @@ fn header_actions(
         // "+": find plugins (Studio opens the Toolbox's Plugins; rustudio
         // searches the Creator Store here).
         let plus = ui.add(
-            egui::Button::new(RichText::new("+").strong().color(Color32::WHITE).size(16.0))
-                .fill(BLUE)
+            egui::Button::new(RichText::new("+").strong().color(on_blue).size(16.0))
+                .fill(blue)
                 .min_size(Vec2::new(26.0, 26.0)),
         );
         if plus.on_hover_text("Find Plugins").clicked() {
             m.ui.find = true;
+        }
+        if syncing {
+            ui.add(egui::Spinner::new().size(14.0))
+                .on_hover_text("Syncing installed plugins…");
+        } else if let Some(e) = &sync_err {
+            ui.label(RichText::new("⚠").color(theme::warn())).on_hover_text(e);
         }
     };
     if narrow {
@@ -719,8 +762,8 @@ fn header_actions(
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             // Right-to-left keeps `+` at the far right, matching desktop Studio.
             let plus = ui.add(
-                egui::Button::new(RichText::new("+").strong().color(Color32::WHITE).size(16.0))
-                    .fill(BLUE)
+                egui::Button::new(RichText::new("+").strong().color(on_blue).size(16.0))
+                    .fill(blue)
                     .min_size(Vec2::new(26.0, 26.0)),
             );
             if plus.on_hover_text("Find Plugins").clicked() {
@@ -749,6 +792,12 @@ fn header_actions(
             if ui.small_button("Import from Studio…").clicked() {
                 m.ui.import_open = true;
             }
+            if syncing {
+                ui.add(egui::Spinner::new().size(14.0))
+                    .on_hover_text("Syncing installed plugins…");
+            } else if let Some(e) = &sync_err {
+                ui.label(RichText::new("⚠").color(theme::warn())).on_hover_text(e);
+            }
         });
     }
 }
@@ -760,6 +809,7 @@ fn card(ui: &mut egui::Ui, m: &mut PluginManager, client: Option<SharedClient>, 
         .and_then(|a| m.store.meta.plugin_metadata.iter().find(|x| x.plugin_asset_id == a))
         .map(|x| x.description.clone())
         .unwrap_or_default();
+    ui.add_space(4.0);
     ui.horizontal_top(|ui| {
         // Icon (58 px in Studio).
         let (r, _) = ui.allocate_exact_size(Vec2::splat(58.0), Sense::hover());
@@ -773,14 +823,18 @@ fn card(ui: &mut egui::Ui, m: &mut PluginManager, client: Option<SharedClient>, 
             }
         }
         ui.add_space(14.0);
-        let right_w = if ui.available_width() < 360.0 { 150.0 } else { 230.0 };
+        let right_w = if p.has_update() {
+            if ui.available_width() < 360.0 { 160.0 } else { 220.0 }
+        } else {
+            104.0
+        };
         let text_w = (ui.available_width() - right_w).max(110.0);
         ui.vertical(|ui| {
             ui.set_width(text_w);
             ui.label(RichText::new(&p.name).size(15.0));
             match (&p.creator, p.kind) {
                 (Some(c), _) => {
-                    ui.label(RichText::new(c).small().color(LINK));
+                    ui.label(RichText::new(c).small().color(link_color()));
                 }
                 (None, PluginKind::Local) => {
                     ui.label(RichText::new(p.id.trim_start_matches("user_")).small().color(theme::text_dim()));
@@ -1031,6 +1085,7 @@ fn find_page(ui: &mut egui::Ui, m: &mut PluginManager, client: Option<SharedClie
             });
             ui.separator();
         }
+        ui.add_space(12.0);
     });
 }
 
@@ -1042,7 +1097,18 @@ fn details_window(ctx: &egui::Context, m: &mut PluginManager) {
     };
     let desc = m.store.meta.plugin_metadata.iter().find(|x| Some(x.plugin_asset_id) == p.asset_id).map(|x| x.description.clone()).unwrap_or_default();
     let mut open = true;
-    egui::Window::new(format!("{} - Details", p.name)).open(&mut open).default_width(380.0).collapsible(false).show(ctx, |ui| {
+    let screen = ctx.content_rect();
+    let win_w = 380.0_f32.min((screen.width() - 24.0).max(260.0));
+    let def_pos = egui::pos2(
+        (screen.center().x - win_w * 0.5).max(screen.min.x + 8.0),
+        (screen.center().y - 160.0).max(screen.min.y + 8.0),
+    );
+    egui::Window::new(format!("{} - Details", p.name))
+        .open(&mut open)
+        .default_pos(def_pos)
+        .default_width(win_w)
+        .collapsible(false)
+        .show(ctx, |ui| {
         egui::Grid::new("plugin-details").num_columns(2).show(ui, |ui| {
             let mut row = |k: &str, v: String| {
                 ui.label(RichText::new(k).color(theme::text_dim()));
@@ -1105,7 +1171,18 @@ fn import_window(ctx: &egui::Context, m: &mut PluginManager) {
         return;
     }
     let mut open = true;
-    egui::Window::new("Import Plugins from Studio").open(&mut open).collapsible(false).default_width(460.0).show(ctx, |ui| {
+    let screen = ctx.content_rect();
+    let win_w = 460.0_f32.min((screen.width() - 24.0).max(280.0));
+    let def_pos = egui::pos2(
+        (screen.center().x - win_w * 0.5).max(screen.min.x + 8.0),
+        (screen.center().y - 150.0).max(screen.min.y + 8.0),
+    );
+    egui::Window::new("Import Plugins from Studio")
+        .open(&mut open)
+        .default_pos(def_pos)
+        .collapsible(false)
+        .default_width(win_w)
+        .show(ctx, |ui| {
         ui.label("Copies the local and installed plugins (and their settings) of a Roblox Studio install into rustudio. Studio's files are only read.");
         ui.separator();
         let found = super::import::detect();
@@ -1275,5 +1352,18 @@ mod tests {
         assert!(plugin_matches_filter(&p, desc, "moon xsixx"));
         assert!(!plugin_matches_filter(&p, desc, "moon terrain"));
         assert!(!plugin_matches_filter(&p, desc, "archimedes"));
+    }
+
+    #[test]
+    fn spinner_only_shown_when_actually_syncing() {
+        let mut m = PluginManager::default();
+        // Signed out, no client, loading disabled (NoRuntime): never syncing.
+        assert!(!is_syncing(&m, None));
+        m.signed_in = true;
+        m.store.user_id = 42;
+        // Still false when runtime loading is off or client is absent.
+        assert!(!is_syncing(&m, None));
+        m.synced = Some(Ok(()));
+        assert!(!is_syncing(&m, None));
     }
 }

@@ -1068,7 +1068,11 @@ impl Game {
                     // Studio: source mesh units
                     // scale by current Size / stored InitialSize (MeshSize).
                     // The upload normalized by extent, so restore that factor.
-                    if asset.fit_to_part && self.doc.class_of(sp.r).is_some_and(|c| c == "MeshPart") {
+                    if asset.fit_to_part
+                        && self.doc.class_of(sp.r).is_some_and(|c| {
+                            c == "MeshPart" || rustudio_core::doc::is_a(c.as_str(), "PartOperation")
+                        })
+                    {
                         if let Some(initial) = rustudio_render::skin::initial_size_of(&self.doc, sp.r) {
                             d.size *= m.extent / initial;
                         }
@@ -2832,13 +2836,15 @@ impl Game {
             let lvl = prof.map_or(cap, |p| p.level().min(cap));
             prof = Some(rustudio_render::quality::Profile::at(lvl));
         }
-        // On native iOS, cap Automatic quality at level 10 (keeps full PBR
-        // materials, per-pixel local lights, sun shadows, and bloom while
-        // preventing volumetric clouds [L11+], 6-face CPU-raycast env probes
-        // [L15+], DoF/SunRays [L16+], MSAA [L17+], and 5-pass SSAO [L20+]).
+        // On native iOS/Android, unconditionally cap quality at level 10 (keeps
+        // full PBR materials, per-pixel local lights, sun shadows, and bloom
+        // while preventing volumetric clouds [L11+], 6-face CPU-raycast env
+        // probes [L15+], DoF/SunRays [L16+], MSAA [L17+], and 5-pass SSAO [L20+]).
         #[cfg(any(target_os = "ios", target_os = "android"))]
-        if let Some(p) = prof {
-            prof = Some(rustudio_render::quality::Profile::at(p.level().min(10)));
+        {
+            const CAP: u8 = 10;
+            let lvl = prof.map_or(CAP, |p| p.level().min(CAP));
+            prof = Some(rustudio_render::quality::Profile::at(lvl));
         }
         prof
     }
@@ -2957,6 +2963,9 @@ impl Game {
             let ray = |o: Vec3, d: Vec3, len: f32| rustudio_engine::env_probe::world_ray(doc, scene, o, d, len);
             self.env_probe.update(self.cam.pos, self.cam.forward(), dt, now, revision, &ray)
         });
+        if !bg_server {
+            self.maybe_begin_pixel_inspect(rect, rrect, size, &lights, &[]);
+        }
         let vp_render = rustudio_core::bench::scope("vp_render");
         let tex = match (self.renderer.as_mut(), self.render_state.as_ref()) {
             (Some(r), Some(rs)) => {
@@ -3215,7 +3224,7 @@ impl Game {
         self.multi_touch_frame_events.clear();
         // (The open legacy egui menu covers the game's GUIs: they get no input.
         // CoreScripts' SettingsHub is drawn by `gui` itself, so `gui.input` must run.)
-        if playing && !menu_open {
+        if playing && !menu_open && !rustudio_core::profiler::pixel_inspect::armed() {
             let vp_layer = resp.layer_id;
             let modal_open = ctx.memory(|m| m.top_modal_layer()).is_some();
             let is_game_layer = |pos: Pos2| -> bool {
@@ -4874,9 +4883,13 @@ fn sky_faces_of(bytes: &[std::sync::Arc<Vec<u8>>]) -> Option<SkyFaces> {
         imgs.push(rustudio_core::texture::decode(b).ok()?);
     }
         // All faces square at the smallest face's size.
-        // Cap on wasm32 (256px mobile = 2 MB, 512px desktop = 8 MB vs 32 MB cubemap VRAM).
+        // Cap on mobile/wasm32 to keep cubemap VRAM bounded on unified-memory devices.
         let max_sky = if cfg!(target_arch = "wasm32") {
             if rustudio_core::rustudio_settings::mobile_ui() { 256 } else { 512 }
+        } else if cfg!(target_os = "android") {
+            if rustudio_render::gpu_caps::android_is_low_ram() { 256 } else { 512 }
+        } else if cfg!(target_os = "ios") {
+            512
         } else {
             2048
         };
@@ -5056,11 +5069,32 @@ impl Game {
         let ctx = ui.ctx().clone();
         rustudio_render::grass_temporal::tick(&mut self.cam, &ctx);
         let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
-        if self.play_game_input() {
+        let inspecting_pixel = rustudio_core::profiler::pixel_inspect::armed();
+        if inspecting_pixel && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            rustudio_core::profiler::pixel_inspect::set_armed(false);
+            ctx.request_repaint();
+        }
+        let inspecting_pixel = rustudio_core::profiler::pixel_inspect::armed();
+        if self.play_game_input() && !inspecting_pixel {
             let delta = ctx.input(|i| i.pointer.delta());
             self.update_game_mouse(&ctx, &resp, delta, &wheel_events(&ctx));
         } else {
             self.release_game_mouse(&ctx);
+        }
+        if inspecting_pixel && resp.clicked_by(egui::PointerButton::Primary) {
+            if let Some(p) = resp.interact_pointer_pos().or_else(|| resp.hover_pos()) {
+                if rect.contains(p) && rect.width() > 0.0 && rect.height() > 0.0 {
+                    let u = ((p.x - rect.min.x) / rect.width()).clamp(0.0, 1.0);
+                    let v = ((p.y - rect.min.y) / rect.height()).clamp(0.0, 1.0);
+                    rustudio_core::profiler::pixel_inspect::request_pick(
+                        rustudio_core::profiler::pixel_inspect::PixelPickRequest {
+                            uv: [u, v],
+                            include_shader_probe: rustudio_core::profiler::pixel_inspect::include_shader_probe(),
+                        },
+                    );
+                    ctx.request_repaint();
+                }
+            }
         }
         {
             let _scope = rustudio_core::bench::scope("vp_scene_sync");
@@ -5075,7 +5109,10 @@ impl Game {
         self.render_viewport_frames(&Default::default());
         let dt = self.fixed_dt.unwrap_or_else(|| ctx.input(|i| i.stable_dt).min(0.1));
         self.finish_view_gui(&ctx, rect, dt);
+        self.finish_pixel_inspect();
+        self.poll_pixel_inspect(&ctx);
         self.game_viewport(ui, rect, &resp, gui_took);
+        self.draw_pixel_inspect_overlay(&ctx, &painter, rect, resp.hover_pos());
     }
 
     /// Renders one Client window (native OS viewport or in-app floating window)
@@ -5380,12 +5417,14 @@ impl Game {
         ];
         let has_pointer_or_events = resp.hovered()
             || ctx.input(|i| !i.raw.events.is_empty());
+        let inspect_open = self.show_core_gui && rustudio_engine::gui::share().inspect.is_some();
         let can_skip_present = !in_app
             && !hi_q
             && !render_3d
             && cached_tex.is_some()
             && flashes.is_empty()
             && kicked.is_none()
+            && !inspect_open
             && !has_pointer_or_events
             && self
                 .play
@@ -5684,10 +5723,13 @@ impl Game {
             }
         }
 
-        // 5. Kick banner over this Client's viewport (3D Explosion visuals render in effects.rs).
+        // 5. Kick banner & InspectMenu over this Client's viewport (3D Explosion visuals render in effects.rs).
         let _ = (flashes, now);
         if let Some(msg) = kicked {
             crate::play::game::draw_kicked(&painter, rect, &msg);
+        }
+        if inspect_open {
+            self.inspect_menu(ui, rect);
         }
 
         // 6. Pointer ray, ClickDetector clicks, world mouse buttons, and hotbar keys for this Client.

@@ -652,6 +652,16 @@ impl CloudApi {
             .collect())
     }
 
+    /// Returns the universe's true Start Place ID (`rootPlaceId`) from
+    /// `develop.roblox.com/v1/universes/{universe_id}`.
+    pub fn universe_root_place_id(&self, universe_id: u64) -> Result<Option<u64>> {
+        let u = self.get_json(
+            &format!("{}/v1/universes/{universe_id}", self.ep.develop),
+            "develop.roblox.com/v1/universes/{id}",
+        )?;
+        Ok(u.get("rootPlaceId").and_then(|v| v.as_u64()).filter(|&id| id > 0))
+    }
+
     /// Creates a new sub-place inside `universe_id` and sets its display name.
     pub fn create_place(&self, universe_id: u64, name: &str) -> Result<u64> {
         create_place(&self.session, &self.ep, universe_id, name)

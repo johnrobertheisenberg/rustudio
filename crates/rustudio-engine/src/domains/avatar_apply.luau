@@ -475,6 +475,22 @@ local function attach(char, acc, a)
 				end
 			end
 		end
+		-- Legacy AttachmentPoint hat (no Attachment child): weld directly to Head.
+		local head = char:FindFirstChild("Head")
+		if head and head:IsA("BasePart") then
+			local w = Instance.new("Weld")
+			w.Name = "AccessoryWeld"
+			w.Part0 = handle
+			w.Part1 = head
+			local offset = CFrame.new()
+			if a and not a.IsLayered then
+				offset = CFrame.new(a.Position) * CFrame.fromOrientation(math.rad(a.Rotation.X), math.rad(a.Rotation.Y), math.rad(a.Rotation.Z))
+			end
+			local ok_ap, ap = pcall(function() return acc.AttachmentPoint end)
+			w.C0 = (ok_ap and typeof(ap) == "CFrame") and ap or CFrame.new()
+			w.C1 = CFrame.new(0, 0.5, 0) * offset
+			w.Parent = handle
+		end
 	end
 	acc.Parent = char
 end
@@ -588,6 +604,28 @@ local function apply(self, d, reset, name)
 			end
 			if m then
 				m:Destroy()
+			end
+		elseif not a.IsLayered then
+			-- Re-apply Accessory Adjustment (Position/Rotation) when updated on an already-worn accessory.
+			local handle = acc:FindFirstChild("Handle")
+			local w = handle and handle:FindFirstChild("AccessoryWeld")
+			if w and w:IsA("Weld") and w.Part1 then
+				local offset = CFrame.new(a.Position) * CFrame.fromOrientation(math.rad(a.Rotation.X), math.rad(a.Rotation.Y), math.rad(a.Rotation.Z))
+				local matched_body = nil
+				for _, att in handle:GetChildren() do
+					if att:IsA("Attachment") then
+						local b = w.Part1:FindFirstChild(att.Name)
+						if b and b:IsA("Attachment") then
+							matched_body = b
+							break
+						end
+					end
+				end
+				if matched_body then
+					w.C1 = matched_body.CFrame * offset
+				else
+					w.C1 = CFrame.new(0, 0.5, 0) * offset
+				end
 			end
 		end
 		made[a.AssetId] = acc

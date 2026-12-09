@@ -577,11 +577,11 @@ fn new_object(
             continue;
         };
         if pi>=255 {skipped.push((name.clone(),"Property index exceeds protocol range".into()));continue;}
-        // Team Create: any Ref-typed property in a NewObject, nil included,
-        // resets the session (0x104); as a property change after the create
-        // it is applied (live probes on a test place, 2026-11-21). Callers
-        // send references that way (live_sync defers them past every create).
-        if prop.ty==0x1c && !references {skipped.push((name.clone(),format!("{class}.{name} is a reference: send it as a property change after the create")));continue;}
+        // Team Create: any Ref-typed property (0x1c or 0x45) in a NewObject,
+        // nil included, resets the session (0x104); as a property change after
+        // the create it is applied (live probes on a test place, 2026-11-21).
+        // Callers send references that way (live_sync defers them past every create).
+        if matches!(prop.ty, 0x1c | 0x45) && !references {skipped.push((name.clone(),format!("{class}.{name} is a reference: send it as a property change after the create")));continue;}
         // Encode once here so a value without a wire form drops only itself.
         let value=match prepare_value(prop.ty,&collision_group_wire(name,value)) {Ok(v)=>v,Err(e)=>{skipped.push((name.clone(),e));continue;}};
         if let Err(e)=encode_value(&mut Vec::new(),schema,prop.ty,&value,prop.ty==0x21) {skipped.push((name.clone(),format!("{class}.{name}: {e}")));continue;}
@@ -657,6 +657,32 @@ pub fn stream_quota(allowance_delta: i32, max_radius: i16) -> Vec<u8> {
     out.extend_from_slice(&allowance_delta.to_le_bytes());
     out.extend_from_slice(&max_radius.to_le_bytes());
     out.push(0);
+    out
+}
+
+/// Encode a `0x06 PingBackItem` replying to a server `0x05 PingItem`.
+///
+/// Per Studio 0.748 (`DeserializedPingItem`), `PingBackItem` sets `flags & 1`
+/// (carrying 6×`u32` stats and bypassing the server-only `!(flags & 1)` branch),
+/// echoes `ts`, `t2`, and `mode`, and includes the optional `f32` when
+/// `flags & 0x10` was set on the incoming ping.
+pub fn ping_back(ping: &crate::replicator::PingData) -> Vec<u8> {
+    let has_extra_float = ping.extra_float.is_some();
+    let flags = 0x01u8 | if has_extra_float { 0x10 } else { 0x00 };
+    let mut out = Vec::with_capacity(if has_extra_float { 53 } else { 49 });
+    out.push(0x83);
+    out.push(0x06);
+    out.push(flags);
+    out.extend_from_slice(&ping.ts.to_le_bytes());
+    out.extend_from_slice(&ping.t2.to_le_bytes());
+    out.extend_from_slice(&[0u8; 24]); // 6 × u32 LE stats (flags & 1)
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.push(ping.mode.min(1));
+    if let Some(extra) = ping.extra_float {
+        out.extend_from_slice(&extra.to_le_bytes());
+    }
+    out.push(0); // End of item list.
     out
 }
 
@@ -1818,5 +1844,88 @@ mod tests {
         assert_eq!(attr[0], 0x83);
         assert_eq!(attr[1], 0x15);
         assert_eq!(*attr.last().unwrap(), 0x00);
+    }
+
+    #[test]
+    fn create_partial_skips_0x45_instance_refs() {
+        let schema = Schema {
+            classes: vec![SchemaClass {
+                name: "Constraint".into(),
+                props: vec![
+                    SchemaProp { name: "Attachment0".into(), ty: 0x45 },
+                    SchemaProp { name: "Name".into(), ty: 0x02 },
+                ],
+                events: vec![],
+            }],
+            global_props: vec![(0, 0), (0, 1)],
+            ..Default::default()
+        };
+        let props = vec![
+            ("Name".to_string(), PropValue::String("Weld".into())),
+            ("Attachment0".to_string(), PropValue::Ref(Some(99))),
+        ];
+        let (frame, skipped) = create_partial(&schema, 12, "Constraint", 1, &props).unwrap();
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        assert_eq!(skipped[0].0, "Attachment0");
+
+        let mut dec = Decoder::new();
+        dec.schema = Some(schema.clone());
+        let ops = dec.decode_frame(frame[0], &frame[1..]);
+        assert!(dec.errors.is_empty(), "{:?}", dec.errors);
+        let RepOp::NewInstance { props: got, .. } = &ops[0] else { panic!() };
+        assert_eq!(got, &vec![("Name".into(), PropValue::String("Weld".into()))]);
+
+        // Full `create` (game client) still allows 0x45 references.
+        let full = create(&schema, 12, "Constraint", 1, &props).unwrap();
+        let mut dec2 = Decoder::new();
+        dec2.schema = Some(schema);
+        let ops2 = dec2.decode_frame(full[0], &full[1..]);
+        assert!(dec2.errors.is_empty(), "{:?}", dec2.errors);
+        let RepOp::NewInstance { props: got2, .. } = &ops2[0] else { panic!() };
+        assert!(got2.iter().any(|(n, v)| n == "Attachment0" && *v == PropValue::Ref(Some(99))), "{got2:?}");
+    }
+
+    #[test]
+    fn ping_back_matches_studio_0748_layout_and_roundtrips() {
+        let ping = crate::replicator::PingData {
+            flags: 0x10,
+            ts: 0x0005_22ee,
+            t2: 0x0005_22ee,
+            u1: 0,
+            u2: 0,
+            mode: 0,
+            extra_float: Some(0.0),
+        };
+        let frame = ping_back(&ping);
+        assert_eq!(frame.len(), 53);
+        assert_eq!(frame[0], 0x83);
+        assert_eq!(frame[1], 0x06);
+        assert_eq!(frame[2], 0x11);
+        assert_eq!(&frame[3..11], &0x0005_22eeu64.to_le_bytes());
+        assert_eq!(&frame[11..15], &0x0005_22eeu32.to_le_bytes());
+        assert_eq!(*frame.last().unwrap(), 0x00);
+
+        let mut dec = Decoder::new();
+        let ops = dec.decode_frame(frame[0], &frame[1..]);
+        assert!(dec.errors.is_empty(), "{:?}", dec.errors);
+        assert!(matches!(
+            ops.as_slice(),
+            [RepOp::Unhandled { kind: crate::replicator::ItemKind::Ping }]
+        ));
+        // Must never be mistaken for an incoming 0x05 PingItem (prevents echo loops).
+        assert!(crate::replicator::decode_ping_packet(&frame, true).is_none());
+
+        // Without extra_float: flags = 0x01, total 49 bytes.
+        let ping_no_f = crate::replicator::PingData { extra_float: None, ..ping };
+        let frame_no_f = ping_back(&ping_no_f);
+        assert_eq!(frame_no_f.len(), 49);
+        assert_eq!(frame_no_f[2], 0x01);
+        let mut dec2 = Decoder::new();
+        let ops2 = dec2.decode_frame(frame_no_f[0], &frame_no_f[1..]);
+        assert!(dec2.errors.is_empty(), "{:?}", dec2.errors);
+        assert!(matches!(
+            ops2.as_slice(),
+            [RepOp::Unhandled { kind: crate::replicator::ItemKind::Ping }]
+        ));
     }
 }

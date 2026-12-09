@@ -4883,65 +4883,6 @@ impl UserData for LFont {
 }
 
 /// Installs the `Font` global.
-/// Roblox's InputObject: a userdata (typeof gives "InputObject") whose
-/// fields live in a Lua table and whose methods come from the library.
-pub struct LInputObject {
-    data: Table,
-    methods: Table,
-    /// Called with (object, field) when a write changes a field (the
-    /// library's GetPropertyChangedSignal signals).
-    on_change: Option<mlua::Function>,
-}
-
-impl UserData for LInputObject {
-    fn add_fields<F: UserDataFields<Self>>(f: &mut F) {
-        f.add_meta_field("__type", "InputObject");
-    }
-
-    fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
-        m.add_meta_function(mlua::MetaMethod::Index, |lua, (ud, key): (mlua::AnyUserData, Value)| {
-            // InputObject.Changed (the library's per-object signal)
-            if matches!(&key, Value::String(s) if s.as_bytes() == b"Changed") {
-                if let Ok(sig) = lua.globals().get::<mlua::Function>("__rs_input_changed_signal") {
-                    return sig.call(ud);
-                }
-            }
-            let this = ud.borrow::<LInputObject>()?;
-            let v: Value = this.data.raw_get(key.clone())?;
-            if !v.is_nil() {
-                return Ok(v);
-            }
-            let f: Value = this.methods.raw_get(key.clone())?;
-            if !f.is_nil() {
-                return Ok(f);
-            }
-            Err(mlua::Error::RuntimeError(format!(
-                "{} is not a valid member of InputObject \"InputObject\"",
-                key.to_string().unwrap_or_default()
-            )))
-        });
-        m.add_meta_function(
-            mlua::MetaMethod::NewIndex,
-            |_, (me, k, v): (mlua::AnyUserData, Value, Value)| {
-                let (old, hook) = {
-                    let this = me.borrow::<LInputObject>()?;
-                    let old: Value = this.data.raw_get(k.clone())?;
-                    this.data.raw_set(k.clone(), v.clone())?;
-                    (old, this.on_change.clone())
-                };
-                // Changed / GetPropertyChangedSignal (library.luau's io_changed)
-                if let Some(f) = hook {
-                    if !old.equals(&v)? {
-                        f.call::<()>((me, k))?;
-                    }
-                }
-                Ok(())
-            },
-        );
-        m.add_meta_method(mlua::MetaMethod::ToString, |_, _, ()| Ok("InputObject"));
-    }
-}
-
 /// Roblox's RBXScriptSignal: a userdata (type "userdata", typeof
 /// "RBXScriptSignal") over the prelude's signal table, its methods from the
 /// prelude's Signal. Round 26: as tables, libraries took signals for plain
@@ -5027,12 +4968,6 @@ impl UserData for LSignal {
 }
 
 pub fn install_font(lua: &Lua, g: &Table) -> LResult<()> {
-    g.set(
-        "__rs_make_input_object",
-        lua.create_function(|_, (data, methods, on_change): (Table, Table, Option<mlua::Function>)| {
-            Ok(LInputObject { data, methods, on_change })
-        })?,
-    )?;
     g.set(
         "__rs_make_signal",
         lua.create_function(|_, (data, methods): (Table, Table)| Ok(LSignal { data, methods }))?,

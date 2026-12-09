@@ -200,6 +200,70 @@ pub fn accessories(lua: &Lua, r: Ref) -> mlua::Result<Vec<Acc>> {
             list.extend(want.into_iter().map(|id| Acc::rigid(id, ty)));
         }
     }
+    // Also merge AccessoryDescription child instances (AssetId, AccessoryType,
+    // Position, Rotation, Scale, IsLayered, Order, Puffiness) when present.
+    let child_descs: Vec<Acc> = {
+        let w = world(lua)?;
+        let d = w.d();
+        d.dom
+            .get_by_ref(r)
+            .map(|inst| {
+                inst.children()
+                    .iter()
+                    .copied()
+                    .filter_map(|c| {
+                        let ci = d.dom.get_by_ref(c)?;
+                        if ci.class != "AccessoryDescription" {
+                            return None;
+                        }
+                        let asset_id = match d.prop(c, "AssetId") {
+                            Some(Variant::Int64(n)) if n > 0 => n,
+                            Some(Variant::Int32(n)) if n > 0 => n as i64,
+                            _ => return None,
+                        };
+                        let ty = match d.prop(c, "AccessoryType") {
+                            Some(Variant::Enum(e)) => crate::ltypes::LEnumItem::from_value("AccessoryType", e.to_u32())
+                                .map(|i| i.name)
+                                .unwrap_or_else(|| "Hat".to_string()),
+                            _ => "Hat".to_string(),
+                        };
+                        let layered = matches!(d.prop(c, "IsLayered"), Some(Variant::Bool(true)));
+                        let order = match d.prop(c, "Order") {
+                            Some(Variant::Int32(n)) => Some(n as i64),
+                            Some(Variant::Int64(n)) => Some(n),
+                            _ => None,
+                        };
+                        let puffiness = match d.prop(c, "Puffiness") {
+                            Some(Variant::Float32(f)) => Some(f),
+                            Some(Variant::Float64(f)) => Some(f as f32),
+                            _ => None,
+                        };
+                        let v3 = |prop: &str, def: [f32; 3]| match d.prop(c, prop) {
+                            Some(Variant::Vector3(v)) => [v.x, v.y, v.z],
+                            _ => def,
+                        };
+                        Some(Acc {
+                            asset_id,
+                            ty,
+                            layered,
+                            order,
+                            puffiness,
+                            pos: v3("Position", [0.0; 3]),
+                            rot: v3("Rotation", [0.0; 3]),
+                            scale: v3("Scale", [1.0; 3]),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    for cd in child_descs {
+        if let Some(existing) = list.iter_mut().find(|a| a.asset_id == cd.asset_id && a.layered == cd.layered) {
+            *existing = cd;
+        } else {
+            list.push(cd);
+        }
+    }
     Ok(list)
 }
 

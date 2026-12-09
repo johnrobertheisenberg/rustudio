@@ -1074,7 +1074,9 @@ pub enum Priority {
 
 /// Preloads downloading at once, out of [`MAX_ASSET_DOWNLOADS`]: the rest
 /// of the slots stay free for what is needed now.
-#[cfg(any(target_os = "ios", target_os = "android"))]
+#[cfg(target_os = "android")]
+pub const MAX_PRELOAD_DOWNLOADS: usize = 5;
+#[cfg(target_os = "ios")]
 pub const MAX_PRELOAD_DOWNLOADS: usize = 3;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub const MAX_PRELOAD_DOWNLOADS: usize = 8;
@@ -2589,7 +2591,17 @@ fn public_prefetch_inner(id: u64) -> Fetch {
         };
     }
     use std::sync::Mutex;
-    static STATES: Mutex<Option<HashMap<u64, Option<Result<(), String>>>>> = Mutex::new(None);
+    enum PrefetchState {
+        Pending,
+        Ready,
+        Failed {
+            err: String,
+            attempts: u8,
+            at: crate::time::Instant,
+            permanent: bool,
+        },
+    }
+    static STATES: Mutex<Option<HashMap<u64, PrefetchState>>> = Mutex::new(None);
     #[cfg(target_arch = "wasm32")]
     if let Some(b) = crate::studio_vfs::read_rbx_asset(id) {
         return Fetch::Ready(b);
@@ -2602,11 +2614,25 @@ fn public_prefetch_inner(id: u64) -> Fetch {
             Err(e) => Fetch::Unavailable(e),
         };
     }
+    let is_permanent = |e: &str| {
+        e.contains("HTTP 403")
+            || e.contains("HTTP 404")
+            || e.contains("HTTP 401")
+            || e.contains("HTTP 400")
+            || e.contains("not found")
+            || e.contains("private")
+    };
     let mut g = STATES.lock().unwrap_or_else(|e| e.into_inner());
     let map = g.get_or_insert_with(HashMap::new);
+    let mut prev_attempts: u8 = 0;
     match map.get(&id) {
-        Some(Some(Err(e))) => return Fetch::Unavailable(e.clone()),
-        Some(Some(Ok(()))) => {
+        Some(PrefetchState::Failed { err, attempts, at, permanent }) => {
+            if *permanent || *attempts >= 3 || at.elapsed() < std::time::Duration::from_secs(2) {
+                return Fetch::Unavailable(err.clone());
+            }
+            prev_attempts = *attempts;
+        }
+        Some(PrefetchState::Ready) => {
             #[cfg(target_arch = "wasm32")]
             if let Some(b) = crate::studio_vfs::read_rbx_asset(id) {
                 return Fetch::Ready(b);
@@ -2614,14 +2640,14 @@ fn public_prefetch_inner(id: u64) -> Fetch {
             return match public_cached(id) {
                 Ok(b) => Fetch::Ready(b),
                 Err(e) => Fetch::Unavailable(e),
-            }
+            };
         }
-        Some(None) => return Fetch::Pending,
+        Some(PrefetchState::Pending) => return Fetch::Pending,
         None => {}
     }
     #[cfg(target_arch = "wasm32")]
     {
-        map.insert(id, None);
+        map.insert(id, PrefetchState::Pending);
         drop(g);
         let client = session_client();
         wasm_queue_fetch(
@@ -2630,7 +2656,16 @@ fn public_prefetch_inner(id: u64) -> Fetch {
             client,
             Box::new(move |r| {
                 if let Ok(mut g) = STATES.lock() {
-                    g.get_or_insert_with(HashMap::new).insert(id, Some(r));
+                    let st = match r {
+                        Ok(()) => PrefetchState::Ready,
+                        Err(e) => PrefetchState::Failed {
+                            permanent: is_permanent(&e),
+                            err: e,
+                            attempts: prev_attempts.saturating_add(1),
+                            at: crate::time::Instant::now(),
+                        },
+                    };
+                    g.get_or_insert_with(HashMap::new).insert(id, st);
                 }
             }),
         );
@@ -2643,23 +2678,41 @@ fn public_prefetch_inner(id: u64) -> Fetch {
         let r = public_cached(id);
         content_track(&format!("rbxassetid://{id}"), if r.is_ok() { 2 } else { 3 });
         if let Ok(mut g) = STATES.lock() {
-            g.get_or_insert_with(HashMap::new).insert(id, Some(r.as_ref().map(|_| ()).map_err(|e| e.clone())));
+            let st = match &r {
+                Ok(_) => PrefetchState::Ready,
+                Err(e) => PrefetchState::Failed {
+                    permanent: is_permanent(e),
+                    err: e.clone(),
+                    attempts: prev_attempts.saturating_add(1),
+                    at: crate::time::Instant::now(),
+                },
+            };
+            g.get_or_insert_with(HashMap::new).insert(id, st);
         }
         return match r {
             Ok(b) => Fetch::Ready(b),
             Err(e) => Fetch::Unavailable(e),
         };
     }
-    map.insert(id, None);
+    map.insert(id, PrefetchState::Pending);
     drop(g);
     // On the asset workers, ahead of preloads (a track was made for this
     // clip, a sound was told to play): a thread per id made a client
     // warming 1400 animations spawn 1400 threads.
     schedule(Priority::Needed, move || {
         let r = public_cached(id).map(|_| ());
-        content_track(&format!("rbxassetid://{id}"),if r.is_ok(){2}else{3});
+        content_track(&format!("rbxassetid://{id}"), if r.is_ok() { 2 } else { 3 });
         if let Ok(mut g) = STATES.lock() {
-            g.get_or_insert_with(HashMap::new).insert(id, Some(r));
+            let st = match r {
+                Ok(()) => PrefetchState::Ready,
+                Err(e) => PrefetchState::Failed {
+                    permanent: is_permanent(&e),
+                    err: e,
+                    attempts: prev_attempts.saturating_add(1),
+                    at: crate::time::Instant::now(),
+                },
+            };
+            g.get_or_insert_with(HashMap::new).insert(id, st);
         }
     });
     Fetch::Pending
@@ -2740,6 +2793,7 @@ fn web_image(key: String, disk: PathBuf, job: impl FnOnce() -> Result<Vec<u8>, S
 struct ThumbRequest {
     kind: String,
     id: u64,
+    username: Option<String>,
     w: u32,
     h: u32,
 }
@@ -2791,6 +2845,7 @@ fn parse_legacy_roblox_thumb(uri: &str) -> Option<ThumbRequest> {
         _ => return None,
     };
     let mut id: u64 = 0;
+    let mut username: Option<String> = None;
     let mut w: u32 = 150;
     let mut h: u32 = 150;
     for pair in query.split('&') {
@@ -2799,6 +2854,12 @@ fn parse_legacy_roblox_thumb(uri: &str) -> Option<ThumbRequest> {
             "userid" | "assetid" | "useroutfitid" | "id" => {
                 if let Ok(parsed) = v.trim().parse::<u64>() {
                     id = parsed;
+                }
+            }
+            "username" => {
+                let u = v.trim();
+                if !u.is_empty() {
+                    username = Some(u.to_string());
                 }
             }
             "width" | "w" | "x" => {
@@ -2814,12 +2875,13 @@ fn parse_legacy_roblox_thumb(uri: &str) -> Option<ThumbRequest> {
             _ => {}
         }
     }
-    if id == 0 {
+    if id == 0 && username.is_none() {
         return None;
     }
     Some(ThumbRequest {
         kind: kind.to_string(),
         id,
+        username,
         w: w.max(1),
         h: h.max(1),
     })
@@ -2831,7 +2893,7 @@ impl ThumbRequest {
             return Ok(req);
         }
         let rest = uri.strip_prefix("rbxthumb://").ok_or("not an rbxthumb uri")?;
-        let mut req = ThumbRequest { kind: String::new(), id: 0, w: 150, h: 150 };
+        let mut req = ThumbRequest { kind: String::new(), id: 0, username: None, w: 150, h: 150 };
         for pair in rest.split('&') {
             let Some((k, v)) = pair.split_once('=') else { continue };
             match k {
@@ -2867,6 +2929,14 @@ impl ThumbRequest {
     }
 
     fn key(&self) -> String {
+        if self.id == 0 {
+            if let Some(u) = &self.username {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                u.to_ascii_lowercase().hash(&mut h);
+                return format!("{}_u{:016x}_{}", self.kind, h.finish(), self.size());
+            }
+        }
         format!("{}_{}_{}", self.kind, self.id, self.size())
     }
 
@@ -2934,17 +3004,37 @@ fn download_web_image(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String>
 /// Fetches a Roblox CDN image URL, cached in memory and under
 /// `cache_dir()/thumbs/`.
 fn fetch_cdn_image(uri: &str) -> Fetch {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    uri.hash(&mut h);
+    let key = format!("cdn_{:016x}", h.finish());
+    let disk = cache_dir().join("thumbs").join(format!("{key}.img"));
     #[cfg(target_arch = "wasm32")]
     {
-        Fetch::Unavailable(format!("{uri}: web URLs aren't fetched in the browser build"))
+        if let Some(known) = web_image_known(&key, &disk) {
+            return known;
+        }
+        if web_image_begin(&key) {
+            let url = uri.to_string();
+            wasm_bindgen_futures::spawn_local(async move {
+                let r = async {
+                    use rustudio_account::web::web_http::rbx_fetch;
+                    let resp = rbx_fetch("GET", &url, None, None, None, None)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    if !(200..300).contains(&resp.status) {
+                        return Err(format!("image HTTP {}", resp.status));
+                    }
+                    Ok(resp.bytes)
+                }
+                .await;
+                web_image_done(key, &disk, r);
+            });
+        }
+        Fetch::Pending
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        uri.hash(&mut h);
-        let key = format!("cdn_{:016x}", h.finish());
-        let disk = cache_dir().join("thumbs").join(format!("{key}.img"));
         let url = uri.to_string();
         web_image(key, disk, move || download_web_image(&rustudio_account::api::agent(), &url))
     }
@@ -3011,6 +3101,12 @@ fn fetch_rbxthumb(uri: &str) -> Fetch {
     #[cfg(not(target_arch = "wasm32"))]
     {
         web_image(key, disk, move || {
+            let mut req = req;
+            if req.id == 0 {
+                if let Some(u) = req.username.as_deref() {
+                    req.id = rustudio_account::avatar::user_id_for(u).map_err(|e| e.to_string())?;
+                }
+            }
             let agent = rustudio_account::api::agent();
             let mut size = req.size();
             let mut wait = crate::mech::THUMB_PENDING_WAIT_S;
@@ -6110,7 +6206,7 @@ mod tests {
     #[test]
     fn rbxthumb_uris_become_batch_items_of_their_own_type_and_size() {
         let look = ThumbRequest::parse("rbxthumb://type=Look&id=4977126752321798286&w=300&h=450").unwrap();
-        assert_eq!(look, ThumbRequest { kind: "Look".into(), id: 4977126752321798286, w: 300, h: 450 });
+        assert_eq!(look, ThumbRequest { kind: "Look".into(), id: 4977126752321798286, username: None, w: 300, h: 450 });
         assert_eq!(look.size(), "300x450");
         let body: serde_json::Value = serde_json::from_str(&look.body("300x450")).unwrap();
         assert_eq!(body[0]["type"], "Look");
@@ -6130,7 +6226,7 @@ mod tests {
             "https://www.roblox.com/bust-thumbnail/image?userId=24243319&width=420&height=420&format=png",
         )
         .unwrap();
-        assert_eq!(bust, ThumbRequest { kind: "AvatarBust".into(), id: 24243319, w: 420, h: 420 });
+        assert_eq!(bust, ThumbRequest { kind: "AvatarBust".into(), id: 24243319, username: None, w: 420, h: 420 });
         assert!(is_thumb_uri(
             "https://www.roblox.com/bust-thumbnail/image?userId=24243319&width=420&height=420&format=png"
         ));
@@ -6143,7 +6239,12 @@ mod tests {
             "http://www.roblox.com/Thumbs/Avatar.ashx?x=180&y=180&Format=Png&userId=156",
         )
         .unwrap();
-        assert_eq!(ashx, ThumbRequest { kind: "Avatar".into(), id: 156, w: 180, h: 180 });
+        assert_eq!(ashx, ThumbRequest { kind: "Avatar".into(), id: 156, username: None, w: 180, h: 180 });
+        let by_name = ThumbRequest::parse(
+            "https://www.roblox.com/headshot-thumbnail/image?username=Builderman&width=150&height=150&format=png",
+        )
+        .unwrap();
+        assert_eq!(by_name, ThumbRequest { kind: "AvatarHeadShot".into(), id: 0, username: Some("Builderman".into()), w: 150, h: 150 });
         assert!(!is_thumb_uri("https://evilroblox.com/bust-thumbnail/image?userId=1&width=420&height=420"));
     }
 

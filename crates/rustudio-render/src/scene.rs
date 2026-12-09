@@ -1604,8 +1604,26 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
             }
             false
         });
+    // Mesh textures cover the part outright, except on characters, where
+    // transparent texels show the body Color (skin). Humanoid character body
+    // parts with default Plastic (256) also render smooth (SmoothPlastic 272)
+    // in Roblox rather than showing the 2022 Plastic stipple normal map.
+    let in_humanoid = doc.dom.get_by_ref(inst.parent()).is_some_and(|m| {
+        m.children()
+            .iter()
+            .any(|c| doc.class_of(*c).is_some_and(|k| k == "Humanoid"))
+    });
+    let character_part = rustudio_core::assets::clothing_role(&inst.name).is_some()
+        || (inst.name == "Head" && in_humanoid)
+        || (class == "MeshPart"
+            && inst
+                .children()
+                .iter()
+                .any(|c| doc.class_of(*c).is_some_and(|k| k == "FaceControls")));
     let material_id =
-        if special_mesh_smooth_plastic && !matches!(raw_material_id, 288 | 1568 | 1584) {
+        if (special_mesh_smooth_plastic && !matches!(raw_material_id, 288 | 1568 | 1584))
+            || (character_part && in_humanoid && raw_material_id == 256)
+        {
             272
         } else {
             raw_material_id
@@ -1667,20 +1685,6 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
             _ => 0.0,
         }
     };
-    // Mesh textures cover the part outright, except on characters, where
-    // transparent texels show the body Color (skin).
-    let character_part = rustudio_core::assets::clothing_role(&inst.name).is_some()
-        || (inst.name == "Head"
-            && doc.dom.get_by_ref(inst.parent()).is_some_and(|m| {
-                m.children()
-                    .iter()
-                    .any(|c| doc.class_of(*c).is_some_and(|k| k == "Humanoid"))
-            }))
-        || (class == "MeshPart"
-            && inst
-                .children()
-                .iter()
-                .any(|c| doc.class_of(*c).is_some_and(|k| k == "FaceControls")));
     let mesh_kind = if character_part {
         crate::render::TexMode::Over
     } else {
@@ -1755,13 +1759,13 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
         // GeometryService unions keep the main part's CFrame: their geometry
         // sits off-centre in the Size box (mesh_bvh::union_offset).
         if let Some(a) = &mesh_asset {
-            draw_offset = rustudio_core::mesh_bvh::union_offset(&a.id) * size;
+            draw_offset = rustudio_core::mesh_bvh::union_offset_for_initial(&a.id, crate::skin::initial_size_of(doc, r), true) * size;
         }
     }
     // GeometryService's MeshParts (fragments) are off-centre the same way.
     if class == "MeshPart" {
         if let Some(a) = &mesh_asset {
-            draw_offset = rustudio_core::mesh_bvh::union_offset(&a.id) * size;
+            draw_offset = rustudio_core::mesh_bvh::union_offset_for_initial(&a.id, crate::skin::initial_size_of(doc, r), false) * size;
         }
     }
     // CharacterMesh (R6 package bodies): the model's CharacterMesh for this

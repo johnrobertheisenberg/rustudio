@@ -13,18 +13,35 @@ use crate::toolbox::api::{self as tb_api, Failure, Filters, Http, ListReq, Sourc
 #[cfg(target_arch = "wasm32")]
 use crate::toolbox::api::{self as tb_api, Failure, Filters, ListReq, Source, WebHttp};
 
-/// Fetches all places belonging to `universe_id`.
+/// Fetches all places belonging to `universe_id`, plus the universe's true
+/// `rootPlaceId` (Start Place) when `known_root` is not yet known.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn fetch_places(session: &Session, universe_id: u64) -> Result<Vec<CloudPlace>, String> {
+pub fn fetch_places(
+    session: &Session,
+    universe_id: u64,
+    known_root: Option<u64>,
+) -> Result<(Vec<CloudPlace>, Option<u64>), String> {
     let api = CloudApi { session: session.downloader(), ep: Endpoints::default() };
-    api.places(universe_id).map_err(|e| e.0)
+    let places = api.places(universe_id).map_err(|e| e.0)?;
+    let root = known_root.or_else(|| api.universe_root_place_id(universe_id).ok().flatten());
+    Ok((places, root))
 }
 
-/// Fetches all places belonging to `universe_id` (browser async).
+/// Fetches all places belonging to `universe_id` (browser async), plus the
+/// universe's true `rootPlaceId` (Start Place) when `known_root` is not yet known.
 #[cfg(target_arch = "wasm32")]
-pub async fn fetch_places_async(session: &Session, universe_id: u64) -> Result<Vec<CloudPlace>, String> {
+pub async fn fetch_places_async(
+    session: &Session,
+    universe_id: u64,
+    known_root: Option<u64>,
+) -> Result<(Vec<CloudPlace>, Option<u64>), String> {
     let api = CloudApi::new(session.downloader(), Endpoints::default(), None);
-    api.places_async(universe_id).await.map_err(|e| e.0)
+    let places = api.places_async(universe_id).await.map_err(|e| e.0)?;
+    let root = match known_root {
+        Some(id) => Some(id),
+        None => api.universe_root_place_id_async(universe_id).await.ok().flatten(),
+    };
+    Ok((places, root))
 }
 
 /// Creates a new sub-place inside `universe_id` and sets its name.

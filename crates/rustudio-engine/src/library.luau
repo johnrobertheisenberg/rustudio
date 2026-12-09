@@ -165,7 +165,7 @@ local ugs_values = {
     TouchMovementMode = Enum.TouchMovementMode.Default,
     ControlMode = Enum.ControlMode.MouseLockSwitch,
     RotationType = Enum.RotationType.MovementRelative,
-    SavedQualityLevel = Enum.SavedQualitySetting.QualityLevel10,
+    SavedQualityLevel = Enum.SavedQualitySetting.Automatic,
     GraphicsQualityLevel = 0,
     QualityResetLevel = 0,
     FramerateCap = 0,
@@ -692,11 +692,15 @@ local function load_sequence(id)
         pcall(function() owned_model:Destroy() end)
     end
     -- KeyframeSequences are converted straight into Rust `Seq` by anim_tracks.rs
-    -- and never read back from Lua; only keep curves or registered/failed entries.
+    -- and never read back from Lua; only keep curves or registered entries.
+    -- Never permanently poison `sequences[id] = false` on network/download failure
+    -- so subsequent LoadAnimation calls can retry after transient errors.
     if seq and not seq.curve and not registered[id] then
         return seq
     end
-    sequences[id] = seq
+    if seq then
+        sequences[id] = seq
+    end
     -- Roblox's Output line for a clip that didn't come (not public, not
     -- the signed-in account's, or no such asset): the track then never
     -- plays and never fires Stopped, and the game waits on it — LBG's
@@ -1117,45 +1121,9 @@ end
 -------------------------------------------------------------- InputObject
 -- One InputObject per key / button / device, reused for its Begin, Change
 -- and End like Roblox's (CameraInput keys tables by them).
--- A userdata like Roblox's (typeof gives "InputObject"; games tell their own
--- table-based inputs apart that way).
-local InputObject = {}
-function InputObject:IsModifierKeyDown(m)
-    local uis = game:GetService("UserInputService")
-    local n = typeof(m) == "EnumItem" and m.Name or tostring(m)
-    if n == "Shift" then return uis:IsKeyDown(Enum.KeyCode.LeftShift) or uis:IsKeyDown(Enum.KeyCode.RightShift) end
-    if n == "Ctrl" then return uis:IsKeyDown(Enum.KeyCode.LeftControl) or uis:IsKeyDown(Enum.KeyCode.RightControl) end
-    if n == "Alt" then return uis:IsKeyDown(Enum.KeyCode.LeftAlt) or uis:IsKeyDown(Enum.KeyCode.RightAlt) end
-    return false
-end
--- Changed / GetPropertyChangedSignal (Studio's InputObject is an Instance;
--- Rojo's buttons watch UserInputState to end their ripple): one signal per
--- object and property, fired once when the engine writes a new value.
-local IO_PROPS = { Delta = true, KeyCode = true, Position = true, UserInputState = true, UserInputType = true }
-local io_signals = setmetatable({}, { __mode = "k" })
-local function io_signal(io, key)
-    local per = io_signals[io]
-    if not per then per = {} io_signals[io] = per end
-    local s = per[key]
-    if not s then s = LuaSignal.new() per[key] = s end
-    return s
-end
-function InputObject:GetPropertyChangedSignal(prop)
-    if type(prop) ~= "string" or not IO_PROPS[prop] then
-        error(tostring(prop) .. " is not a valid property name.", 2)
-    end
-    return io_signal(self, "Changed:" .. prop)
-end
-function __rs_input_changed_signal(io) return io_signal(io, "Changed") end
-local function io_changed(io, key)
-    if type(key) ~= "string" or not IO_PROPS[key] then return end
-    local per = io_signals[io]
-    if not per then return end
-    local s = per["Changed:" .. key]
-    if s then s:Fire() end
-    s = per.Changed
-    if s then s:Fire(key) end
-end
+-- Real Instance subclass (typeof == "Instance", IsA("InputObject") and
+-- IsA("Instance"), compatible with raw Instance.__index and native
+-- Changed / GetPropertyChangedSignal).
 local input_objects = {}
 -- KeyCode 0 (Unknown) for mouse input, whatever the reflection data calls it.
 local keycode_unknown = nil
@@ -1163,15 +1131,14 @@ for _, k in Enum.KeyCode:GetEnumItems() do
     if k.Value == 0 then keycode_unknown = k break end
 end
 local function new_input_object(fields)
-    local d = {
-        KeyCode = keycode_unknown,
-        UserInputType = Enum.UserInputType.None,
-        UserInputState = Enum.UserInputState.None,
-        Position = Vector3.zero,
-        Delta = Vector3.zero,
-    }
-    for k, v in fields or {} do d[k] = v end
-    return __rs_make_input_object(d, InputObject, io_changed)
+    local io = create("InputObject")
+    io.KeyCode = keycode_unknown
+    io.UserInputType = Enum.UserInputType.None
+    io.UserInputState = Enum.UserInputState.None
+    io.Position = Vector3.zero
+    io.Delta = Vector3.zero
+    for k, v in fields or {} do io[k] = v end
+    return io
 end
 __rs_new_input_object = new_input_object
 local mouse_delta = Vector2.zero

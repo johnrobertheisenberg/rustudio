@@ -89,6 +89,18 @@ pub struct TerrainRun {
     pub water: u16,
 }
 
+/// Parsed payload of a replicator `PingItem` (`0x05`) or `PingBackItem` (`0x06`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PingData {
+    pub flags: u8,
+    pub ts: u64,
+    pub t2: u32,
+    pub u1: u32,
+    pub u2: u32,
+    pub mode: u8,
+    pub extra_float: Option<f32>,
+}
+
 /// A decoded replicator op in rustudio's own terms: what to do to the live
 /// DataModel. Instance identity is the server's referent (a wire id); the
 /// model maps it to an rbx-dom [`Ref`].
@@ -127,6 +139,8 @@ pub enum RepOp {
         name: String,
         args: Vec<PropValue>,
     },
+    /// A server `PingItem` (`0x05`) that expects a `PingBackItem` (`0x06`) reply.
+    Ping(PingData),
     /// Anything we recognise the kind of but can't decode the body of yet.
     Unhandled { kind: ItemKind },
     /// `StreamDataInfoItem` (0x14): the 64-stud streaming region the server
@@ -1328,6 +1342,63 @@ pub fn top_services(schema: &Schema, body: &[u8]) -> Result<Vec<(u64, String)>, 
     Ok(out)
 }
 
+fn parse_ping_item(c: &mut Cur, ping_extra_float: bool) -> R<PingData> {
+    let flags = c.u8()?;
+    let ts = c.u64()?;
+    let t2 = c.u32()?;
+    if flags & 0x01 != 0 {
+        c.take(24)?;
+    }
+    let u1 = c.u32()?;
+    let u2 = c.u32()?;
+    let mode = c.u8()?;
+    if mode >= 2 {
+        return Err(DecodeError::Bad(format!("ping mode {mode}")));
+    }
+    if flags & 0x04 != 0 {
+        c.u32()?;
+    }
+    let extra_float = if ping_extra_float && (flags & 0x10 != 0) {
+        Some(c.f32()?)
+    } else {
+        None
+    };
+    if flags & 0x08 != 0 && c.u8()? == 1 {
+        let len = c.u32()? as usize;
+        c.take(len)?;
+    }
+    Ok(PingData {
+        flags,
+        ts,
+        t2,
+        u1,
+        u2,
+        mode,
+        extra_float,
+    })
+}
+
+/// Decode a standalone server `PingItem` packet (`0x83, 0x05`, optionally
+/// `0xa9`-compressed) from a QUIC datagram payload so the client can reply
+/// with a `PingBackItem` (`0x83, 0x06`). Returns `None` for non-ping packets
+/// or `PingBackItem` (`0x06`).
+pub fn decode_ping_packet(frame: &[u8], ping_extra_float: bool) -> Option<PingData> {
+    let owned;
+    let pkt = match *frame.first()? {
+        packet_id::COMPRESSED => {
+            owned = decompress_packet(&frame[1..]).ok()?;
+            owned.as_slice()
+        }
+        packet_id::DATA => frame,
+        _ => return None,
+    };
+    if pkt.first() != Some(&packet_id::DATA) || pkt.get(1) != Some(&0x05) {
+        return None;
+    }
+    let mut c = Cur::new(&pkt[2..]);
+    parse_ping_item(&mut c, ping_extra_float).ok()
+}
+
 /// The stateful decoder for one replication stream (server → client).
 #[derive(Default)]
 pub struct Decoder {
@@ -1623,31 +1694,14 @@ impl Decoder {
             // [flags&4: u32], [cap51 && flags&0x10: f32],
             // [flags&8: u8 has_trace; if 1: u32 len + len bytes].
             0x05 | 0x06 => {
-                let flags = c.u8()?;
-                c.u64()?;
-                c.u32()?;
-                if flags & 0x01 != 0 {
-                    c.take(24)?;
+                let ping = parse_ping_item(c, self.ping_extra_float)?;
+                if kind == 0x05 {
+                    ops.push(RepOp::Ping(ping));
+                } else {
+                    ops.push(RepOp::Unhandled {
+                        kind: ItemKind::Ping,
+                    });
                 }
-                c.u32()?;
-                c.u32()?;
-                let mode = c.u8()?;
-                if mode >= 2 {
-                    return bad(format!("ping mode {mode}"));
-                }
-                if flags & 0x04 != 0 {
-                    c.u32()?;
-                }
-                if self.ping_extra_float && (flags & 0x10 != 0) {
-                    c.f32()?;
-                }
-                if flags & 0x08 != 0 && c.u8()? == 1 {
-                    let len = c.u32()? as usize;
-                    c.take(len)?;
-                }
-                ops.push(RepOp::Unhandled {
-                    kind: ItemKind::Ping,
-                });
             }
             // EventInvocationItem (Studio 0.748): ref, u16 global
             // event, args typed by schema, optional inline shared strings.
@@ -2810,7 +2864,18 @@ mod tests {
         b.extend_from_slice(&5u32.to_le_bytes());
         b.extend_from_slice(&[1, 2, 3, 4, 5]);
         let ops = decode_then_marker(&mut dec, b);
-        assert!(matches!(ops.as_slice(), [RepOp::Unhandled { kind: ItemKind::Ping }]));
+        assert!(matches!(
+            ops.as_slice(),
+            [RepOp::Ping(PingData {
+                flags: 0x0c,
+                ts: 0x1122_3344_5566_7788,
+                t2: 100,
+                u1: 200,
+                u2: 300,
+                mode: 1,
+                extra_float: None,
+            })]
+        ));
     }
 
     #[test]
@@ -3116,8 +3181,34 @@ mod tests {
         assert!(dec.errors.is_empty(), "{:?}", dec.errors);
         assert!(matches!(
             ops.as_slice(),
-            [RepOp::Unhandled { kind: ItemKind::Ping }]
+            [RepOp::Ping(PingData {
+                flags: 0x10,
+                ts: 0x0005_22ee,
+                t2: 0x0005_22ee,
+                u1: 0,
+                u2: 0,
+                mode: 0,
+                extra_float: Some(f),
+            })] if *f == 0.0
         ));
+        let mut ping_a9_frame = vec![packet_id::COMPRESSED];
+        ping_a9_frame.extend_from_slice(&ping_a9);
+        assert_eq!(
+            decode_ping_packet(&ping_a9_frame, true),
+            Some(PingData {
+                flags: 0x10,
+                ts: 0x0005_22ee,
+                t2: 0x0005_22ee,
+                u1: 0,
+                u2: 0,
+                mode: 0,
+                extra_float: Some(0.0),
+            })
+        );
+        assert_eq!(
+            decode_ping_packet(&ping_inner, true),
+            decode_ping_packet(&ping_a9_frame, true)
+        );
     }
 
     #[test]

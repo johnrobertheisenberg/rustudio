@@ -108,6 +108,9 @@ pub(crate) struct Npcs {
     /// Play step). None: walk it again.
     cands: Option<rustc_hash::FxHashSet<Ref>>,
     cands_pos: u64,
+    /// Reused per-frame scratch buffers for `server_pose_rigs` and `npc_pose`.
+    skip_scratch: rustc_hash::FxHashSet<Ref>,
+    pose_local_scratch: rustc_hash::FxHashMap<Ref, Xform>,
 }
 
 impl Npcs {
@@ -815,9 +818,13 @@ impl Game {
         let Some(s) = self.play.as_mut() else { return };
         s.server_joints.set_view(view);
         s.server_joints.set_lod(rustudio_physics::client_joints::Lod::Off);
-        let mut skip: rustc_hash::FxHashSet<Ref> = s.npcs.by_model.keys().copied().collect();
+        let mut skip = std::mem::take(&mut s.npcs.skip_scratch);
+        skip.clear();
+        skip.extend(s.npcs.by_model.keys().copied());
         skip.extend(s.all_player_character_models());
         s.server_joints.solve_server_rigs(&mut self.doc, &skip);
+        skip.clear();
+        s.npcs.skip_scratch = skip;
     }
 
     /// After the Animator: the colliders follow each character's animated
@@ -826,6 +833,7 @@ impl Game {
         let Some(s) = self.play.as_mut() else { return };
         let ident = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
         let key = rustudio_core::ukey!("Transform");
+        let mut local = std::mem::take(&mut s.npcs.pose_local_scratch);
         for (model, n) in s.npcs.by_model.iter_mut() {
             let body = s.physics.humanoid_body_handle(*model);
             let mut count = 0usize;
@@ -854,13 +862,15 @@ impl Game {
                     n.transforms.insert(j.motor, Xform::from_cframe(cf));
                 }
             }
-            let local: rustc_hash::FxHashMap<Ref, Xform> = n.rig.solve(ident, &n.transforms).into_iter().collect();
+            n.rig.solve_into_map(ident, &n.transforms, &mut local);
             let rest = n.rest.get_or_insert_with(|| n.rig.solve(ident, &rustc_hash::FxHashMap::default()).into_iter().collect());
             // (The rest mass once per body.)
             s.physics.set_humanoid_pose_with(*model, &local, (n.posed_on != body || body.is_none()).then_some(&*rest));
             n.posed_on = body;
             n.transforms_dirty = true;
         }
+        local.clear();
+        s.npcs.pose_local_scratch = local;
     }
 
     /// After the world steps: each character's pose in both DataModels and

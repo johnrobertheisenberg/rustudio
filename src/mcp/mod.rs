@@ -284,6 +284,13 @@ pub(crate) enum Op {
         capture_scripts: bool,
         guard: ProfileGuard,
     },
+    /// One-shot Pixel Path Inspector capture.
+    PixelInspect {
+        uv: [f32; 2],
+        include_shader_probe: bool,
+        requested: bool,
+        start_seq: u64,
+    },
 }
 
 pub(crate) struct Pending {

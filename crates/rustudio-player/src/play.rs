@@ -906,6 +906,11 @@ pub struct PlaySession {
     pub(crate) bg_3d_rendered_frame: u64,
     /// Accumulated wall time (s) since the background Server viewport last rendered 3D.
     pub(crate) bg_server_accum_s: f32,
+    /// Last `Account::avatar_revision` applied to this session's server/client worlds.
+    avatar_revision: u64,
+    /// True once the local player has moved their character (avoids mid-gameplay
+    /// respawn disruption if an avatar refresh completes late).
+    player_moved: bool,
 }
 
 /// `VehicleSeat.Throttle` / `Steer` for a ThrottleFloat / SteerFloat: the
@@ -1015,6 +1020,8 @@ impl PlaySession {
             default_full_quality: false,
             bg_3d_rendered_frame: u64::MAX,
             bg_server_accum_s: 0.0,
+            avatar_revision: 0,
+            player_moved: false,
         }
     }
 
@@ -2187,6 +2194,7 @@ impl Game {
         } else {
             Vec::new()
         };
+        rustudio_engine::runtime::domains::world::part::make_explicit_surface_joints_in_doc(&mut server_doc);
         let mut client_docs: Vec<(Document, RepMap, CoreScriptsLoad)> = Vec::with_capacity(client_count);
         for idx in 0..client_count {
             let tag = if multi_client {
@@ -2206,6 +2214,8 @@ impl Game {
             client_docs.push((cdoc, map, cs));
         }
         rustudio_core::load_trace::mark("play: client DataModel replicated");
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        rustudio_core::heap::trim();
         let saved_sel = std::mem::take(&mut edit_doc.as_mut().unwrap_or(&mut self.doc).selection);
         let saved_doc = std::mem::replace(&mut self.doc, server_doc);
         let saved_doc = edit_doc.take().unwrap_or(saved_doc);
@@ -2228,6 +2238,7 @@ impl Game {
         }
         let groups = rustudio_core::collision_groups::shared_from_place(&self.doc);
         let avatar = if multi_client { None } else { self.account.avatar().cloned() };
+        let avatar_revision = if multi_client { 0 } else { self.account.avatar_revision() };
         let configure_world = |w: &mut World| {
             w.groups = groups.clone();
             w.avatar = avatar.clone();
@@ -2338,6 +2349,7 @@ impl Game {
             client_names,
             client_user_ids,
             client_slots,
+            avatar_revision,
             ..PlaySession::new(mode, saved_doc, self.cam.clone(), saved_sel)
         });
         self.add_chat_stub();
@@ -3054,7 +3066,27 @@ impl Game {
             return;
         };
         if let Some(ps) = players {
+            // Skip players already kicked (whose PlayerRemoving already fired on kick).
+            let kicked_players: std::collections::HashSet<Ref> = self
+                .play
+                .as_ref()
+                .map(|s| {
+                    let mut set = std::collections::HashSet::new();
+                    if s.game.kicked.is_some() {
+                        set.insert(s.player);
+                    }
+                    for slot in s.client_slots.iter().flatten() {
+                        if slot.game.kicked.is_some() {
+                            set.insert(slot.player);
+                        }
+                    }
+                    set
+                })
+                .unwrap_or_default();
             for &player in &all_players {
+                if kicked_players.contains(&player) {
+                    continue;
+                }
                 self.with_side(Side::Server, |rt, _, _| {
                     rt.fire(ps, "PlayerRemoving", vec![rt.inst(player)]);
                     rt.dispatch();
@@ -3065,6 +3097,9 @@ impl Game {
                 let cplayers = self.play.as_ref().and_then(|s| s.map.s2c.get(&ps).copied());
                 let Some(cps) = cplayers else { continue };
                 for &player in &all_players {
+                    if kicked_players.contains(&player) {
+                        continue;
+                    }
                     let cplayer = self.play.as_ref().and_then(|s| s.map.s2c.get(&player).copied());
                     if let Some(cp) = cplayer {
                         self.with_side(Side::Client, |rt, _, _| {
@@ -3078,6 +3113,7 @@ impl Game {
     }
 
     pub fn stop_play(&mut self, host: &mut dyn GameHost) {
+        rustudio_engine::runtime::domains::players_chat::clear_kicks();
         #[cfg(target_arch = "wasm32")]
         crate::game_view::web_release_any_pointer_lock();
         // (a teleport ends this session to start the destination's)
@@ -6118,23 +6154,44 @@ impl Game {
         let Some(mode) = self.play.as_ref().map(|p| p.mode) else {
             return true;
         };
-        // An avatar that arrived after Play started (it wasn't waited for:
-        // CharacterAutoLoads off, or async fetch on wasm32) is stored on both
-        // worlds now and, on wasm32, respawns the temporary default body once
-        // `server_front()` swaps the server DataModel into `self.doc` below.
-        let mut newly_arrived = false;
+        // An avatar that arrived or refreshed after Play started is stored on
+        // both worlds now (tracked by `avatar_revision`, so refreshed avatars
+        // always overwrite older cached copies). Once `server_front()` swaps
+        // the server DataModel into `self.doc` below, respawn the character if
+        // updated within the first ~3s before player movement (or when the
+        // initial avatar arrives asynchronously on wasm32).
+        let mut avatar_updated = false;
+        let mut avatar_was_none = false;
+        let acct_rev = self.account.avatar_revision();
         if let (Some(look), Some(s)) = (self.account.avatar(), self.play.as_mut()) {
-            if !s.multi_client {
-                for w in [s.server.as_mut().and_then(|server| server.world.as_mut()), s.client.as_mut().and_then(|c| c.world.as_mut())].into_iter().flatten() {
-                    if w.avatar.is_none() {
-                        w.avatar = Some(look.clone());
-                        newly_arrived = true;
-                    }
+            if !s.player_moved {
+                let moved_now = !s.keys_prev.is_empty()
+                    || s.character.as_ref().is_some_and(|c| {
+                        c.last_speed > 0.5
+                            || c.jump_request
+                            || (c.velocity.x * c.velocity.x + c.velocity.z * c.velocity.z) > 0.25
+                    });
+                if moved_now {
+                    s.player_moved = true;
                 }
             }
+            if !s.multi_client && s.avatar_revision != acct_rev {
+                for w in [
+                    s.server.as_mut().and_then(|server| server.world.as_mut()),
+                    s.client.as_mut().and_then(|c| c.world.as_mut()),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if w.avatar.is_none() {
+                        avatar_was_none = true;
+                    }
+                    w.avatar = Some(look.clone());
+                }
+                s.avatar_revision = acct_rev;
+                avatar_updated = true;
+            }
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        let _ = newly_arrived;
         // Roblox steps the game by at most 1/15 s a frame: slower frames slow
         // time(), physics and animations, while waits keep wall time (World::realtime).
         let realtime = self.fixed_dt.is_none();
@@ -6188,14 +6245,20 @@ impl Game {
             }
         }
         self.server_front();
-        // Respawn into the newly arrived avatar only after `server_front()`,
-        // because `respawn()` / `spawn_character()` operate on the server
-        // DataModel (`self.doc`) and replicate to `other_doc` (client).
-        #[cfg(target_arch = "wasm32")]
-        if newly_arrived
+        // Respawn into the newly arrived or refreshed avatar only after
+        // `server_front()`, because `respawn()` / `spawn_character()` operate
+        // on the server DataModel (`self.doc`) and replicate to `other_doc`
+        // (client). On native/mobile, auto-respawn if updated within the first
+        // ~3s before the player starts moving; on wasm32, also respawn when
+        // the initial async avatar arrives.
+        let should_respawn = avatar_updated
             && self.character_auto_loads()
-            && self.play.as_ref().is_some_and(|s| s.character.is_some())
-        {
+            && self.play.as_ref().is_some_and(|s| {
+                s.character.is_some()
+                    && ((cfg!(target_arch = "wasm32") && avatar_was_none)
+                        || (!s.player_moved && s.time <= 3.0))
+            });
+        if should_respawn {
             self.respawn();
         }
         let client_count = self.play.as_ref().map_or(0, |s| s.client_count);
@@ -7580,7 +7643,10 @@ impl Game {
             self.hum_face_camera();
         }
         // Client -> Server Animator replication for this player's character.
-        if let Some((player, s_anim, c_anim)) = self.play.as_ref().filter(|s| !s.authority.server).and_then(|s| {
+        // If a classic R6 rig or gear lazily created a client-only Animator under
+        // the character's Humanoid without a server Animator, create & map the
+        // server Animator automatically so client animations replicate to server.
+        let ensure_pair = self.play.as_ref().filter(|s| !s.authority.server).and_then(|s| {
             let hum = s.character.as_ref()?.humanoid;
             let sa = self
                 .doc
@@ -7589,10 +7655,36 @@ impl Game {
                 .children()
                 .iter()
                 .copied()
-                .find(|r| self.doc.class_of(*r).is_some_and(|c| c == "Animator"))?;
-            let ca = s.map.s2c.get(&sa).copied()?;
-            Some((s.player, sa, ca))
-        }) {
+                .find(|r| self.doc.class_of(*r).is_some_and(|c| c == "Animator"));
+            if let Some(sa) = sa {
+                let ca = s.map.s2c.get(&sa).copied()?;
+                return Some((s.player, sa, ca, None));
+            }
+            let chum = s.map.s2c.get(&hum).copied()?;
+            let cd = s.other_doc.as_ref()?;
+            let ca = cd
+                .dom
+                .get_by_ref(chum)?
+                .children()
+                .iter()
+                .copied()
+                .find(|r| cd.class_of(*r).is_some_and(|c| c == "Animator"))?;
+            Some((s.player, Ref::none(), ca, Some(hum)))
+        });
+        let anim_pair = match ensure_pair {
+            Some((player, _, ca, Some(hum))) => {
+                let sa = self.doc.dom.insert(hum, InstanceBuilder::new("Animator").with_name("Animator"));
+                self.doc.mark_tree(sa);
+                if let Some(s) = self.play.as_mut() {
+                    s.map.s2c.insert(sa, ca);
+                    s.map.c2s.insert(ca, sa);
+                }
+                Some((player, sa, ca))
+            }
+            Some((player, sa, ca, None)) => Some((player, sa, ca)),
+            None => None,
+        };
+        if let Some((player, s_anim, c_anim)) = anim_pair {
             let snaps = self
                 .with_side(Side::Client, |rt, _, _| {
                     rustudio_engine::anim_replicate::collect_client_tracks(&rt.lua, c_anim)

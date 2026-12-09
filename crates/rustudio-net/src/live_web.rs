@@ -903,6 +903,7 @@ async fn run_web(
     let mut gate = EditGate::with_shared(shared_known.clone());
     let mut recent: VecDeque<(Instant, String)> = VecDeque::new();
     let mut last_ping = Instant::now();
+    let mut dgram_ping_seq: u64 = 1;
     let mut tx_buf = Vec::with_capacity(2048);
     let mut resp_buf = Vec::with_capacity(2048);
 
@@ -969,7 +970,20 @@ async fn run_web(
                     }
                 }
                 quinn_proto::Event::DatagramReceived => {
-                    while conn.datagrams().recv().is_some() {}
+                    while let Some(d) = conn.datagrams().recv() {
+                        if let Some((_lane, _seq, payload)) = rtcio::split_datagram(&d) {
+                            if let Some(ping) = crate::replicator::decode_ping_packet(payload, true) {
+                                let body = crate::writer::ping_back(&ping);
+                                let wire = rtcio::datagram(
+                                    rtcio::DATAGRAM_LANE_REP_PING,
+                                    dgram_ping_seq,
+                                    &body,
+                                );
+                                dgram_ping_seq = dgram_ping_seq.wrapping_add(1);
+                                let _ = conn.datagrams().send(wire.into(), true);
+                            }
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -1172,6 +1186,12 @@ async fn run_web(
                     }
                     if frame[0] == packet_id::NEW_SCHEMA {
                         shared_schema = decoder.schema.clone();
+                    }
+                    for op in &ops {
+                        if let RepOp::Ping(ping) = op {
+                            let body = crate::writer::ping_back(ping);
+                            enqueue_msg(&mut writers, replication, &body);
+                        }
                     }
                     sync_received_shared(&mut decoder, &shared_known);
                     reserve_seen_ids(&next_id, &ops);

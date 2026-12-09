@@ -278,13 +278,29 @@ pub fn live(r: Ref) -> Live {
 }
 
 /// What Studio restores for widget `key` (`edit_<plugin>_<id>`): Some(the
-/// saved Enabled) when a docked panel of it was saved last session.
+/// saved Enabled) when a docked panel of it was saved last session (or updated
+/// earlier in this session before switching places).
 pub fn restored(key: &str) -> Option<bool> {
+    restored_for_ui(key, rustudio_core::rustudio_settings::mobile_ui())
+}
+
+fn restored_for_ui(key: &str, mobile_ui: bool) -> Option<bool> {
+    // Mobile UI has no dock — plugin widgets render as stacked floating windows
+    // over the 3D viewport, and bundled Studio panels (`rustudio_*`) are hidden
+    // from Mobile's Plugins drawer. Never auto-restore desktop bundled Studio
+    // panels on Mobile UI (also self-heals previously poisoned widget layouts).
+    if mobile_ui && key.starts_with("edit_rustudio_") {
+        return None;
+    }
     let mut r = reg();
     if r.saved.is_none() {
         r.saved = Some(load_saved());
     }
-    r.saved.as_ref().and_then(|m| m.get(key)).filter(|s| s.docked).map(|s| s.enabled)
+    r.now
+        .get(key)
+        .or_else(|| r.saved.as_ref().and_then(|m| m.get(key)))
+        .filter(|s| s.docked)
+        .map(|s| s.enabled)
 }
 
 /// A new widget's content size before its panel is laid out: a Float's
@@ -556,10 +572,14 @@ impl PluginUi {
         self.core.core_hit_at(p).is_some()
     }
 
-    /// True when any visible 3D adornment's projected screen bounds (expanded
-    /// by `slop` points) covers screen point `p`.
+    /// True when any visible 3D adornment or `Handles` / `ArcHandles` gizmo
+    /// covers screen point `p`.
     pub fn core_adornment_at(&self, p: Pos2, slop: f32) -> bool {
-        self.core.adornment_at(p, slop)
+        let touch = slop > 12.0
+            || cfg!(any(target_os = "android", target_os = "ios"))
+            || rustudio_core::rustudio_settings::mobile_ui()
+            || rustudio_core::rustudio_settings::touch_device();
+        self.core.adornment_at(p, slop) || self.core.hit_test_handle_adorn(p, touch)
     }
 
     /// Paints deferred `CoreGui` 2D `ScreenGui` shapes after Studio's 3D
@@ -717,6 +737,7 @@ fn plugin_mouse_key_char(name: &str) -> Option<String> {
     };
     Some(ch.to_string())
 }
+
 fn key_name(k: egui::Key) -> Option<&'static str> {
     use egui::Key::*;
     Some(match k {
@@ -1168,12 +1189,9 @@ impl Editor {
                 }
             }
         }
-        #[cfg(target_arch = "wasm32")]
         if layout_changed {
             save_layout();
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        let _ = layout_changed;
         // Retry any `plugin-widget:` actions that woke a deferred plugin and
         // were waiting for its DockWidget slot to appear.
         if !self.plugin_ui.pending_widget_actions.is_empty() {
@@ -1544,24 +1562,44 @@ impl Editor {
             plugin_ui.queue.push(In::Gui(events));
         }
         let over_gui = pointer.is_some_and(|p| plugin_ui.core.core_hit_at(p).is_some());
-        let touch_slop = if cfg!(any(target_os = "android", target_os = "ios"))
+        let is_touch = cfg!(any(target_os = "android", target_os = "ios"))
             || rustudio_core::rustudio_settings::mobile_ui()
             || rustudio_core::rustudio_settings::touch_device()
-        {
-            14.0
-        } else {
-            4.0
-        };
-        let over_adorn = pointer.is_some_and(|p| plugin_ui.core.adornment_at(p, touch_slop));
+            || ctx.input(|i| {
+                i.any_touches()
+                    || i.events
+                        .iter()
+                        .any(|ev| matches!(ev, egui::Event::Touch { .. }))
+            });
+        let touch_slop = if is_touch { 14.0 } else { 4.0 };
+        let sync_handle_hit =
+            !over_gui && pointer.is_some_and(|p| plugin_ui.core.hit_test_handle_adorn(p, is_touch));
+        let over_adorn =
+            sync_handle_hit || pointer.is_some_and(|p| plugin_ui.core.adornment_at(p, touch_slop));
         let xy = plugin_ui.view.xy.unwrap_or([0.0, 0.0]);
         // The active plugin's PluginMouse (F57: not over CoreGui GUI).
         let active = self.plugins.active_plugin().is_some();
-        let (adorn_hot, adorn_handles) = {
+        let (mut adorn_hot, mut adorn_handles) = {
             let s = rustudio_engine::gui::share();
             (s.adorn_hot, s.adorn_handles)
         };
-        let mut took = gui_took || over_gui || (adorn_hot && pointer.is_some());
         let (primary_pressed, primary_down) = ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down()));
+        // On touch-down (or a fast press without a prior hover frame), Lua's
+        // `step_adorns` has not yet run for the new pointer position. Evaluate
+        // the synchronous screen-space handle hit immediately on frame 1 so
+        // `PluginMouse.Button1Down` is suppressed and `UIS.InputBegan` is
+        // deferred with `gp = true` (preventing plugins such as Eclipse
+        // Animator from drawing a selection box instead of dragging the handle).
+        if (primary_pressed || self.plugin_ui.handle_press) && sync_handle_hit {
+            adorn_hot = true;
+            adorn_handles = true;
+        } else if primary_pressed && is_touch && !over_adorn && !self.plugin_ui.handle_press {
+            // Clear stale touch-lift hover state when tapping empty viewport
+            // space so camera orbit is not falsely blocked.
+            adorn_hot = false;
+            adorn_handles = false;
+        }
+        let mut took = gui_took || over_gui || sync_handle_hit || (adorn_hot && pointer.is_some());
         let direct_plugin_control = gui_took
             || over_gui
             || over_adorn
@@ -1737,11 +1775,13 @@ impl Editor {
         ];
         // (keys typed into a widget aren't UserInputService's either — except
         // when the user is hovering/working in the 3D viewport with an active
-        // exclusive user plugin and no widget TextBox has keyboard focus)
+        // exclusive user plugin and no widget TextBox has keyboard focus, or
+        // when the Mobile/Tablet Virtual Keyboard injected keys this frame)
         let vp_exclusive = !text_box
             && self.plugins.has_exclusive_user_plugin()
             && self.plugin_ui.view.xy.is_some();
-        let in_widget = !vp_exclusive && self.plugin_ui.slots.iter().any(|s| s.focused);
+        let vk_active = !text_box && self.mobile_ui.virtual_keyboard.frame_has_virtual_keys;
+        let in_widget = !vp_exclusive && !vk_active && self.plugin_ui.slots.iter().any(|s| s.focused);
         if ctx.egui_wants_keyboard_input() && !text_box {
             // Release any modifier that went up while an egui text field had
             // focus so plugins don't see Alt/Ctrl/Shift stuck down afterward.
@@ -3091,5 +3131,43 @@ mod tests {
         );
         let out = run(&mut h, &mut doc, 4);
         assert!(out.iter().any(|l| l == "[T] after true DockWidgetPluginGui"), "{out:#?}");
+    }
+
+    #[test]
+    fn restored_prefers_in_session_state_and_skips_bundled_on_mobile() {
+        let bundled = "edit_rustudio___test_StyleEditor_StyleEditor";
+        let user = "edit_user___test_Plug_Panel";
+        {
+            let mut r = reg();
+            let saved = r.saved.get_or_insert_with(HashMap::new);
+            saved.insert(bundled.to_string(), Saved { enabled: true, docked: true });
+            saved.insert(user.to_string(), Saved { enabled: true, docked: true });
+            r.now.remove(bundled);
+            r.now.remove(user);
+        }
+        // Desktop restores both from saved state; Mobile skips desktop bundled Studio panels.
+        assert_eq!(restored_for_ui(bundled, false), Some(true));
+        assert_eq!(restored_for_ui(bundled, true), None);
+        assert_eq!(restored_for_ui(user, true), Some(true));
+
+        // Closing widgets in-session updates `r.now`; switching places must honor `r.now`
+        // rather than snapping back to stale `r.saved`.
+        {
+            let mut r = reg();
+            r.now.insert(bundled.to_string(), Saved { enabled: false, docked: true });
+            r.now.insert(user.to_string(), Saved { enabled: false, docked: true });
+        }
+        assert_eq!(restored_for_ui(bundled, false), Some(false));
+        assert_eq!(restored_for_ui(user, false), Some(false));
+        assert_eq!(restored_for_ui(user, true), Some(false));
+
+        // Clean up global registry entries used by this test.
+        let mut r = reg();
+        if let Some(saved) = r.saved.as_mut() {
+            saved.remove(bundled);
+            saved.remove(user);
+        }
+        r.now.remove(bundled);
+        r.now.remove(user);
     }
 }

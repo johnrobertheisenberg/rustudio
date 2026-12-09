@@ -1270,7 +1270,7 @@ fn build_ik_constraint(
                 limits: true,
             }
         }
-        "Rotate" | "RotateV" | "RotateP" => Class::Rotate,
+        "Rotate" | "RotateV" | "RotateP" => Class::Rotate { driven: false, target_ang_vel: 0.0, max_torque: 0.0 },
         _ => return None,
     };
 

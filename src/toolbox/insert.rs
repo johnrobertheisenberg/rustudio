@@ -291,9 +291,10 @@ pub fn aabb(dom: &WeakDom, roots: &[Ref]) -> Option<(Vec3, Vec3)> {
 
 /// Solves joint rest poses (Motor6D / AnimationConstraint / AccessoryWeld /
 /// attached accessories) for any character rig Model under `roots` that has a
-/// `HumanoidRootPart` and either a `Humanoid`/`AnimationController` or rig
-/// joints. Run before `aabb` / `move_to` / `translate` so Toolbox R15 / Bacon
-/// Hair / NPC rigs with stale or origin-piled limb CFrames snap together.
+/// rig root (`HumanoidRootPart`, `Model.PrimaryPart`, or `Torso` / `UpperTorso`
+/// / `LowerTorso`) and either a `Humanoid`/`AnimationController` or rig joints.
+/// Run before `aabb` / `move_to` / `translate` so Toolbox / imported R15 / R6 /
+/// NPC rigs with stale or origin-piled limb CFrames snap together.
 pub fn pose_rigs(dom: &mut WeakDom, roots: &[Ref]) {
     let mut models = Vec::new();
     let mut stack: Vec<Ref> = roots.to_vec();
@@ -303,12 +304,20 @@ pub fn pose_rigs(dom: &mut WeakDom, roots: &[Ref]) {
         if !rustudio_core::doc::is_a(i.class.as_str(), "Model") {
             continue;
         }
-        let has_hrp = i.children().iter().any(|c| {
+        let has_primary = matches!(
+            i.properties.get(&"PrimaryPart".into()),
+            Some(Variant::Ref(pp)) if dom.get_by_ref(*pp).is_some_and(|p| is_part(p.class.as_str()))
+        );
+        let has_root_child = i.children().iter().any(|c| {
             dom.get_by_ref(*c).is_some_and(|ch| {
-                ch.name == "HumanoidRootPart" && is_part(ch.class.as_str())
+                is_part(ch.class.as_str())
+                    && matches!(
+                        ch.name.as_str(),
+                        "HumanoidRootPart" | "Torso" | "UpperTorso" | "LowerTorso"
+                    )
             })
         });
-        if !has_hrp {
+        if !has_primary && !has_root_child {
             continue;
         }
         let has_rig = dom.descendants_of(x).any(|d| {
@@ -705,5 +714,88 @@ mod tests {
         };
         assert!((pos(head) - Vec3::new(0.0, 7.0, 0.0)).length() < 1e-4, "head={:?}", pos(head));
         assert!((pos(handle) - Vec3::new(0.0, 7.9, 0.0)).length() < 1e-4, "handle={:?}", pos(handle));
+    }
+
+    #[test]
+    fn pose_rigs_falls_back_to_primary_part_and_torso() {
+        use rbx_dom_weak::InstanceBuilder;
+        use rustudio_core::math::Xform;
+
+        let zero_cf = Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY }.to_cframe();
+        let root_cf = Xform { pos: Vec3::new(0.0, 4.0, 0.0), rot: glam::Mat3::IDENTITY }.to_cframe();
+        let c0 = Xform { pos: Vec3::new(0.0, 1.0, 0.0), rot: glam::Mat3::IDENTITY }.to_cframe();
+        let c1 = Xform { pos: Vec3::new(0.0, -0.5, 0.0), rot: glam::Mat3::IDENTITY }.to_cframe();
+
+        // Rig with Torso fallback (no HumanoidRootPart, no PrimaryPart).
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let model = dom.insert(dom.root_ref(), InstanceBuilder::new("Model").with_name("R6NoHrp"));
+        dom.insert(model, InstanceBuilder::new("Humanoid").with_name("Humanoid"));
+        let torso = dom.insert(
+            model,
+            InstanceBuilder::new("Part")
+                .with_name("Torso")
+                .with_property("Size", Vector3::new(2.0, 2.0, 1.0))
+                .with_property("CFrame", root_cf),
+        );
+        let head = dom.insert(
+            model,
+            InstanceBuilder::new("Part")
+                .with_name("Head")
+                .with_property("Size", Vector3::new(1.0, 1.0, 1.0))
+                .with_property("CFrame", zero_cf),
+        );
+        dom.insert(
+            torso,
+            InstanceBuilder::new("Motor6D")
+                .with_name("Neck")
+                .with_property("Part0", Variant::Ref(torso))
+                .with_property("Part1", Variant::Ref(head))
+                .with_property("C0", c0)
+                .with_property("C1", c1),
+        );
+        pose_rigs(&mut dom, &[model]);
+        let head_pos = match dom.get_by_ref(head).unwrap().properties.get(&"CFrame".into()) {
+            Some(Variant::CFrame(c)) => Vec3::new(c.position.x, c.position.y, c.position.z),
+            _ => panic!("missing CFrame"),
+        };
+        assert!((head_pos - Vec3::new(0.0, 5.5, 0.0)).length() < 1e-4, "head={head_pos:?}");
+
+        // Rig with PrimaryPart fallback (custom root name).
+        let mut dom2 = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let model2 = dom2.insert(dom2.root_ref(), InstanceBuilder::new("Model").with_name("CustomRig"));
+        dom2.insert(model2, InstanceBuilder::new("AnimationController").with_name("Anim"));
+        let pelvis = dom2.insert(
+            model2,
+            InstanceBuilder::new("Part")
+                .with_name("Pelvis")
+                .with_property("Size", Vector3::new(2.0, 1.0, 1.0))
+                .with_property("CFrame", root_cf),
+        );
+        dom2.get_by_ref_mut(model2)
+            .unwrap()
+            .properties
+            .insert("PrimaryPart".into(), Variant::Ref(pelvis));
+        let spine = dom2.insert(
+            model2,
+            InstanceBuilder::new("Part")
+                .with_name("Spine")
+                .with_property("Size", Vector3::new(1.5, 1.5, 1.0))
+                .with_property("CFrame", zero_cf),
+        );
+        dom2.insert(
+            pelvis,
+            InstanceBuilder::new("Motor6D")
+                .with_name("Waist")
+                .with_property("Part0", Variant::Ref(pelvis))
+                .with_property("Part1", Variant::Ref(spine))
+                .with_property("C0", c0)
+                .with_property("C1", c1),
+        );
+        pose_rigs(&mut dom2, &[model2]);
+        let spine_pos = match dom2.get_by_ref(spine).unwrap().properties.get(&"CFrame".into()) {
+            Some(Variant::CFrame(c)) => Vec3::new(c.position.x, c.position.y, c.position.z),
+            _ => panic!("missing CFrame"),
+        };
+        assert!((spine_pos - Vec3::new(0.0, 5.5, 0.0)).length() < 1e-4, "spine={spine_pos:?}");
     }
 }

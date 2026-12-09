@@ -138,6 +138,7 @@ impl Editor {
         enum Do {
             Switch(u64),
             Remove(u64),
+            RefreshAvatar,
             SignOut,
             Retry,
             BrowserSignIn,
@@ -454,6 +455,11 @@ impl Editor {
             divider(ui);
             ui.add_space(6.0);
             if signed {
+                let refreshing = a.avatar_loading();
+                let refresh_label = if refreshing { "Refreshing avatar…" } else { "Refresh Avatar" };
+                if pop_row(ui, "refresh", refresh_label, !refreshing && !a.busy()).clicked() {
+                    todo = Some(Do::RefreshAvatar);
+                }
                 if pop_row(ui, "logout", "Sign out", !a.busy()).clicked() {
                     todo = Some(Do::SignOut);
                 }
@@ -493,6 +499,7 @@ impl Editor {
                 a.confirm_remove = None;
                 a.remove_account(id);
             }
+            Some(Do::RefreshAvatar) => a.force_refresh_avatar(),
             Some(Do::SignOut) => a.sign_out(),
             Some(Do::Retry) => a.sign_in(),
             Some(Do::BrowserSignIn) => a.browser_sign_in(),

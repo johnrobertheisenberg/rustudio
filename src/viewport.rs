@@ -218,11 +218,170 @@ fn move_handle_hit(a: Pos2, b: Pos2, p: Pos2, shaft_hit_px: f32, head_hit_px: f3
     None
 }
 
-/// World-space targets stay valid across mouse movements and camera changes.
+const MARQUEE_GRID_COLS: usize = 32;
+const MARQUEE_GRID_ROWS: usize = 32;
+const MARQUEE_GRID_CELLS: usize = MARQUEE_GRID_COLS * MARQUEE_GRID_ROWS;
+
+#[derive(Clone, Copy)]
+struct MarqueeScreenPoint {
+    x: f32,
+    y: f32,
+    target: Ref,
+}
+
+/// 2D uniform screen-space grid of projected marquee targets, rebuilt only
+/// when the camera, viewport rect, or world-space target list changes.
+struct MarqueeScreenGrid {
+    key: Option<(u64, [u32; 4], [u32; 16])>,
+    rect: Rect,
+    inv_w: f32,
+    inv_h: f32,
+    /// CSR offsets into `points` (`MARQUEE_GRID_CELLS + 1` entries when built).
+    cell_offsets: Vec<u32>,
+    points: Vec<MarqueeScreenPoint>,
+    /// Points in front of the camera that projected outside `rect`.
+    offscreen: Vec<MarqueeScreenPoint>,
+    /// Scratch buffer reused across grid rebuilds.
+    build_tmp: Vec<(u16, MarqueeScreenPoint)>,
+}
+
+impl Default for MarqueeScreenGrid {
+    fn default() -> Self {
+        Self {
+            key: None,
+            rect: Rect::NOTHING,
+            inv_w: 0.0,
+            inv_h: 0.0,
+            cell_offsets: Vec::new(),
+            points: Vec::new(),
+            offscreen: Vec::new(),
+            build_tmp: Vec::new(),
+        }
+    }
+}
+
+/// World-space targets and cached 2D screen-space spatial index for box selection.
 #[derive(Default)]
 pub(crate) struct MarqueeCentres {
-    key: Option<(u64, u64, bool)>,
+    doc_id: u64,
+    journal: u64,
+    show_constraints: bool,
+    valid: bool,
+    generation: u64,
     targets: Vec<(Ref, Vec3)>,
+    grid: MarqueeScreenGrid,
+    /// Cached hash set of `marquee_base` for Shift/Ctrl-extended box selection.
+    base_set: rustc_hash::FxHashSet<Ref>,
+    /// Reusable query scratch buffer to avoid allocating a `Vec<Ref>` every move.
+    scratch: Vec<Ref>,
+    /// Last live-drag query `(area_bits, rect_bits, vp_bits, centres_gen)` to skip
+    /// redundant work when the pointer and camera haven't moved.
+    last_live_query: Option<([u32; 4], [u32; 4], [u32; 16], u64)>,
+}
+
+impl MarqueeCentres {
+    pub(crate) fn begin_drag(&mut self, base: &[Ref]) {
+        self.base_set.clear();
+        if !base.is_empty() {
+            self.base_set.reserve(base.len());
+            self.base_set.extend(base.iter().copied());
+        }
+        self.last_live_query = None;
+    }
+
+    pub(crate) fn clear_live_query(&mut self) {
+        self.last_live_query = None;
+    }
+}
+
+fn query_marquee_grid(
+    g: &MarqueeScreenGrid,
+    area: Rect,
+    base: &[Ref],
+    base_set: &rustc_hash::FxHashSet<Ref>,
+    out: &mut Vec<Ref>,
+) {
+    out.clear();
+    out.extend_from_slice(base);
+    let has_base = !base_set.is_empty();
+    let x0 = area.min.x;
+    let x1 = area.max.x;
+    let y0 = area.min.y;
+    let y1 = area.max.y;
+    if g.cell_offsets.len() == MARQUEE_GRID_CELLS + 1
+        && x1 >= g.rect.min.x
+        && x0 <= g.rect.max.x
+        && y1 >= g.rect.min.y
+        && y0 <= g.rect.max.y
+    {
+        let cx0 = (((x0 - g.rect.min.x).max(0.0) * g.inv_w) as usize).min(MARQUEE_GRID_COLS - 1);
+        let cx1 = (((x1 - g.rect.min.x).max(0.0) * g.inv_w) as usize).min(MARQUEE_GRID_COLS - 1);
+        let cy0 = (((y0 - g.rect.min.y).max(0.0) * g.inv_h) as usize).min(MARQUEE_GRID_ROWS - 1);
+        let cy1 = (((y1 - g.rect.min.y).max(0.0) * g.inv_h) as usize).min(MARQUEE_GRID_ROWS - 1);
+        for cy in cy0..=cy1 {
+            let row_base = cy * MARQUEE_GRID_COLS;
+            let y_interior = cy > cy0 && cy < cy1;
+            for cx in cx0..=cx1 {
+                let cell = row_base + cx;
+                let start = g.cell_offsets[cell] as usize;
+                let end = g.cell_offsets[cell + 1] as usize;
+                if start == end {
+                    continue;
+                }
+                let slice = &g.points[start..end];
+                if y_interior && cx > cx0 && cx < cx1 {
+                    if !has_base {
+                        out.extend(slice.iter().map(|p| p.target));
+                    } else {
+                        for p in slice {
+                            if !base_set.contains(&p.target) {
+                                out.push(p.target);
+                            }
+                        }
+                    }
+                } else if !has_base {
+                    for p in slice {
+                        if p.x >= x0 && p.x <= x1 && p.y >= y0 && p.y <= y1 {
+                            out.push(p.target);
+                        }
+                    }
+                } else {
+                    for p in slice {
+                        if p.x >= x0
+                            && p.x <= x1
+                            && p.y >= y0
+                            && p.y <= y1
+                            && !base_set.contains(&p.target)
+                        {
+                            out.push(p.target);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !g.offscreen.is_empty()
+        && (x0 < g.rect.min.x || x1 > g.rect.max.x || y0 < g.rect.min.y || y1 > g.rect.max.y)
+    {
+        if !has_base {
+            for p in &g.offscreen {
+                if p.x >= x0 && p.x <= x1 && p.y >= y0 && p.y <= y1 {
+                    out.push(p.target);
+                }
+            }
+        } else {
+            for p in &g.offscreen {
+                if p.x >= x0
+                    && p.x <= x1
+                    && p.y >= y0
+                    && p.y <= y1
+                    && !base_set.contains(&p.target)
+                {
+                    out.push(p.target);
+                }
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -854,7 +1013,7 @@ impl Editor {
         p: Pos2,
         exclude: Option<Handle>,
     ) -> Option<Handle> {
-        let touch = cfg!(target_os = "android")
+        let touch = cfg!(any(target_os = "android", target_os = "ios"))
             || rustudio_core::rustudio_settings::mobile_ui()
             || rustudio_core::rustudio_settings::touch_device();
         let hit_px = if touch {
@@ -2071,7 +2230,8 @@ impl Editor {
             && !self.mobile_chrome_hidden()
             && self.native_tool_loaded(crate::plugin_host::builtin_suite::VIEW_SELECTOR_ID)
             && self.ui.show_view_selector;
-        let driving_play = self.game.play_game_input();
+        let inspecting_pixel = rustudio_core::profiler::pixel_inspect::armed();
+        let driving_play = self.game.play_game_input() && !inspecting_pixel;
         let ctx = ui.ctx().clone();
         let vp_layer = ui.layer_id();
         let modal_open = ctx.memory(|m| m.top_modal_layer()).is_some();
@@ -2350,18 +2510,35 @@ impl Editor {
             && !driving
             && !self.mobile_ui.customize_mode
             && self.mobile_ui.virtual_cursor.enabled;
+        let vc_fs_trackpad = vc_enabled && self.mobile_ui.virtual_cursor.fullscreen_trackpad;
+        self.mobile_ui.virtual_cursor.viewport_rect = rect;
+        self.mobile_ui.virtual_cursor.viewport_layer_id = Some(ui.layer_id());
         let vc_pos = self.mobile_ui.virtual_cursor_pos;
-        let vc_in_vp = vc_enabled && rect.contains(vc_pos);
+        let vc_pill_rect = self.mobile_ui.virtual_cursor.pill_rect;
+        let vc_in_vp = vc_enabled
+            && rect.contains(vc_pos)
+            && !vc_pill_rect.contains(vc_pos)
+            && is_viewport_layer(self, vc_pos);
         let vc_lmb_pressed = vc_in_vp && self.mobile_ui.virtual_cursor.lmb_pressed;
         let vc_lmb_down = vc_in_vp && self.mobile_ui.virtual_cursor.lmb_down;
         let vc_lmb_released = vc_enabled && self.mobile_ui.virtual_cursor.lmb_released;
         let vc_lmb_clicked = vc_in_vp && self.mobile_ui.virtual_cursor.lmb_clicked;
         let vc_rmb_clicked = vc_in_vp && self.mobile_ui.virtual_cursor.rmb_clicked;
+        let vc_rmb_drag_delta = if vc_enabled {
+            self.mobile_ui.virtual_cursor.rmb_drag_delta
+        } else {
+            Vec2::ZERO
+        };
+        let vc_scroll_delta = if vc_enabled {
+            self.mobile_ui.virtual_cursor.viewport_scroll_delta
+        } else {
+            Vec2::ZERO
+        };
         let vc_moved = vc_in_vp && self.mobile_ui.virtual_cursor.moved;
-        let vc_pill_rect = self.mobile_ui.virtual_cursor.pill_rect;
         let ptr_on_vc_pill = active_ptr.is_some_and(|p| vc_pill_rect.contains(p));
         let vc_driving = vc_in_vp
-            && (vc_lmb_pressed
+            && (vc_fs_trackpad
+                || vc_lmb_pressed
                 || vc_lmb_down
                 || vc_lmb_clicked
                 || vc_rmb_clicked
@@ -2371,7 +2548,7 @@ impl Editor {
         // On touchscreens `hover_pos()` is `None` on touch-down and touch-release,
         // so fall back to `interact_pointer_pos()` and always compute gizmo handles
         // while any touch is active so tap-to-select and gizmo drags never miss.
-        let raw_pointer = if over_ui_layer {
+        let raw_pointer = if over_ui_layer || vc_fs_trackpad {
             None
         } else {
             resp.interact_pointer_pos()
@@ -2387,7 +2564,7 @@ impl Editor {
         };
         let has_touch = (!over_ui_layer && ctx.input(|i| i.any_touches() || i.pointer.any_down())) || vc_in_vp;
         let plugin_owns_viewport = self.native_plugins_own_viewport();
-        let pre_handles_computed = !immersive && !plugin_owns_viewport
+        let pre_handles_computed = !immersive && !plugin_owns_viewport && self.marquee.is_none()
             && (pointer.is_some() || has_touch || resp.drag_started_by(PointerButton::Primary));
         let handles = if pre_handles_computed {
             self.handles(rect)
@@ -2418,7 +2595,7 @@ impl Editor {
         // nor on touchscreens where fingers don't hover and dragging the camera
         // would otherwise flash hover highlights over every part under the thumb.)
         let in_play = driving;
-        let touch_ui = cfg!(target_os = "android")
+        let touch_ui = cfg!(any(target_os = "android", target_os = "ios"))
             || rustudio_core::rustudio_settings::mobile_ui()
             || rustudio_core::rustudio_settings::touch_device();
         let roblox_dragger_idle = !self.native_tool_loaded(crate::plugin_host::builtin_suite::DRAGGERS_ID)
@@ -2432,6 +2609,7 @@ impl Editor {
             && !immersive
             && !roblox_dragger_idle
             && !plugin_owns_viewport
+            && !inspecting_pixel
         {
             pointer
                 .filter(|p| self.tool == Tool::Lock || self.screen_gui_at(*p).is_none())
@@ -2482,12 +2660,22 @@ impl Editor {
         // input plugins hear (src/plugin_host/widgets_ui.rs); a press a
         // CoreGui button, a handle or an active plugin's mouse took is not
         // the selection tool's.
-        let plugin_took = if !immersive && !playing && show_gui {
+        let plugin_took = if !immersive && !playing && show_gui && !inspecting_pixel {
             let took = if vc_driving {
                 let mut vc_plugin_resp = resp.clone();
                 vc_plugin_resp.sense = Sense::click_and_drag();
                 let saved_events = ctx.input_mut(|i| {
                     let prev = i.events.clone();
+                    if vc_fs_trackpad {
+                        i.events.retain(|ev| {
+                            !matches!(
+                                ev,
+                                egui::Event::PointerMoved(_)
+                                    | egui::Event::PointerButton { .. }
+                                    | egui::Event::Touch { .. }
+                            )
+                        });
+                    }
                     i.events.push(egui::Event::PointerMoved(vc_pos));
                     i.events.push(egui::Event::Touch {
                         device_id: egui::TouchDeviceId(0),
@@ -2614,7 +2802,11 @@ impl Editor {
 
         // Playing: clicks, keys and the hotbar go to the game.
         // (a press a plugin took keeps its release and drag: not the editor's click)
-        let (raw_pressed, raw_held) = ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down()));
+        let (raw_pressed, raw_held) = if vc_fs_trackpad {
+            (false, false)
+        } else {
+            ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down()))
+        };
         let pressed = raw_pressed || vc_lmb_pressed;
         let held = raw_held || vc_lmb_down;
         if pressed {
@@ -2634,6 +2826,10 @@ impl Editor {
         if picking_ref && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.props.ref_pick = None;
         }
+        if inspecting_pixel && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            rustudio_core::profiler::pixel_inspect::set_armed(false);
+            ctx.request_repaint();
+        }
         if self.part_comments.cursor_mode
             && !ctx.egui_wants_keyboard_input()
             && !self.plugin_ui.has_text_focus()
@@ -2642,9 +2838,10 @@ impl Editor {
             self.part_comments.cursor_mode = false;
             ctx.request_repaint();
         }
+        let inspecting_pixel = rustudio_core::profiler::pixel_inspect::armed();
         let picking_ref = self.props.ref_pick.is_some();
         let comment_pick = self.part_comments.cursor_mode;
-        let modal_pick = picking_ref || comment_pick;
+        let modal_pick = picking_ref || inspecting_pixel || comment_pick;
         if !modal_pick
             && !in_game
             && self.tool == Tool::Lock
@@ -2668,7 +2865,7 @@ impl Editor {
         let has_raw_touch = ctx.input(|i| {
             i.any_touches() || i.events.iter().any(|ev| matches!(ev, egui::Event::Touch { .. }))
         });
-        let touch_look_mode = cfg!(target_os = "android")
+        let touch_look_mode = cfg!(any(target_os = "android", target_os = "ios"))
             || mobile_on
             || touch_dev
             || (desktop_fly_pad && has_raw_touch);
@@ -2682,7 +2879,7 @@ impl Editor {
                         || vc_pill_rect.contains(p)
                 }));
         let mut plugin_resp = resp.clone();
-        if plugin_on_pad || over_ui_layer {
+        if plugin_on_pad || over_ui_layer || vc_fs_trackpad {
             plugin_resp.sense = Sense::hover();
         }
 
@@ -2765,6 +2962,7 @@ impl Editor {
         };
         let mut gizmo_touch_ids_used: Vec<egui::TouchId> = Vec::new();
         if touch_look_mode
+            && !vc_fs_trackpad
             && !customizing
             && !driving
             && !over_selector
@@ -2898,9 +3096,9 @@ impl Editor {
         let mouse_primary_active = (self.drag.as_ref().is_some_and(|d| d.primary_touch.is_none())
             || self.part_drag.is_some()
             || self.marquee.is_some())
-            && (ctx.input(|i| i.pointer.primary_down()) || vc_lmb_down);
+            && ((!vc_fs_trackpad && ctx.input(|i| i.pointer.primary_down())) || vc_lmb_down);
         let vc_drag_move = vc_lmb_down && (vc_moved || self.mobile_ui.virtual_cursor.viewport_drag_active);
-        let primary_drag = (resp.dragged_by(PointerButton::Primary) || mouse_primary_active || vc_drag_move)
+        let primary_drag = ((!vc_fs_trackpad && resp.dragged_by(PointerButton::Primary)) || mouse_primary_active || vc_drag_move)
             && !customizing
             && !gui_gizmo_took
             && (!alt || self.drag.is_some() || self.part_drag.is_some() || self.marquee.is_some())
@@ -2947,7 +3145,7 @@ impl Editor {
             && self.drag.is_none()
             && self.part_drag.is_none()
             && self.marquee.is_none();
-        if (resp.drag_started_by(PointerButton::Primary) || vc_start_drag)
+        if ((!vc_fs_trackpad && resp.drag_started_by(PointerButton::Primary)) || vc_start_drag)
             && !customizing
             && !gui_gizmo_took
             && !matches!(self.tool, Tool::None | Tool::Lock)
@@ -2985,19 +3183,20 @@ impl Editor {
                     } else {
                         Vec::new()
                     };
+                    self.marquee_centres.begin_drag(&self.marquee_base);
                     if vc_start_drag {
                         self.mobile_ui.virtual_cursor.viewport_drag_active = true;
                     }
                 } else if touch_look_mode && !vc_start_drag {
-                    // On touchscreens / Mobile UI, dragging an already-selected unlocked
-                    // part free-drags it across surfaces while locking camera orbit;
-                    // dragging anywhere else rotates the camera instead of box-selecting
-                    // or accidentally dragging unselected parts (like the Baseplate).
+                    // On touchscreens / Mobile UI, only allow instant 1-finger free-drag
+                    // of a selected part in `Tool::Select`. In Move/Scale/Rotate/Transform,
+                    // gizmo handles manipulate the part while dragging anywhere off a handle
+                    // (even over the selected part body) cleanly orbits the camera.
                     let can_touch_drag_part = !self.mobile_ui.joystick_active
                         && self.mobile_ui.altitude_touch.is_none()
                         && self.mobile_ui.viewport_touches.len() <= 1
                         && self.screen_gui_at(p).is_none()
-                        && matches!(self.tool, Tool::Select | Tool::Move | Tool::Scale | Tool::Rotate | Tool::Transform)
+                        && self.tool == Tool::Select
                         && self.is_selected_draggable_at(rect, p);
                     if can_touch_drag_part && self.start_part_drag(rect, p, false) {
                         self.mobile_ui.context_popover = None;
@@ -3020,6 +3219,7 @@ impl Editor {
                 } else {
                     self.marquee = Some(p);
                     self.marquee_base = if ctrl || shift { self.game.doc.selection.clone() } else { Vec::new() };
+                    self.marquee_centres.begin_drag(&self.marquee_base);
                     if vc_start_drag {
                         self.mobile_ui.virtual_cursor.viewport_drag_active = true;
                     }
@@ -3050,7 +3250,7 @@ impl Editor {
                     // Studio highlights what the box holds while it is dragged.
                     // From 3 px of mouse travel (DragSelector.updateDrag).
                     if (p - start).length() >= mech::DRAG_SELECT_MIN_PX {
-                        self.game.doc.selection = self.marquee_pick(rect, Rect::from_two_pos(start, p));
+                        self.marquee_pick_live(rect, Rect::from_two_pos(start, p));
                     }
                 }
             }
@@ -3086,6 +3286,7 @@ impl Editor {
             }
         }
         if touch_look_mode
+            && !vc_fs_trackpad
             && !customizing
             && !driving
             && !over_selector
@@ -3100,14 +3301,16 @@ impl Editor {
         {
             let stick_zone = self.mobile_ui.joystick_zone_rect;
             let alt_zone = self.mobile_ui.altitude_zone_rect;
-            let in_pad_zone = |p: Pos2| stick_zone.contains(p) || alt_zone.contains(p) || vc_pill_rect.contains(p);
-            let vc_tids = self.mobile_ui.virtual_cursor.active_touch_ids();
+            let vk_rect = self.mobile_ui.virtual_keyboard.panel_rect;
+            let in_pad_zone = |p: Pos2| {
+                stick_zone.contains(p)
+                    || alt_zone.contains(p)
+                    || vc_pill_rect.contains(p)
+                    || vk_rect.contains(p)
+            };
             let pad_ids = [
                 self.mobile_ui.joystick_touch.map(|(id, _, _)| id),
                 self.mobile_ui.altitude_touch.map(|(id, _)| id),
-                vc_tids[0],
-                vc_tids[1],
-                vc_tids[2],
             ];
 
             // Stationary long-press (~420ms, <12dp drift from initial touch-down) opens the
@@ -3237,9 +3440,11 @@ impl Editor {
             let pad_touch_starting_now = raw_touch_events
                 .iter()
                 .any(|&(_, phase, pos)| phase == egui::TouchPhase::Start && in_pad_zone(pos));
+            let vk = &self.mobile_ui.virtual_keyboard;
+            let vc = &self.mobile_ui.virtual_cursor;
             self.mobile_ui
                 .viewport_touches
-                .retain(|(tid, _)| !pad_ids.contains(&Some(*tid)));
+                .retain(|(tid, _)| !pad_ids.contains(&Some(*tid)) && !vk.is_touch_owned(*tid) && !vc.is_touch_owned(*tid));
             if in_game
                 || self.mobile_ui.joystick_active
                 || self.mobile_ui.joystick_touch.is_some()
@@ -3252,7 +3457,11 @@ impl Editor {
                 self.mobile_ui.two_finger_tap.invalidate();
             }
             for &(id, phase, pos) in &raw_touch_events {
-                if pad_ids.contains(&Some(id)) || gizmo_touch_ids_used.contains(&id) {
+                if pad_ids.contains(&Some(id))
+                    || self.mobile_ui.virtual_cursor.is_touch_owned(id)
+                    || self.mobile_ui.virtual_keyboard.is_touch_owned(id)
+                    || gizmo_touch_ids_used.contains(&id)
+                {
                     self.mobile_ui.two_finger_tap.invalidate();
                     continue;
                 }
@@ -3291,10 +3500,7 @@ impl Editor {
                                 && !box_select_active
                                 && !self.mobile_ui.joystick_active
                                 && self.mobile_ui.altitude_touch.is_none()
-                                && matches!(
-                                    self.tool,
-                                    Tool::Select | Tool::Move | Tool::Scale | Tool::Rotate | Tool::Transform
-                                )
+                                && self.tool == Tool::Select
                                 && self.screen_gui_at(pos).is_none()
                                 && self.is_selected_draggable_at(rect, pos);
                             if self.mobile_ui.viewport_touches.len() == 1 {
@@ -3552,11 +3758,54 @@ impl Editor {
                     }
                 }
             }
-        } else if self.pinch_scale.is_some() {
-            self.finish_pinch_scale();
+        } else {
+            if self.pinch_scale.is_some() {
+                self.finish_pinch_scale();
+            }
+            if vc_fs_trackpad {
+                self.mobile_ui.look_touch = None;
+                self.mobile_ui.look_touch_origin = None;
+                self.mobile_ui.look_touch_engaged = false;
+                self.mobile_ui.long_press = None;
+                self.mobile_ui.viewport_touches.clear();
+                self.mobile_ui.two_finger_tap.cancel();
+            }
+        }
+        // Virtual Cursor right-drag (hold R + slide on Box or Full-Screen Trackpad)
+        // rotates/orbits the 3D camera, and 2-finger trackpad drag zooms the camera.
+        if vc_enabled && !customizing && !driving && !in_game && !ui_popup_open && !context_menu_open {
+            if vc_rmb_drag_delta != Vec2::ZERO {
+                self.mobile_ui.context_popover = None;
+                let prefs = crate::studio_settings::camera_prefs();
+                if self.mobile_anim_split_active() {
+                    if self.mobile_ui.split_cam_pan_default {
+                        self.game.cam.pan(vc_rmb_drag_delta.x, vc_rmb_drag_delta.y, &prefs);
+                    } else {
+                        self.game.cam.orbit(vc_rmb_drag_delta.x, vc_rmb_drag_delta.y, &prefs);
+                    }
+                } else {
+                    self.game.cam.rotate(vc_rmb_drag_delta.x, vc_rmb_drag_delta.y, &prefs);
+                }
+            }
+            if vc_scroll_delta != Vec2::ZERO {
+                let prefs = crate::studio_settings::camera_prefs();
+                if self.mobile_anim_split_active()
+                    || self.game.cam.mode == rustudio_render::camera::CameraMode::Orbit
+                {
+                    let zoom = (1.0 + vc_scroll_delta.y * 0.004).clamp(0.5, 2.0);
+                    if (zoom - 1.0).abs() > 1e-4 {
+                        self.game.cam.orbit_zoom(zoom);
+                    }
+                } else if vc_scroll_delta.y.abs() > 0.01 {
+                    let notches = vc_scroll_delta.y / 36.0;
+                    let target = if rect.contains(vc_pos) { vc_pos } else { rect.center() };
+                    let ray = self.game.cam.ray(rect, target);
+                    self.game.cam.zoom_toward(ray.dir, notches, shift, &prefs);
+                }
+            }
         }
         let mouse_drag_active = self.drag.as_ref().is_some_and(|d| d.primary_touch.is_none());
-        let primary_down = if self.mobile_ui.virtual_cursor.viewport_drag_active {
+        let primary_down = if self.mobile_ui.virtual_cursor.viewport_drag_active || vc_fs_trackpad {
             vc_lmb_down
         } else {
             ctx.input(|i| i.pointer.primary_down())
@@ -3579,6 +3828,7 @@ impl Editor {
                 }
             }
             if let Some(start) = self.marquee.take() {
+                self.marquee_centres.clear_live_query();
                 let end = if was_vc_drag {
                     Some(vc_pos)
                 } else {
@@ -3592,7 +3842,7 @@ impl Editor {
         if !vc_lmb_down {
             self.mobile_ui.virtual_cursor.viewport_drag_active = false;
         }
-        let primary_clicked = resp.clicked_by(PointerButton::Primary) || vc_lmb_clicked;
+        let primary_clicked = (!vc_fs_trackpad && resp.clicked_by(PointerButton::Primary)) || vc_lmb_clicked;
         let click_pointer = if vc_lmb_clicked {
             Some(vc_pos)
         } else if touch_look_mode {
@@ -3602,7 +3852,21 @@ impl Editor {
         } else {
             pointer
         };
-        if primary_clicked && !finished_gizmo_drag && !suppress_click_after_long_press && !customizing && !in_game && !press_taken && !brushing && picking_ref {
+        if primary_clicked && inspecting_pixel {
+            if let Some(p) = click_pointer.filter(|p| rect.contains(*p)) {
+                if rect.width() > 0.0 && rect.height() > 0.0 {
+                    let u = ((p.x - rect.min.x) / rect.width()).clamp(0.0, 1.0);
+                    let v = ((p.y - rect.min.y) / rect.height()).clamp(0.0, 1.0);
+                    rustudio_core::profiler::pixel_inspect::request_pick(
+                        rustudio_core::profiler::pixel_inspect::PixelPickRequest {
+                            uv: [u, v],
+                            include_shader_probe: rustudio_core::profiler::pixel_inspect::include_shader_probe(),
+                        },
+                    );
+                    ctx.request_repaint();
+                }
+            }
+        } else if primary_clicked && !finished_gizmo_drag && !suppress_click_after_long_press && !customizing && !in_game && !press_taken && !brushing && picking_ref {
             if let Some(p) = click_pointer {
                 let ray = self.game.cam.ray(rect, p);
                 let adorn_chosen = self
@@ -3770,7 +4034,8 @@ impl Editor {
             .and_then(|r| r.display_size())
             .filter(|_| self.game.render_state.is_some())
             .map(|size| size[0] as f32 / rect.width().max(1.0));
-        let mut gpu_outlines: Vec<rustudio_render::highlight::HighlightDraw> = Vec::new();
+        let mut gpu_sel: Option<(std::rc::Rc<Vec<Ref>>, [f32; 4], f32)> = None;
+        let mut gpu_hover: Option<([f32; 4], f32)> = None;
         let color_rgba = |c: Color32| [c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0, c.a() as f32 / 255.0];
         // Comparison captures show the scene alone (clean_view).
         // When a hosted native plugin draws its own per-part/joint selection
@@ -3783,14 +4048,7 @@ impl Editor {
                 let stroke_px = crate::studio_settings::selection_outline_px();
                 if stroke_px > 0.0 && !refs.is_empty() {
                     let col = crate::studio_settings::color("Studio", "Select Color", theme::select());
-                    gpu_outlines.push(rustudio_render::highlight::HighlightDraw {
-                        items: (*refs).clone(),
-                        fill: [0.0; 4],
-                        outline: color_rgba(col),
-                        on_top: true,
-                        outline_px: (stroke_px * px_per_pt).max(0.5),
-                        include_invisible: true,
-                    });
+                    gpu_sel = Some((refs, color_rgba(col), (stroke_px * px_per_pt).max(0.5)));
                 }
                 self.draw_primary_part_boxes(&painter, rect);
             } else {
@@ -3798,7 +4056,7 @@ impl Editor {
             }
         }
         if let Some(pick) = self.props.ref_pick.as_ref() {
-            let msg = if cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_ui() {
+            let msg = if cfg!(any(target_os = "android", target_os = "ios")) || rustudio_core::rustudio_settings::mobile_ui() {
                 format!("Pick {} for {} — tap in Explorer or Viewport", pick.expected_class, pick.prop)
             } else {
                 format!(
@@ -3831,7 +4089,7 @@ impl Editor {
                 // already-selected target (except in Lock tool, which color-codes lock state).
                 && (self.tool == Tool::Lock
                     || suppress_studio_selection
-                    || !self.game.doc.selection.contains(&h))
+                    || !self.selection_contains(h))
         }) {
             let _s = rustudio_core::bench::scope("vp_hover_outline");
             self.sync_hover_refs(h);
@@ -3851,14 +4109,7 @@ impl Editor {
             };
             if let Some(px_per_pt) = gpu_px_per_pt {
                 if stroke_px > 0.0 && !self.hover_outline_refs.1.is_empty() {
-                    gpu_outlines.push(rustudio_render::highlight::HighlightDraw {
-                        items: self.hover_outline_refs.1.clone(),
-                        fill: [0.0; 4],
-                        outline: color_rgba(stroke_color),
-                        on_top: true,
-                        outline_px: (stroke_px * px_per_pt).max(0.5),
-                        include_invisible: true,
-                    });
+                    gpu_hover = Some((color_rgba(stroke_color), (stroke_px * px_per_pt).max(0.5)));
                 }
             } else {
                 const HOVER_OUTLINE_MAX_PARTS: usize = 256;
@@ -3886,11 +4137,34 @@ impl Editor {
                 }
             }
         }
-        if !gpu_outlines.is_empty() {
+        if gpu_sel.is_some() || gpu_hover.is_some() {
+            let mut gpu_outlines: Vec<rustudio_render::highlight::HighlightDrawRef<'_>> = Vec::with_capacity(2);
+            if let Some((ref refs, outline, outline_px)) = gpu_sel {
+                gpu_outlines.push(rustudio_render::highlight::HighlightDrawRef {
+                    items: refs,
+                    fill: [0.0; 4],
+                    outline,
+                    on_top: true,
+                    outline_px,
+                    include_invisible: true,
+                });
+            }
+            if let Some((outline, outline_px)) = gpu_hover {
+                gpu_outlines.push(rustudio_render::highlight::HighlightDrawRef {
+                    items: &self.hover_outline_refs.1,
+                    fill: [0.0; 4],
+                    outline,
+                    on_top: true,
+                    outline_px,
+                    include_invisible: true,
+                });
+            }
             if let (Some(r), Some(rs)) = (self.game.renderer.as_mut(), self.game.render_state.as_ref()) {
-                r.draw_highlights(rs, &gpu_outlines);
+                r.draw_highlights_borrowed(rs, &gpu_outlines);
             }
         }
+        self.game.finish_pixel_inspect();
+        self.game.poll_pixel_inspect(&ctx);
         // A free drag hides the handles (Studio draws only the pivot then).
         let handles = if self.part_drag.is_some() || plugin_owns_viewport {
             Vec::new()
@@ -4237,6 +4511,7 @@ impl Editor {
         if !immersive && !playing && show_gui {
             self.plugin_ui.flush_core_gui(&painter);
         }
+        self.game.draw_pixel_inspect_overlay(&ctx, &painter, rect, pointer);
         // A Toolbox card dragged here: preview and drop (src/toolbox/glue.rs).
         if !driving
             && self.native_tool_loaded(crate::plugin_host::builtin_suite::TOOLBOX_ID)
@@ -4746,7 +5021,8 @@ impl Editor {
         }
     }
 
-    /// Appends wireframe BlastRadius spheres for selected `Explosion` instances.
+    /// Appends wireframe BlastRadius spheres for selected `Explosion` instances
+    /// (Studio `RBX::Explosion::render3dAdorn` `0x140bbdb20`).
     pub(crate) fn append_explosion_guide_lines(&self, lines: &mut Vec<LineVertex>) {
         use rustudio_core::doc::{f32_of, vec3_of};
         let doc = &self.game.doc;
@@ -4843,6 +5119,74 @@ impl Editor {
         }
     }
 
+    /// Keeps `self.visible_attachments` up to date with `self.game.doc`,
+    /// preserving the cache across camera-only journal marks.
+    fn sync_visible_attachments(&mut self) {
+        use rustudio_core::doc;
+        let doc = &self.game.doc;
+        let tree_key = (doc.id, doc.place_tree_revision);
+        let prop_key = (doc.id, doc.journal_end());
+        if self.visible_attachments.tree_key != Some(tree_key) {
+            let mut visible_attachments = Vec::new();
+            let mut all_attachments = Vec::new();
+            let mut bones = Vec::new();
+            let mut constraints = Vec::new();
+            let mut welds = Vec::new();
+            if let Some(ws) = doc.workspace() {
+                for inst in doc.dom.descendants_of(ws) {
+                    let r = inst.referent();
+                    let cls = inst.class.as_str();
+                    if cls == "Attachment" {
+                        all_attachments.push(r);
+                        if matches!(doc.prop(r, "Visible"), Some(Variant::Bool(true))) {
+                            visible_attachments.push(r);
+                        }
+                    } else if cls == "Bone" {
+                        bones.push(r);
+                    } else {
+                        if doc::is_a(cls, "Constraint") || cls == "NoCollisionConstraint" {
+                            constraints.push(r);
+                        }
+                        if matches!(
+                            cls,
+                            "WeldConstraint"
+                                | "Weld"
+                                | "ManualWeld"
+                                | "Snap"
+                                | "Glue"
+                                | "ManualGlue"
+                                | "Motor"
+                                | "Motor6D"
+                                | "RigidConstraint"
+                        ) {
+                            welds.push(r);
+                        }
+                    }
+                }
+            }
+            self.visible_attachments = VisibleAttachments {
+                tree_key: Some(tree_key),
+                prop_key: Some(prop_key),
+                visible_attachments,
+                all_attachments,
+                bones,
+                constraints,
+                welds,
+            };
+        } else if let Some((prev_id, prev_journal)) = self.visible_attachments.prop_key {
+            if prev_id != prop_key.0 || (prev_journal != prop_key.1 && !self.only_camera_motion_since(prev_journal)) {
+                let doc = &self.game.doc;
+                self.visible_attachments.visible_attachments.clear();
+                for &r in &self.visible_attachments.all_attachments {
+                    if matches!(doc.prop(r, "Visible"), Some(Variant::Bool(true))) {
+                        self.visible_attachments.visible_attachments.push(r);
+                    }
+                }
+            }
+            self.visible_attachments.prop_key = Some(prop_key);
+        }
+    }
+
     /// Appends 3D adornment draws for Attachments, Bones, Welds (`ShowWelds`),
     /// and Constraints (`Visible` / `ShowConstraintDetails` / selected) to
     /// `self.game.extra_adorn`, and updates `self.adorn_picks` for single-click
@@ -4860,70 +5204,12 @@ impl Editor {
             pk.expected_class == "Attachment" || doc::is_a(&pk.expected_class, "Attachment")
         });
 
+        self.sync_visible_attachments();
+        let selected_set = self.selection_set_shared();
         let (draws, picks) = {
             let doc = &self.game.doc;
-            let tree_key = (doc.id, doc.place_tree_revision);
-            let prop_key = (doc.id, doc.journal_end());
-            if self.visible_attachments.tree_key != Some(tree_key) {
-                let mut visible_attachments = Vec::new();
-                let mut all_attachments = Vec::new();
-                let mut bones = Vec::new();
-                let mut constraints = Vec::new();
-                let mut welds = Vec::new();
-                if let Some(ws) = doc.workspace() {
-                    for inst in doc.dom.descendants_of(ws) {
-                        let r = inst.referent();
-                        let cls = inst.class.as_str();
-                        if cls == "Attachment" {
-                            all_attachments.push(r);
-                            if matches!(doc.prop(r, "Visible"), Some(Variant::Bool(true))) {
-                                visible_attachments.push(r);
-                            }
-                        } else if cls == "Bone" {
-                            bones.push(r);
-                        } else {
-                            if doc::is_a(cls, "Constraint") || cls == "NoCollisionConstraint" {
-                                constraints.push(r);
-                            }
-                            if matches!(
-                                cls,
-                                "WeldConstraint"
-                                    | "Weld"
-                                    | "ManualWeld"
-                                    | "Snap"
-                                    | "Glue"
-                                    | "ManualGlue"
-                                    | "Motor"
-                                    | "Motor6D"
-                                    | "RigidConstraint"
-                            ) {
-                                welds.push(r);
-                            }
-                        }
-                    }
-                }
-                self.visible_attachments = VisibleAttachments {
-                    tree_key: Some(tree_key),
-                    prop_key: Some(prop_key),
-                    visible_attachments,
-                    all_attachments,
-                    bones,
-                    constraints,
-                    welds,
-                };
-            } else if self.visible_attachments.prop_key != Some(prop_key) {
-                self.visible_attachments.visible_attachments.clear();
-                for &r in &self.visible_attachments.all_attachments {
-                    if matches!(doc.prop(r, "Visible"), Some(Variant::Bool(true))) {
-                        self.visible_attachments.visible_attachments.push(r);
-                    }
-                }
-                self.visible_attachments.prop_key = Some(prop_key);
-            }
-
             let mut draws = Vec::new();
             let mut picks = Vec::new();
-            let selected_set: rustc_hash::FxHashSet<Ref> = doc.selection.iter().copied().collect();
 
             // 1. Attachments (non-Bone): sphere when Visible / selected / details / RefPick;
             //    yellow Axis + orange SecondaryAxis arrows when selected or ShowConstraintDetails.
@@ -4983,7 +5269,21 @@ impl Editor {
                     || show_details
                     || picking_attachment
                     || matches!(doc.prop(r, "Visible"), Some(Variant::Bool(true)))
-                    || doc.selection.iter().any(|&s| doc.is_ancestor(s, r));
+                    || (!selected_set.is_empty() && {
+                        let mut cur = doc.dom.get_by_ref(r).map(|i| i.parent());
+                        let mut anc_sel = false;
+                        while let Some(p) = cur {
+                            if p.is_none() {
+                                break;
+                            }
+                            if selected_set.contains(&p) {
+                                anc_sel = true;
+                                break;
+                            }
+                            cur = doc.dom.get_by_ref(p).map(|i| i.parent());
+                        }
+                        anc_sel
+                    });
                 if !visible {
                     continue;
                 }
@@ -5235,6 +5535,39 @@ impl Editor {
         self.select(picked);
     }
 
+    /// Live-drag box update: skips work when pointer/camera are unchanged and
+    /// reuses the scratch buffer so dragging 1 px without crossing a target
+    /// never reallocates or invalidates downstream selection caches.
+    fn marquee_pick_live(&mut self, rect: Rect, area: Rect) {
+        let _p = rustudio_core::bench::scope("marquee_pick");
+        let view_proj = self.game.cam.view_proj(rect);
+        self.ensure_marquee_grid(rect, view_proj);
+        let rect_bits = [
+            rect.min.x.to_bits(),
+            rect.min.y.to_bits(),
+            rect.max.x.to_bits(),
+            rect.max.y.to_bits(),
+        ];
+        let area_bits = [
+            area.min.x.to_bits(),
+            area.min.y.to_bits(),
+            area.max.x.to_bits(),
+            area.max.y.to_bits(),
+        ];
+        let vp_bits = view_proj.to_cols_array().map(f32::to_bits);
+        let query_key = (area_bits, rect_bits, vp_bits, self.marquee_centres.generation);
+        if !self.game.is_playing() && self.marquee_centres.last_live_query == Some(query_key) {
+            return;
+        }
+        self.marquee_centres.last_live_query = Some(query_key);
+        let mc = &mut self.marquee_centres;
+        query_marquee_grid(&mc.grid, area, &self.marquee_base, &mc.base_set, &mut mc.scratch);
+        if self.game.doc.selection != mc.scratch {
+            self.game.doc.selection.clear();
+            self.game.doc.selection.extend_from_slice(&mc.scratch);
+        }
+    }
+
     /// The box's selection, as Studio's DraggerSchemaCore.beginBoxSelect and
     /// DragSelector.updateDrag / getSelectionFrustum: every unlocked part
     /// stands for its selectable (its top Model, else itself), and a
@@ -5244,89 +5577,202 @@ impl Editor {
     /// in front of the camera). Added to the base selection (Shift / Ctrl).
     fn marquee_pick(&mut self, rect: Rect, area: Rect) -> Vec<Ref> {
         let _p = rustudio_core::bench::scope("marquee_pick");
-        let key = (self.game.doc.id, self.game.doc.journal_end(), self.show_constraint_details);
-        if self.marquee_centres.key != Some(key) || self.game.is_playing() {
-            self.marquee_centres = MarqueeCentres {
-                key: Some(key),
-                targets: self.collect_marquee_centres(),
-            };
-        }
-        let mut picked = self.marquee_base.clone();
-        let mut seen: rustc_hash::FxHashSet<_> = picked.iter().copied().collect();
         let view_proj = self.game.cam.view_proj(rect);
-        for &(target, centre) in &self.marquee_centres.targets {
+        self.ensure_marquee_grid(rect, view_proj);
+        let mc = &mut self.marquee_centres;
+        if mc.base_set.len() != self.marquee_base.len()
+            || !self.marquee_base.iter().all(|r| mc.base_set.contains(r))
+        {
+            mc.base_set.clear();
+            mc.base_set.extend(self.marquee_base.iter().copied());
+        }
+        let mut picked = Vec::new();
+        query_marquee_grid(&mc.grid, area, &self.marquee_base, &mc.base_set, &mut picked);
+        picked
+    }
+
+    /// Ensures both the world-space selectable centres and the 2D screen-space
+    /// uniform grid are current for `(rect, view_proj)`.
+    fn ensure_marquee_grid(&mut self, rect: Rect, view_proj: Mat4) {
+        let doc_id = self.game.doc.id;
+        let journal = self.game.doc.journal_end();
+        let show_constraints = self.show_constraint_details;
+        let playing = self.game.is_playing();
+        let world_valid = !playing
+            && self.marquee_centres.valid
+            && self.marquee_centres.doc_id == doc_id
+            && self.marquee_centres.show_constraints == show_constraints
+            && (self.marquee_centres.journal == journal
+                || self.only_camera_motion_since(self.marquee_centres.journal));
+        if world_valid {
+            self.marquee_centres.journal = journal;
+        } else {
+            let targets = self.collect_marquee_centres();
+            let mc = &mut self.marquee_centres;
+            mc.doc_id = doc_id;
+            mc.journal = journal;
+            mc.show_constraints = show_constraints;
+            mc.valid = true;
+            mc.generation = mc.generation.wrapping_add(1);
+            mc.targets = targets;
+            mc.grid.key = None;
+        }
+        let rect_bits = [
+            rect.min.x.to_bits(),
+            rect.min.y.to_bits(),
+            rect.max.x.to_bits(),
+            rect.max.y.to_bits(),
+        ];
+        let vp_bits = view_proj.to_cols_array().map(f32::to_bits);
+        let grid_key = (self.marquee_centres.generation, rect_bits, vp_bits);
+        if self.marquee_centres.grid.key == Some(grid_key) {
+            return;
+        }
+        let mc = &mut self.marquee_centres;
+        let g = &mut mc.grid;
+        g.key = Some(grid_key);
+        g.rect = rect;
+        let rw = rect.width().max(1.0);
+        let rh = rect.height().max(1.0);
+        let inv_w = MARQUEE_GRID_COLS as f32 / rw;
+        let inv_h = MARQUEE_GRID_ROWS as f32 / rh;
+        g.inv_w = inv_w;
+        g.inv_h = inv_h;
+        g.offscreen.clear();
+        g.build_tmp.clear();
+        g.build_tmp.reserve(mc.targets.len());
+        let mut counts = [0u32; MARQUEE_GRID_CELLS];
+        let half_w = 0.5 * rect.width();
+        let half_h = 0.5 * rect.height();
+        for &(target, centre) in &mc.targets {
             let clip = view_proj * centre.extend(1.0);
             if clip.w <= 1e-4 {
                 continue;
             }
-            let ndc = clip.truncate() / clip.w;
-            let point = egui::pos2(
-                rect.min.x + (ndc.x + 1.0) * 0.5 * rect.width(),
-                rect.min.y + (1.0 - ndc.y) * 0.5 * rect.height(),
-            );
-            if area.contains(point) && seen.insert(target) {
-                picked.push(target);
+            let inv_clip_w = 1.0 / clip.w;
+            let px = rect.min.x + (clip.x * inv_clip_w + 1.0) * half_w;
+            let py = rect.min.y + (1.0 - clip.y * inv_clip_w) * half_h;
+            let sp = MarqueeScreenPoint { x: px, y: py, target };
+            if px >= rect.min.x && px <= rect.max.x && py >= rect.min.y && py <= rect.max.y {
+                let cx = (((px - rect.min.x) * inv_w) as usize).min(MARQUEE_GRID_COLS - 1);
+                let cy = (((py - rect.min.y) * inv_h) as usize).min(MARQUEE_GRID_ROWS - 1);
+                let cell = cy * MARQUEE_GRID_COLS + cx;
+                counts[cell] += 1;
+                g.build_tmp.push((cell as u16, sp));
+            } else {
+                g.offscreen.push(sp);
             }
         }
-        picked
+        g.cell_offsets.resize(MARQUEE_GRID_CELLS + 1, 0);
+        let mut sum = 0u32;
+        for cell in 0..MARQUEE_GRID_CELLS {
+            g.cell_offsets[cell] = sum;
+            sum += counts[cell];
+        }
+        g.cell_offsets[MARQUEE_GRID_CELLS] = sum;
+        g.points.resize(sum as usize, MarqueeScreenPoint { x: 0.0, y: 0.0, target: Ref::none() });
+        let mut cursor = [0u32; MARQUEE_GRID_CELLS];
+        cursor.copy_from_slice(&g.cell_offsets[..MARQUEE_GRID_CELLS]);
+        for &(cell, sp) in &g.build_tmp {
+            let idx = cursor[cell as usize] as usize;
+            cursor[cell as usize] += 1;
+            g.points[idx] = sp;
+        }
     }
 
-    fn collect_marquee_centres(&self) -> Vec<(Ref, Vec3)> {
+    fn collect_marquee_centres(&mut self) -> Vec<(Ref, Vec3)> {
         let _p = rustudio_core::bench::scope("marquee_centres");
-        // selectable -> (centre if a part, else the box of its parts)
-        let mut order: Vec<Ref> = Vec::new();
-        let mut centres: std::collections::HashMap<Ref, Result<Vec3, (Vec3, Vec3)>> = std::collections::HashMap::new();
+        self.sync_visible_attachments();
+        let doc = &self.game.doc;
+        let dom = &doc.dom;
+        let stop = doc.default_parent();
+        let root = dom.root_ref();
+        let k_locked = rustudio_core::doc::key("Locked");
+        let k_visible = rustudio_core::doc::key("Visible");
+
+        // Memoize parent -> outermost Model below Workspace so parts sharing a
+        // Model or Folder never re-walk their ancestor chain.
+        let mut parent_model: rustc_hash::FxHashMap<Ref, Ref> = rustc_hash::FxHashMap::default();
+        let mut targets: Vec<(Ref, Vec3)> = Vec::with_capacity(self.game.scene.parts.len());
+        let mut model_bounds: rustc_hash::FxHashMap<Ref, (Vec3, Vec3)> = rustc_hash::FxHashMap::default();
+        let mut model_order: Vec<Ref> = Vec::new();
+
         for sp in &self.game.scene.parts {
-            if matches!(self.game.doc.prop(sp.r, "Locked"), Some(Variant::Bool(true))) {
+            let Some(inst) = dom.get_by_ref(sp.r) else {
+                continue;
+            };
+            if matches!(inst.properties.get(&k_locked), Some(Variant::Bool(true))) {
                 continue;
             }
-            let t = self.selection_target(sp.r);
-            if t == sp.r {
-                order.push(t);
-                centres.insert(t, Ok(sp.xf.pos));
+            let parent = inst.parent();
+            let top_model = if parent.is_none() || parent == stop || parent == root {
+                Ref::none()
+            } else if let Some(&cached) = parent_model.get(&parent) {
+                cached
+            } else {
+                let mut found = Ref::none();
+                let mut cur = parent;
+                while cur.is_some() && cur != stop && cur != root {
+                    let Some(ci) = dom.get_by_ref(cur) else { break };
+                    if ci.class == "Model" {
+                        found = cur;
+                    }
+                    cur = ci.parent();
+                }
+                parent_model.insert(parent, found);
+                found
+            };
+            if top_model.is_none() {
+                targets.push((sp.r, sp.xf.pos));
                 continue;
             }
             let m = sp.xf.rot;
             let half = (m.x_axis.abs() * sp.size.x + m.y_axis.abs() * sp.size.y + m.z_axis.abs() * sp.size.z) * 0.5;
             let (lo, hi) = (sp.xf.pos - half, sp.xf.pos + half);
-            match centres.get_mut(&t) {
-                Some(Err((a, b))) => {
+            match model_bounds.get_mut(&top_model) {
+                Some((a, b)) => {
                     *a = a.min(lo);
                     *b = b.max(hi);
                 }
-                _ => {
-                    order.push(t);
-                    centres.insert(t, Err((lo, hi)));
+                None => {
+                    model_order.push(top_model);
+                    model_bounds.insert(top_model, (lo, hi));
                 }
             }
+        }
+        targets.reserve(model_order.len());
+        for m in model_order {
+            let (lo, hi) = model_bounds[&m];
+            targets.push((m, (lo + hi) * 0.5));
         }
         // Studio's beginBoxSelect also lists visible Attachments and Bones
         // (and all Attachments/Bones while ShowConstraintDetails is on), each
-        // by its WorldPosition.
-        if let Some(ws) = self.game.doc.workspace() {
-            for inst in self.game.doc.dom.descendants_of(ws) {
-                if !rustudio_core::doc::is_a(&inst.class, "Attachment") {
-                    continue;
-                }
-                let r = inst.referent();
-                if !self.show_constraint_details
-                    && !matches!(self.game.doc.prop(r, "Visible"), Some(Variant::Bool(true)))
-                {
-                    continue;
-                }
-                if let Some(xf) = rustudio_core::attachment::world(&self.game.doc, r, true) {
-                    order.push(r);
-                    centres.insert(r, Ok(xf.pos));
-                }
+        // by its WorldPosition — read directly from the cached attachment lists
+        // instead of scanning every descendant of Workspace.
+        let att_list: &[Ref] = if self.show_constraint_details {
+            &self.visible_attachments.all_attachments
+        } else {
+            &self.visible_attachments.visible_attachments
+        };
+        for &r in att_list {
+            if let Some(xf) = rustudio_core::attachment::world(doc, r, true) {
+                targets.push((r, xf.pos));
             }
         }
-        order.into_iter().map(|target| {
-            let centre = match centres[&target] {
-                Ok(centre) => centre,
-                Err((lo, hi)) => (lo + hi) * 0.5,
-            };
-            (target, centre)
-        }).collect()
+        for &r in &self.visible_attachments.bones {
+            if !self.show_constraint_details {
+                let vis = dom
+                    .get_by_ref(r)
+                    .is_some_and(|i| matches!(i.properties.get(&k_visible), Some(Variant::Bool(true))));
+                if !vis {
+                    continue;
+                }
+            }
+            if let Some(xf) = rustudio_core::attachment::world(doc, r, true) {
+                targets.push((r, xf.pos));
+            }
+        }
+        targets
     }
 
     pub(crate) fn view_selector_rect(&self, ctx: &egui::Context, rect: Rect) -> Rect {
@@ -8586,5 +9032,260 @@ pub(crate) mod gizmo_tests {
             ed.terrain_ed.tool.is_none(),
             "closing MobileDrawer::Terrain must clear terrain_ed.tool so touch look resumes"
         );
+    }
+
+    #[test]
+    fn mobile_server_view_gets_full_editor_hud_and_fly_pad() {
+        struct SettingsGuard(Option<bool>);
+        impl Drop for SettingsGuard {
+            fn drop(&mut self) {
+                TEST_MOBILE_UI.with(|c| c.set(self.0));
+            }
+        }
+        let _guard = SettingsGuard(TEST_MOBILE_UI.with(|c| c.replace(Some(true))));
+
+        let (mut app, _r, _) = scale_test_editor(Vec3::new(4.0, 4.0, 4.0), Vec3::new(0.0, 4.0, 0.0));
+        let ed = &mut app.ed;
+        ed.mobile_ui.show_fly_pad = true;
+        ed.start.visible = false;
+
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(844.0, 390.0));
+        let ctx = egui::Context::default();
+        rustudio_engine::ti::install(&ctx);
+        let mut time = 0.0_f64;
+        let mut run_frame = |ed: &mut Editor| {
+            time += 0.016;
+            let raw = egui::RawInput {
+                screen_rect: Some(rect),
+                time: Some(time),
+                predicted_dt: 0.016,
+                focused: true,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                ed.mobile_editor_ui(ui, &ctx);
+            });
+            out.textures_delta.clear();
+        };
+
+        // Start Playtest -> joins Client and begins in Client view.
+        ed.game.start_play_joined();
+        assert!(ed.game.is_playing());
+        assert!(ed.mobile_client_playing());
+        assert!(!ed.mobile_server_editor());
+
+        ed.mobile_ui.widget_rects.clear();
+        run_frame(ed);
+        assert!(
+            !ed.mobile_ui.widget_rects.contains_key("tools"),
+            "Client view must not render the edit tools bar"
+        );
+        assert_eq!(
+            ed.mobile_ui.joystick_zone_rect,
+            Rect::NOTHING,
+            "Client view must not render the edit fly pad"
+        );
+
+        // Switch to Server view -> full mobile editor HUD + fly pad + eye toggle appear.
+        ed.show_play_side(rustudio_engine::runtime::Side::Server);
+        assert!(!ed.mobile_client_playing());
+        assert!(ed.mobile_server_editor());
+
+        ed.mobile_ui.widget_rects.clear();
+        run_frame(ed);
+        for wid in ["top_left", "tools", "play_pill", "top_right", "drawers", "view_cube"] {
+            assert!(
+                ed.mobile_ui.widget_rects.get(wid).is_some_and(|r| r.is_positive()),
+                "Server view must render full editor HUD widget `{wid}`, got {:?}",
+                ed.mobile_ui.widget_rects.get(wid)
+            );
+        }
+        assert!(
+            ed.mobile_ui.joystick_zone_rect.is_positive(),
+            "Server view must render the edit fly joystick"
+        );
+        assert!(
+            ed.mobile_ui.altitude_zone_rect.is_positive(),
+            "Server view must render the edit altitude rocker"
+        );
+        let eye_layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("mobile_hud_eye_toggle"));
+        assert!(
+            ctx.memory(|m| m.areas().visible_layer_ids().contains(&eye_layer)),
+            "Server view must render the bottom-right HUD eye toggle"
+        );
+        // Edit-only actions remain disabled while playing; live server tools stay enabled.
+        assert!(!ed.is_mobile_action_enabled(rustudio_core::mobile_layout::MobileAction::CustomizeUi));
+        assert!(!ed.is_mobile_action_enabled(rustudio_core::mobile_layout::MobileAction::DrawerAnim));
+        assert!(ed.is_mobile_action_enabled(rustudio_core::mobile_layout::MobileAction::ToolMove));
+        assert!(ed.is_mobile_action_enabled(rustudio_core::mobile_layout::MobileAction::DrawerExplorer));
+        assert!(ed.is_mobile_action_enabled(rustudio_core::mobile_layout::MobileAction::DrawerTerrain));
+
+        // Hiding HUD via eye button in Server view keeps the Stop/Switch pill reachable.
+        ed.mobile_ui.hud_hidden = true;
+        for _ in 0..25 {
+            run_frame(ed);
+        }
+        let fallback_pill = egui::LayerId::new(egui::Order::Middle, egui::Id::new("mobile_play_top_pill"));
+        assert!(
+            ctx.memory(|m| m.areas().visible_layer_ids().contains(&fallback_pill)),
+            "Server view must keep the Stop/Server-Client pill visible when HUD is hidden"
+        );
+
+        ed.stop_play();
+        assert!(!ed.game.is_playing());
+        assert!(!ed.mobile_server_editor());
+        assert!(!ed.mobile_client_playing());
+    }
+
+    #[test]
+    fn marquee_screen_grid_matches_bruteforce_across_models_attachments_and_camera_moves() {
+        use rbx_dom_weak::InstanceBuilder;
+        use rustudio_core::math::rv3;
+
+        let ctx = egui::Context::default();
+        let mut harness = crate::app::Harness::test_empty();
+        harness.no_plugins = true;
+        harness.no_addons = true;
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        let ed = &mut app.ed;
+        ed.game.doc = rustudio_core::doc::Document::new_place();
+        ed.game.scene = rustudio_render::scene::Scene::default();
+        let ws = ed.game.doc.workspace().unwrap();
+        // Create loose parts (including locked + behind camera), a multi-part Model,
+        // and visible / hidden Attachments.
+        let mut loose = Vec::new();
+        for ix in -8..=8 {
+            for iz in -8..=8 {
+                let pos = Vec3::new(ix as f32 * 4.0, 2.0, iz as f32 * 4.0);
+                let mut b = InstanceBuilder::new("Part")
+                    .with_name(format!("P_{ix}_{iz}"))
+                    .with_property("Size", Variant::Vector3(rv3(Vec3::splat(2.0))))
+                    .with_property(
+                        "CFrame",
+                        Variant::CFrame(rbx_dom_weak::types::CFrame::new(
+                            rv3(pos),
+                            rbx_dom_weak::types::Matrix3::identity(),
+                        )),
+                    );
+                if ix == 0 && iz == 0 {
+                    b = b.with_property("Locked", Variant::Bool(true));
+                }
+                loose.push(ed.game.doc.insert(ws, b));
+            }
+        }
+        let model = ed.game.doc.insert(ws, InstanceBuilder::new("Model").with_name("RigModel"));
+        for offset in [Vec3::new(-6.0, 4.0, -6.0), Vec3::new(2.0, 8.0, -2.0)] {
+            ed.game.doc.insert(
+                model,
+                InstanceBuilder::new("Part")
+                    .with_name("MP")
+                    .with_property("Size", Variant::Vector3(rv3(Vec3::splat(2.0))))
+                    .with_property(
+                        "CFrame",
+                        Variant::CFrame(rbx_dom_weak::types::CFrame::new(
+                            rv3(offset),
+                            rbx_dom_weak::types::Matrix3::identity(),
+                        )),
+                    ),
+            );
+        }
+        let host = loose[0];
+        let vis_att = ed.game.doc.insert(
+            host,
+            InstanceBuilder::new("Attachment")
+                .with_name("VisAtt")
+                .with_property("Visible", Variant::Bool(true)),
+        );
+        let hid_att = ed.game.doc.insert(
+            host,
+            InstanceBuilder::new("Attachment")
+                .with_name("HidAtt")
+                .with_property("Visible", Variant::Bool(false)),
+        );
+
+        ed.game.scene.sync(&mut ed.game.doc);
+        let rect = Rect::from_min_size(Pos2::new(100.0, 50.0), Vec2::new(800.0, 600.0));
+        ed.game.cam.pos = Vec3::new(0.0, 28.0, 48.0);
+        ed.game.cam.focus = Vec3::ZERO;
+        ed.game.cam.yaw = 0.0;
+        ed.game.cam.pitch = -0.5;
+
+        let brute_force = |ed: &Editor, rect: Rect, area: Rect, base: &[Ref]| -> rustc_hash::FxHashSet<Ref> {
+            let vp = ed.game.cam.view_proj(rect);
+            let mut out: rustc_hash::FxHashSet<Ref> = base.iter().copied().collect();
+            for &(target, centre) in &ed.marquee_centres.targets {
+                let clip = vp * centre.extend(1.0);
+                if clip.w <= 1e-4 {
+                    continue;
+                }
+                let ndc = clip.truncate() / clip.w;
+                let pt = Pos2::new(
+                    rect.min.x + (ndc.x + 1.0) * 0.5 * rect.width(),
+                    rect.min.y + (1.0 - ndc.y) * 0.5 * rect.height(),
+                );
+                if area.contains(pt) {
+                    out.insert(target);
+                }
+            }
+            out
+        };
+
+        let boxes = [
+            // Tiny box inside a single cell
+            Rect::from_min_max(Pos2::new(480.0, 320.0), Pos2::new(505.0, 345.0)),
+            // Medium box spanning interior + border cells
+            Rect::from_min_max(Pos2::new(260.0, 140.0), Pos2::new(710.0, 490.0)),
+            // Full viewport
+            rect,
+            // Extends outside viewport (tests offscreen overflow list)
+            Rect::from_min_max(Pos2::new(20.0, 10.0), Pos2::new(1050.0, 720.0)),
+        ];
+        // First without base selection
+        ed.marquee_base.clear();
+        ed.marquee_centres.begin_drag(&ed.marquee_base);
+        for area in boxes {
+            let got: rustc_hash::FxHashSet<Ref> = ed.marquee_pick(rect, area).into_iter().collect();
+            let want = brute_force(&ed, rect, area, &[]);
+            assert_eq!(got, want, "grid pick mismatch for area {area:?}");
+        }
+        // Locked center part must be absent; visible Attachment present, hidden absent.
+        let full_got: rustc_hash::FxHashSet<Ref> = ed.marquee_pick(rect, boxes[3]).into_iter().collect();
+        assert!(full_got.contains(&model), "Model must be selectable by AABB centre");
+        assert!(full_got.contains(&vis_att), "Visible Attachment must be selectable");
+        assert!(!full_got.contains(&hid_att), "Hidden Attachment must be skipped when details off");
+
+        // Camera-only journal mark must NOT rebuild world-space marquee centres.
+        let gen_before = ed.marquee_centres.generation;
+        if let Some(cam_ref) = ed.game.doc.dom.descendants_of(ws).find(|i| i.class == "Camera").map(|i| i.referent()) {
+            ed.game.doc.set_prop_live(
+                cam_ref,
+                rustudio_core::doc::key("CFrame"),
+                Variant::CFrame(rbx_dom_weak::types::CFrame::new(
+                    rv3(Vec3::new(2.0, 28.0, 48.0)),
+                    rbx_dom_weak::types::Matrix3::identity(),
+                )),
+            );
+        }
+        let _ = ed.marquee_pick(rect, boxes[1]);
+        assert_eq!(
+            ed.marquee_centres.generation, gen_before,
+            "camera-only journal marks must keep cached world-space marquee centres"
+        );
+
+        // Shift/Ctrl base extension preserves base items without duplicates.
+        ed.marquee_base = vec![model, loose[1]];
+        ed.marquee_centres.begin_drag(&ed.marquee_base);
+        let picked = ed.marquee_pick(rect, boxes[1]);
+        let unique: rustc_hash::FxHashSet<Ref> = picked.iter().copied().collect();
+        assert_eq!(picked.len(), unique.len(), "marquee_pick must not emit duplicates");
+        let want = brute_force(&ed, rect, boxes[1], &ed.marquee_base);
+        assert_eq!(unique, want);
+
+        // Live marquee update writes exact selection and skips redundant work when unchanged.
+        ed.marquee_base.clear();
+        ed.marquee_centres.begin_drag(&ed.marquee_base);
+        ed.marquee_pick_live(rect, boxes[1]);
+        let live_set: rustc_hash::FxHashSet<Ref> = ed.game.doc.selection.iter().copied().collect();
+        assert_eq!(live_set, brute_force(&ed, rect, boxes[1], &[]));
     }
 }

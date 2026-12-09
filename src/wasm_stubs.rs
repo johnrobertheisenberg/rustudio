@@ -289,7 +289,7 @@ pub mod cloud_ui {
         pub last_camera: Option<[f32; 5]>,
         pub last_selection: Option<Vec<Ref>>,
         pub last_active: Option<bool>,
-        pub last_presence: Instant,
+        pub last_presence: Option<Instant>,
         pub last_activity: Instant,
     }
 
@@ -337,6 +337,7 @@ pub mod cloud_ui {
         pub(crate) live_ended: Option<(u64, u64, u64, String)>,
         pub(crate) live_reconnected_at: Option<(u64, Instant)>,
         pub(crate) live_banner_dismissed: bool,
+        pub(crate) open_hint: Option<crate::start_page::CloudOpenHint>,
         pub(crate) tc_confirm: Option<CloudOrigin>,
         pub(crate) tc_dont_show_again: bool,
         pub(crate) tc_risk_accepted: bool,
@@ -361,6 +362,7 @@ pub mod cloud_ui {
         pub(crate) icons: HashMap<u64, egui::TextureHandle>,
         pub(crate) icons_asked: HashSet<u64>,
         pub(crate) repaint_ctx: Option<egui::Context>,
+        pub(crate) toasts: crate::publish_toast::PublishToasts,
     }
 
     impl Default for CloudUi {
@@ -398,6 +400,7 @@ pub mod cloud_ui {
                 live_ended: None,
                 live_reconnected_at: None,
                 live_banner_dismissed: false,
+                open_hint: None,
                 tc_confirm: None,
                 tc_dont_show_again: accepted,
                 tc_risk_accepted: accepted,
@@ -422,6 +425,7 @@ pub mod cloud_ui {
                 icons: HashMap::new(),
                 icons_asked: HashSet::new(),
                 repaint_ctx: None,
+                toasts: crate::publish_toast::PublishToasts::default(),
             }
         }
         pub fn busy(&self) -> bool {
@@ -820,7 +824,7 @@ impl Editor {
                     last_camera: None,
                     last_selection: None,
                     last_active: None,
-                    last_presence: now,
+                    last_presence: None,
                     last_activity: now,
                 });
             }
@@ -839,7 +843,9 @@ impl Editor {
         }
     }
 
-    pub fn begin_team_create_join(&mut self, o: rustudio_account::CloudOrigin) {
+    pub fn begin_team_create_join(&mut self, mut o: rustudio_account::CloudOrigin) {
+        o.team_create = Some(true);
+        o.local_copy = false;
         let j = self
             .cloud
             .join
@@ -928,6 +934,7 @@ impl Editor {
         self.cloud.save_error = None;
         self.cloud.confirm_copy_save = None;
         self.cloud.pending_asset_save = None;
+        self.cloud.toasts.clear_publishing();
     }
 
     pub fn open_roblox_destination(&mut self, vt: rustudio_account::VersionType) {
@@ -1032,6 +1039,20 @@ impl Editor {
                     "Commit or discard your script drafts before saving the live place".into(),
                 );
             }
+            let live_place_name = live
+                .origin
+                .as_ref()
+                .map(|o| o.name.clone())
+                .or_else(|| self.game.doc.cloud.as_ref().map(|o| o.name.clone()))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    self.game
+                        .doc
+                        .title
+                        .strip_suffix(" (Live)")
+                        .unwrap_or(&self.game.doc.title)
+                        .to_string()
+                });
             live.save_pending = Some(cloud_ui::LiveSave {
                 revision: self.game.doc.revision,
                 vt,
@@ -1040,6 +1061,9 @@ impl Editor {
             });
             if from_dialog {
                 self.cloud.upload_result = None;
+            }
+            if vt == rustudio_account::VersionType::Published && !from_dialog {
+                self.cloud.toasts.show_publishing(&live_place_name);
             }
             self.system(if vt == rustudio_account::VersionType::Published {
                 "Sent message to server to publish."
@@ -1154,8 +1178,19 @@ impl Editor {
     }
 
     fn launch_cloud_save(&mut self, job: cloud_ui::SaveJob, overwrite: bool) {
-        if job.permissions_only { self.info("Reviewing asset permissions..."); }
-        else { self.system("Saving to Roblox..."); self.game.sync_camera_to_doc(); }
+        if job.permissions_only {
+            self.info("Reviewing asset permissions...");
+        } else {
+            if job.vt == rustudio_account::VersionType::Published && !job.from_dialog {
+                let place_name = job.origin.as_ref()
+                    .map(|o| o.name.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(job.source_place_name.as_str());
+                self.cloud.toasts.show_publishing(place_name);
+            }
+            self.system("Saving to Roblox...");
+            self.game.sync_camera_to_doc();
+        }
         self.cloud.start_save(self.game.account.shared_client(), &self.game.doc, job, overwrite);
     }
 
@@ -1276,6 +1311,9 @@ impl Editor {
                     job.is_save_as,
                     still_editing,
                 ));
+                if job.vt == VersionType::Published {
+                    self.cloud.toasts.show_published(&place_name, job.universe);
+                }
                 if current {
                     let mut saved_revision = job.revision;
                     if !job.asset_remap.is_empty() && (moved || !job.is_save_as) {
@@ -1310,6 +1348,9 @@ impl Editor {
                 }
             }
             Ok(SaveOutcome::Conflict { opened, server }) => {
+                if job.vt == VersionType::Published {
+                    self.cloud.toasts.clear_publishing();
+                }
                 let error = format!(
                     "Roblox has a newer version of place {} (opened {opened}, server {server})",
                     job.place
@@ -1328,6 +1369,9 @@ impl Editor {
                 }
             }
             Err(error) => {
+                if job.vt == VersionType::Published {
+                    self.cloud.toasts.clear_publishing();
+                }
                 self.system(format_cloud_save_failed(job.vt, &place_name));
                 if job.vt == VersionType::Published {
                     self.error(format!("Error while publishing: {error}"));
@@ -1358,6 +1402,9 @@ impl Editor {
                 .to_string();
             self.system(format_cloud_save_failed(save.vt, &place_name));
             self.error(reason.clone());
+            if save.vt == rustudio_account::VersionType::Published {
+                self.cloud.toasts.clear_publishing();
+            }
             if save.from_dialog && self.cloud_upload_mode().is_some() {
                 self.cloud.upload_result = Some(Err(reason));
             } else {
@@ -1489,7 +1536,7 @@ impl Editor {
                 self.cloud.live_reconnect = None;
                 return;
             }
-            if self.game.doc.revision != rec.disconnect_revision {
+            if self.game.doc.place_revision != rec.disconnect_revision {
                 self.cloud.live_reconnect = None;
                 self.warn("Team Create auto-reconnect cancelled to preserve your local edits.");
                 return;
@@ -1539,6 +1586,12 @@ impl Editor {
                                     let source = props
                                         .iter()
                                         .find_map(|(k, v)| (k == "Source").then(|| live_source_text(v)).flatten())
+                                        .or_else(|| {
+                                            self.game.doc.prop(reference, "Source").and_then(|v| match v {
+                                                Variant::String(s) => Some(s),
+                                                _ => None,
+                                            })
+                                        })
                                         .unwrap_or_default();
                                     let guid = self.game.doc.prop(reference, "ScriptGuid").and_then(|v| {
                                         if let Variant::String(g) = v { Some(g) } else { None }
@@ -1769,6 +1822,9 @@ impl Editor {
                 LiveEvent::InitialProgress { .. } | LiveEvent::InitialModel(_) => {}
                 LiveEvent::Identity(user) => {
                     live.owner_user = Some(user);
+                    if live.document_id.is_some() {
+                        Self::sync_live_peers_from_dom(&self.game.doc.dom, &mut live);
+                    }
                     if live.last_collab_status.is_none() && live.collaborators_service.is_some() {
                         Self::send_collab_status(&mut live, 1);
                     }
@@ -2039,7 +2095,7 @@ impl Editor {
                                 if let Some(P::String(guid)) = args.first() {
                                     let editor_uid = match args.get(1) {
                                         Some(P::Int(u) | P::Int64(u)) if *u > 0 => Some(*u as u64),
-                                        Some(P::Ref(Some(pid))) => live.players.get(pid).copied(),
+                                        Some(P::Ref(Some(pid))) => live.players.get(pid).copied().filter(|&u| u > 0),
                                         _ => None,
                                     };
                                     if let Some(uid) = editor_uid {
@@ -2112,17 +2168,21 @@ impl Editor {
                                         None,
                                     ));
                                     if save.vt == rustudio_account::VersionType::Published {
+                                        let universe_id = live
+                                            .origin
+                                            .as_ref()
+                                            .map(|o| o.universe_id)
+                                            .or_else(|| {
+                                                self.game
+                                                    .doc
+                                                    .cloud
+                                                    .as_ref()
+                                                    .map(|o| o.universe_id)
+                                            })
+                                            .unwrap_or(live.universe);
+                                        self.cloud.toasts.show_published(&place_name, universe_id);
                                         if let (Some(universe_id), Some(av)) = (
-                                            live.origin
-                                                .as_ref()
-                                                .map(|o| o.universe_id)
-                                                .or_else(|| {
-                                                    self.game
-                                                        .doc
-                                                        .cloud
-                                                        .as_ref()
-                                                        .map(|o| o.universe_id)
-                                                }),
+                                            (universe_id > 0).then_some(universe_id),
                                             self.game.doc.explicit_avatar_type(),
                                         ) {
                                             let factory = self
@@ -2164,12 +2224,17 @@ impl Editor {
                                         .and_then(|r| live.model.dom_mut().get_by_ref(r))
                                         .is_some_and(|i| i.class.as_str() == "Player");
                                     if is_player {
-                                        let user = *u as u64;
+                                        let user = if *u > 0 { *u as u64 } else { 0 };
                                         live.players.insert(*id, user);
-                                        if Some(user) == live.owner_user
+                                        if user > 0
+                                            && Some(user) == live.owner_user
                                             && live.own_player.is_none_or(|prev| *id > prev)
                                         {
                                             live.own_player = Some(*id);
+                                            live.last_camera = None;
+                                            live.last_selection = None;
+                                            live.last_active = None;
+                                            live.last_presence = None;
                                         }
                                     }
                                 }
@@ -2183,34 +2248,47 @@ impl Editor {
                         } = &op
                         {
                             if class == "Player" {
-                                if let Some(user) = props.iter().find_map(|(k, v)| {
-                                    if k == "UserId" {
-                                        match v {
-                                            rustudio_net::replicator::PropValue::Int(u)
-                                            | rustudio_net::replicator::PropValue::Int64(u) => {
-                                                Some(*u as u64)
+                                let user = props
+                                    .iter()
+                                    .find_map(|(k, v)| {
+                                        if k == "UserId" {
+                                            match v {
+                                                rustudio_net::replicator::PropValue::Int(u)
+                                                | rustudio_net::replicator::PropValue::Int64(u)
+                                                    if *u > 0 =>
+                                                {
+                                                    Some(*u as u64)
+                                                }
+                                                _ => None,
                                             }
-                                            _ => None,
+                                        } else {
+                                            None
                                         }
-                                    } else {
-                                        None
-                                    }
-                                }) {
-                                    live.players.insert(*id, user);
-                                    if Some(user) == live.owner_user
-                                        && live.own_player.is_none_or(|prev| *id > prev)
-                                    {
-                                        live.own_player = Some(*id);
-                                    }
+                                    })
+                                    .unwrap_or(0);
+                                live.players.insert(*id, user);
+                                if user > 0
+                                    && Some(user) == live.owner_user
+                                    && live.own_player.is_none_or(|prev| *id > prev)
+                                {
+                                    live.own_player = Some(*id);
+                                    live.last_camera = None;
+                                    live.last_selection = None;
+                                    live.last_active = None;
+                                    live.last_presence = None;
                                 }
                             }
                         }
                         let source_id = match &op {
-                            rustudio_net::replicator::RepOp::NewInstance { id, props, .. } => {
+                            rustudio_net::replicator::RepOp::NewInstance { id, class, props, .. } => {
                                 let source = props
                                     .iter()
                                     .find_map(|(k, v)| (k == "Source").then(|| live_source_text(v)).flatten());
-                                if let Some(source) = source {
+                                let is_script = matches!(
+                                    class.as_str(),
+                                    "Script" | "LocalScript" | "ModuleScript"
+                                );
+                                if source.is_some() || is_script {
                                     let guid = props.iter().find_map(|(k, v)| {
                                         if k == "ScriptGuid" {
                                             if let rustudio_net::replicator::PropValue::String(g) = v {
@@ -2222,7 +2300,7 @@ impl Editor {
                                             None
                                         }
                                     });
-                                    if let Err(err) = live.drafts.register(*id, guid, source) {
+                                    if let Err(err) = live.drafts.register(*id, guid, source.unwrap_or_default()) {
                                         self.warn(err);
                                     }
                                     Some(*id)
@@ -2529,7 +2607,7 @@ impl Editor {
                             place: live.place,
                             origin: live.origin.clone(),
                             doc_id: self.game.doc.id,
-                            disconnect_revision: self.game.doc.revision,
+                            disconnect_revision: self.game.doc.place_revision,
                             attempt: 0,
                             next_at: rustudio_core::time::Instant::now()
                                 + auto_reconnect_backoff(0),
@@ -2571,7 +2649,9 @@ impl Editor {
             live.last_activity = rustudio_core::time::Instant::now();
         }
         if live.document_id.is_some()
-            && live.last_presence.elapsed() >= rustudio_core::time::Duration::from_millis(200)
+            && live
+                .last_presence
+                .is_none_or(|t| t.elapsed() >= rustudio_core::time::Duration::from_millis(200))
         {
             let camera = [
                 self.game.cam.pos.x,
@@ -2599,7 +2679,7 @@ impl Editor {
                 }
             }
             if let Some(player) = live.own_player {
-                if live.last_selection.as_ref() != Some(&self.game.doc.selection) {
+                if self.marquee.is_none() && live.last_selection.as_ref() != Some(&self.game.doc.selection) {
                     let refs = self
                         .game
                         .doc
@@ -2637,8 +2717,8 @@ impl Editor {
                 {
                     live.last_active = Some(active);
                 }
+                live.last_presence = Some(rustudio_core::time::Instant::now());
             }
-            live.last_presence = rustudio_core::time::Instant::now();
         }
 
         if live.document_id.is_some() {
@@ -2686,7 +2766,7 @@ impl Editor {
             .play_saved_doc()
             .filter(|d| d.id == rec.doc_id)
             .unwrap_or(&self.game.doc);
-        if edit_doc.revision != rec.disconnect_revision {
+        if edit_doc.place_revision != rec.disconnect_revision {
             self.cloud.live_reconnect = None;
             self.warn("Team Create auto-reconnect paused to keep your local edits.");
             return;
@@ -2721,6 +2801,14 @@ impl Editor {
         ctx.request_repaint_after(std::time::Duration::from_millis(16));
     }
 
+    fn cframe_from_variant(v: &Variant) -> Option<rbx_types::CFrame> {
+        match v {
+            Variant::CFrame(cf) => Some(*cf),
+            Variant::OptionalCFrame(Some(cf)) => Some(*cf),
+            _ => None,
+        }
+    }
+
     /// Rebuild `live.collaborators`, `live.players`, and `live.own_player` strictly
     /// from live children of `CollaboratorsService` and `Players` (ignoring any dead
     /// instances destroyed or reparented to root on disconnect).
@@ -2731,6 +2819,7 @@ impl Editor {
         live.collaborators.clear();
         live.players.clear();
         live.own_player = None;
+        let mut owner_name: Option<String> = None;
         for &top in dom.root().children() {
             let Some(svc) = dom.get_by_ref(top) else {
                 continue;
@@ -2738,8 +2827,27 @@ impl Editor {
             match svc.class.as_str() {
                 "CollaboratorsService" => {
                     for &c in svc.children() {
-                        if dom.get_by_ref(c).is_some_and(|i| i.class.as_str() == "Collaborator") {
+                        let Some(inst) = dom.get_by_ref(c) else {
+                            continue;
+                        };
+                        if inst.class.as_str() == "Collaborator" {
                             live.collaborators.insert(c);
+                            if live.owner_user.is_some() {
+                                let uid = inst.properties.get(&"UserId".into()).and_then(|v| match v {
+                                    Variant::Int64(id) if *id > 0 => Some(*id as u64),
+                                    Variant::Int32(id) if *id > 0 => Some(*id as u64),
+                                    _ => None,
+                                });
+                                if uid == live.owner_user {
+                                    let uname = match inst.properties.get(&"Username".into()) {
+                                        Some(Variant::String(s)) if !s.is_empty() => s.as_str(),
+                                        _ => inst.name.as_str(),
+                                    };
+                                    if !uname.is_empty() {
+                                        owner_name = Some(uname.to_string());
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -2751,24 +2859,46 @@ impl Editor {
                         if inst.class.as_str() != "Player" {
                             continue;
                         }
-                        if let (Some(sid), Some(user)) = (
-                            live.model.server_id(p),
-                            inst.properties.get(&"UserId".into()).and_then(|v| match v {
+                        let Some(sid) = live.model.server_id(p) else {
+                            continue;
+                        };
+                        let user = inst
+                            .properties
+                            .get(&"UserId".into())
+                            .and_then(|v| match v {
                                 Variant::Int64(id) if *id > 0 => Some(*id as u64),
                                 Variant::Int32(id) if *id > 0 => Some(*id as u64),
                                 _ => None,
-                            }),
-                        ) {
-                            live.players.insert(sid, user);
-                            if Some(user) == live.owner_user
-                                && live.own_player.is_none_or(|prev| sid > prev)
-                            {
-                                live.own_player = Some(sid);
-                            }
+                            })
+                            .unwrap_or(0);
+                        live.players.insert(sid, user);
+                        if user > 0
+                            && Some(user) == live.owner_user
+                            && live.own_player.is_none_or(|prev| sid > prev)
+                        {
+                            live.own_player = Some(sid);
                         }
                     }
                 }
                 _ => {}
+            }
+        }
+        if live.own_player.is_none() {
+            if let Some(ref uname) = owner_name {
+                for (&sid, &puid) in &live.players {
+                    if puid != 0 {
+                        continue;
+                    }
+                    if live
+                        .model
+                        .reference(sid)
+                        .and_then(|r| dom.get_by_ref(r))
+                        .is_some_and(|p| p.name.eq_ignore_ascii_case(uname))
+                        && live.own_player.is_none_or(|prev| sid > prev)
+                    {
+                        live.own_player = Some(sid);
+                    }
+                }
             }
         }
         live.selections.retain(|pid, _| live.players.contains_key(pid));
@@ -2776,6 +2906,7 @@ impl Editor {
             live.last_camera = None;
             live.last_selection = None;
             live.last_active = None;
+            live.last_presence = None;
         }
         if live.players.len() != prev_players
             || live.collaborators.len() != prev_collabs
@@ -2826,19 +2957,22 @@ impl Editor {
             let Some(p) = live.model.reference(pid).and_then(|r| dom.get_by_ref(r)) else {
                 continue;
             };
+            let uid_exact = uid.is_some_and(|u| u > 0 && puid == u);
+            let name_match = !name.is_empty() && p.name.eq_ignore_ascii_case(name);
             let matched = match uid {
-                Some(u) if u > 0 => puid == u,
-                _ => !name.is_empty() && p.name.eq_ignore_ascii_case(name),
+                Some(u) if u > 0 => uid_exact || (puid == 0 && name_match),
+                _ => name_match,
             };
             if !matched {
                 continue;
             }
-            let has_cam = matches!(
-                p.properties.get(&"CloudEditCameraCoordinateFrame".into()),
-                Some(Variant::CFrame(_))
-            );
+            let has_cam = p
+                .properties
+                .get(&"CloudEditCameraCoordinateFrame".into())
+                .and_then(Self::cframe_from_variant)
+                .is_some();
             let has_sel = live.selections.get(&pid).is_some_and(|s| !s.is_empty());
-            let score = (u8::from(has_cam) * 2) + u8::from(has_sel);
+            let score = (u8::from(uid_exact) * 4) + (u8::from(has_cam) * 2) + u8::from(has_sel);
             let key = (score, pid);
             if best.is_none_or(|(bkey, _, _)| key > bkey) {
                 best = Some((key, pid, p));
@@ -2895,7 +3029,11 @@ impl Editor {
             .iter()
             .filter_map(|&r| {
                 let inst = self.game.doc.dom.get_by_ref(r)?;
-                let has_cf = matches!(inst.properties.get(&"CFrame".into()), Some(Variant::CFrame(_)));
+                let has_cf = inst
+                    .properties
+                    .get(&"CFrame".into())
+                    .and_then(Self::cframe_from_variant)
+                    .is_some();
                 let has_col = matches!(
                     inst.properties.get(&"CollaboratorColor3".into()),
                     Some(Variant::Color3(_))
@@ -2961,13 +3099,15 @@ impl Editor {
                 continue;
             }
             let cframe = player_inst
-                .and_then(|p| match p.properties.get(&"CloudEditCameraCoordinateFrame".into()) {
-                    Some(Variant::CFrame(cf)) => Some(*cf),
-                    _ => None,
+                .and_then(|p| {
+                    p.properties
+                        .get(&"CloudEditCameraCoordinateFrame".into())
+                        .and_then(Self::cframe_from_variant)
                 })
-                .or_else(|| match inst.properties.get(&"CFrame".into()) {
-                    Some(Variant::CFrame(cf)) => Some(*cf),
-                    _ => None,
+                .or_else(|| {
+                    inst.properties
+                        .get(&"CFrame".into())
+                        .and_then(Self::cframe_from_variant)
                 });
             let Some(frame) = cframe else { continue };
             let xf = rustudio_core::math::Xform::from_cframe(&frame);
@@ -2981,7 +3121,10 @@ impl Editor {
         // Fallback: also render any active remote Player that didn't match a
         // Collaborator instance (e.g. before Collaborator replicates).
         for (&pid, &uid) in &live.players {
-            if Some(uid) == live.owner_user || seen_players.contains(&pid) || seen_users.contains(&uid) {
+            if Some(pid) == live.own_player
+                || (uid > 0 && (Some(uid) == live.owner_user || seen_users.contains(&uid)))
+                || seen_players.contains(&pid)
+            {
                 continue;
             }
             let Some(player_inst) = live
@@ -3007,12 +3150,14 @@ impl Editor {
             ) {
                 continue;
             }
-            let Some(Variant::CFrame(frame)) =
-                player_inst.properties.get(&"CloudEditCameraCoordinateFrame".into())
+            let Some(frame) = player_inst
+                .properties
+                .get(&"CloudEditCameraCoordinateFrame".into())
+                .and_then(Self::cframe_from_variant)
             else {
                 continue;
             };
-            let xf = rustudio_core::math::Xform::from_cframe(frame);
+            let xf = rustudio_core::math::Xform::from_cframe(&frame);
             let dist_sq = (xf.pos - self.game.cam.pos).length_squared();
             entries.push((dist_sq, xf, color, player_inst.name.clone()));
         }
@@ -3061,7 +3206,11 @@ impl Editor {
             .iter()
             .filter_map(|&r| {
                 let inst = self.game.doc.dom.get_by_ref(r)?;
-                let has_cf = matches!(inst.properties.get(&"CFrame".into()), Some(Variant::CFrame(_)));
+                let has_cf = inst
+                    .properties
+                    .get(&"CFrame".into())
+                    .and_then(Self::cframe_from_variant)
+                    .is_some();
                 let has_col = matches!(
                     inst.properties.get(&"CollaboratorColor3".into()),
                     Some(Variant::Color3(_))
@@ -3075,6 +3224,7 @@ impl Editor {
             .collect();
         best_collabs.sort_by(|a, b| b.0.cmp(&a.0));
         let mut seen_users: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        let mut seen_players: std::collections::HashSet<u64> = std::collections::HashSet::new();
         let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut out = Vec::new();
         for (_, r) in best_collabs {
@@ -3099,18 +3249,23 @@ impl Editor {
             }
             let user_id = user_opt.unwrap_or(0);
             let is_self = user_opt.is_some() && user_opt == live.owner_user;
-            let player_inst =
-                Self::live_player_for(&self.game.doc.dom, live, user_opt, &collab_name)
-                    .map(|(_, p)| p);
+            let matched_player =
+                Self::live_player_for(&self.game.doc.dom, live, user_opt, &collab_name);
+            if let Some((pid, _)) = matched_player {
+                seen_players.insert(pid);
+            }
+            let player_inst = matched_player.map(|(_, p)| p);
             let name = player_inst.map(|p| p.name.clone()).unwrap_or(collab_name);
             let cframe = player_inst
-                .and_then(|p| match p.properties.get(&"CloudEditCameraCoordinateFrame".into()) {
-                    Some(Variant::CFrame(v)) => Some(*v),
-                    _ => None,
+                .and_then(|p| {
+                    p.properties
+                        .get(&"CloudEditCameraCoordinateFrame".into())
+                        .and_then(Self::cframe_from_variant)
                 })
-                .or_else(|| match inst.properties.get(&"CFrame".into()) {
-                    Some(Variant::CFrame(v)) => Some(*v),
-                    _ => None,
+                .or_else(|| {
+                    inst.properties
+                        .get(&"CFrame".into())
+                        .and_then(Self::cframe_from_variant)
                 });
             let idle = matches!(inst.properties.get(&"IsIdle".into()), Some(Variant::Bool(true)));
             let script_guid = match inst.properties.get(&"CurDocGUID".into()) {
@@ -3133,7 +3288,10 @@ impl Editor {
             });
         }
         for (&pid, &uid) in &live.players {
-            if !seen_users.insert(uid) {
+            if seen_players.contains(&pid) {
+                continue;
+            }
+            if uid > 0 && !seen_users.insert(uid) {
                 continue;
             }
             let Some(p) = live
@@ -3143,11 +3301,14 @@ impl Editor {
             else {
                 continue;
             };
-            let is_self = Some(uid) == live.owner_user;
-            let cframe = match p.properties.get(&"CloudEditCameraCoordinateFrame".into()) {
-                Some(Variant::CFrame(v)) => Some(*v),
-                _ => None,
-            };
+            if uid == 0 && !seen_names.insert(p.name.to_ascii_lowercase()) {
+                continue;
+            }
+            let is_self = Some(pid) == live.own_player || (uid > 0 && Some(uid) == live.owner_user);
+            let cframe = p
+                .properties
+                .get(&"CloudEditCameraCoordinateFrame".into())
+                .and_then(Self::cframe_from_variant);
             let idle = matches!(
                 p.properties.get(&"CloudEditPlayerActive".into()),
                 Some(Variant::Bool(false))
@@ -3859,6 +4020,7 @@ impl Editor {
         self.join_modal(ctx);
         self.game_settings_window(ctx);
         self.live_connection_banner_ui(ctx);
+        self.cloud.toasts.ui(ctx);
     }
 
     fn live_connection_banner_ui(&mut self, ctx: &egui::Context) {
@@ -4037,6 +4199,16 @@ impl Editor {
             .map(|l| (l.universe, l.place))
     }
 
+    pub fn live_team_create_root_place_id(&self) -> Option<u64> {
+        self.cloud
+            .live
+            .as_ref()
+            .filter(|l| self.matches_live_doc(l.document_id))
+            .and_then(|l| l.origin.as_ref())
+            .map(|o| o.root_place_id)
+            .filter(|&id| id > 0)
+    }
+
     pub fn live_status_ui(&mut self, ui: &mut egui::Ui) {
         let Some(live) = self
             .cloud
@@ -4153,10 +4325,24 @@ impl Editor {
     }
 
     pub fn open_cloud(&mut self, place_id: u64, ver: Option<u64>, copy: bool) {
+        self.open_cloud_with_hint(place_id, ver, copy, None);
+    }
+
+    pub(crate) fn open_cloud_with_hint(
+        &mut self,
+        place_id: u64,
+        ver: Option<u64>,
+        copy: bool,
+        hint: Option<crate::start_page::CloudOpenHint>,
+    ) {
+        self.cloud.open_hint = hint;
+        rustudio_account::session::set_place_context(place_id);
         self.request(crate::app::PendingAction::OpenCloud(place_id, ver, copy));
     }
 
     pub fn perform_open_cloud(&mut self, place_id: u64, ver: Option<u64>, copy: bool) {
+        rustudio_account::session::set_place_context(place_id);
+        let hint = self.cloud.open_hint.take().filter(|h| h.place_id == place_id);
         self.cloud.open_error = None;
         let session = self
             .game
@@ -4179,22 +4365,85 @@ impl Editor {
         wasm_bindgen_futures::spawn_local(async move {
             use std::sync::atomic::Ordering;
             let api = rustudio_account::CloudApi::new(session, ep, None);
-            if !copy && ver.is_none() {
-                let origin = api.place_origin_async(place_id, 0).await;
-                if cancel.load(Ordering::Acquire) {
-                    let _ = tx.send(cloud_ui::CloudOpenMsg::Done);
-                    return;
+
+            let apply_hint = |origin: &mut rustudio_account::CloudOrigin,
+                              h: &crate::start_page::CloudOpenHint| {
+                if origin.team_create.is_none() {
+                    origin.team_create = h.team_create;
                 }
-                if origin.team_create == Some(true) && origin.universe_id != 0 {
-                    let _ = tx.send(cloud_ui::CloudOpenMsg::TeamCreateFound(origin));
-                    let _ = tx.send(cloud_ui::CloudOpenMsg::Done);
-                    return;
+                if origin.experience.is_empty() && !h.name.is_empty() {
+                    origin.experience = h.name.clone();
                 }
+                if (origin.name.is_empty() || origin.name == format!("Place {place_id}"))
+                    && !h.name.is_empty()
+                {
+                    origin.name = h.name.clone();
+                }
+            };
+
+            let resolved = match api.resolve_place_origin_async(place_id, 0).await {
+                Ok(mut origin) => {
+                    if let Some(h) = hint.as_ref() {
+                        apply_hint(&mut origin, h);
+                    }
+                    Ok(origin)
+                }
+                Err(err) => {
+                    if let Some(h) = hint.as_ref().filter(|h| h.universe_id != 0) {
+                        let mut origin = api
+                            .origin_for_universe_async(place_id, h.universe_id, 0)
+                            .await
+                            .unwrap_or_else(|_| rustudio_account::CloudOrigin {
+                                universe_id: h.universe_id,
+                                place_id,
+                                version: 0,
+                                name: if h.name.is_empty() {
+                                    format!("Place {place_id}")
+                                } else {
+                                    h.name.clone()
+                                },
+                                experience: h.name.clone(),
+                                root_place_id: place_id,
+                                creator_id: 0,
+                                creator_type: rustudio_account::CreatorKind::User,
+                                creator_name: String::new(),
+                                team_create: h.team_create,
+                                local_copy: false,
+                            });
+                        apply_hint(&mut origin, h);
+                        Ok(origin)
+                    } else {
+                        Err(err)
+                    }
+                }
+            };
+
+            if cancel.load(Ordering::Acquire) {
+                let _ = tx.send(cloud_ui::CloudOpenMsg::Done);
+                return;
             }
+
+            let mut origin = match resolved {
+                Ok(o) => o,
+                Err(e) => {
+                    let _ = tx.send(cloud_ui::CloudOpenMsg::Failed(format!(
+                        "Could not open place {place_id}: {e}"
+                    )));
+                    let _ = tx.send(cloud_ui::CloudOpenMsg::Done);
+                    return;
+                }
+            };
+
+            if !copy && ver.is_none() && origin.team_create == Some(true) && origin.universe_id != 0 {
+                let _ = tx.send(cloud_ui::CloudOpenMsg::TeamCreateFound(origin));
+                let _ = tx.send(cloud_ui::CloudOpenMsg::Done);
+                return;
+            }
+
             match api.download_place_async(place_id, ver).await {
                 Ok((bytes, version)) => {
                     if !cancel.load(Ordering::Acquire) {
-                        let mut origin = api.place_origin_async(place_id, version).await;
+                        origin.version = version;
                         origin.local_copy = copy;
                         let _ = tx.send(cloud_ui::CloudOpenMsg::Opened { origin, bytes });
                     }

@@ -65,7 +65,8 @@ pub fn run(
     // frame and winit already holds RedrawRequested until the compositor's
     // wl_surface.frame callback (the exact display refresh). A second timer on
     // top of wl_surface.frame drifts past vblank and drops frames to half rate.
-    let pace_refresh = !is_wayland(&event_loop)
+    let wayland = is_wayland(&event_loop);
+    let pace_refresh = !wayland
         && !cfg!(any(target_os = "ios", target_os = "android"))
         && options.wgpu_options.surface.present_mode == eframe::egui_wgpu::wgpu::PresentMode::Mailbox;
     let app_handle = RefCell::new(None);
@@ -88,6 +89,7 @@ pub fn run(
         root_window: None,
         wheel_received: None,
         last_wheel: None,
+        wayland,
         pace_refresh,
         refresh_mhz: None,
         pace_next: None,
@@ -112,6 +114,9 @@ struct NativeLoop<'a> {
     root_window: Option<WindowId>,
     wheel_received: Option<Instant>,
     last_wheel: Option<Instant>,
+    /// True on Wayland, where `wl_surface.frame` already paces redraws to the
+    /// display's refresh rate.
+    wayland: bool,
     /// Mailbox presentation on platforms without compositor frame callbacks
     /// (X11, Windows, macOS): an Unlimited frame limit means the display's
     /// refresh rate, as Studio's own frame cap does, so the GPU never runs
@@ -205,10 +210,12 @@ impl ApplicationHandler<UserEvent> for NativeLoop<'_> {
                 if let Ok(mut app) = app.try_borrow_mut() {
                     app.ed.app_suspended = true;
                     app.ed.app_suspended_at = Some(rustudio_core::time::Instant::now());
+                    app.ed.autosave_on_suspend();
                 }
             }
         }
         rustudio_core::rustudio_settings::flush();
+        crate::plugin_host::widgets_ui::on_exit();
         #[cfg(target_os = "android")]
         {
             if let Some(app) = self.app_handle.borrow().as_ref().and_then(Weak::upgrade) {
@@ -427,7 +434,8 @@ impl NativeLoop<'_> {
     fn pace_period(&mut self, event_loop: &ActiveEventLoop) -> Option<Duration> {
         let cap_mhz = rustudio_core::rustudio_settings::fps_limit().map_or(0, |f| (f * 1000.0).round() as u32);
         let mhz = if cap_mhz > 0 {
-            cap_mhz
+            let refresh = if self.wayland { self.refresh_mhz(event_loop) } else { 0 };
+            effective_cap_mhz(self.wayland, cap_mhz, refresh)?
         } else if self.pace_refresh && eframe::egui_wgpu::winit::root_surface_uses_mailbox() {
             self.refresh_mhz(event_loop)
         } else {
@@ -463,6 +471,17 @@ fn is_wayland(event_loop: &EventLoop<UserEvent>) -> bool {
         let _ = event_loop;
         false
     }
+}
+
+/// On Wayland, `wl_surface.frame` already paces frames to the display's refresh
+/// rate; an explicit FPS cap at or above the refresh rate (within 1 Hz, e.g.
+/// 144 FPS on a 143.912 Hz panel) skips the redundant software timer so it
+/// cannot beat against vblank and halve the frame rate.
+fn effective_cap_mhz(wayland: bool, cap_mhz: u32, refresh_mhz: u32) -> Option<u32> {
+    if wayland && refresh_mhz > 0 && cap_mhz.saturating_add(1_000) >= refresh_mhz {
+        return None;
+    }
+    Some(cap_mhz)
 }
 
 /// The redraw cap for mailbox presentation on non-Wayland platforms: the
@@ -502,6 +521,15 @@ fn with_plugin_deadline(flow: ControlFlow, deadline: Instant) -> ControlFlow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wayland_skips_software_timer_when_fps_cap_matches_refresh() {
+        assert_eq!(effective_cap_mhz(true, 144_000, 143_912), None);
+        assert_eq!(effective_cap_mhz(true, 144_000, 144_001), None);
+        assert_eq!(effective_cap_mhz(true, 240_000, 143_912), None);
+        assert_eq!(effective_cap_mhz(true, 60_000, 143_912), Some(60_000));
+        assert_eq!(effective_cap_mhz(false, 144_000, 143_912), Some(144_000));
+    }
 
     #[test]
     fn mailbox_redraws_are_capped_at_the_fastest_display() {

@@ -156,6 +156,35 @@ impl StartPage {
         self.mobile_revealed.clear();
         self.gen += 1;
     }
+
+    /// Recovers known experience metadata (`universe_id`, `team_create`, `name`)
+    /// from already-loaded Start Page lists when a card or mobile tab triggers
+    /// `Do::Cloud(place_id, ..)`.
+    fn find_experience_hint(&self, place_id: u64) -> Option<CloudOpenHint> {
+        for paged in self.lists.values() {
+            if let Some(Ok(exps)) = &paged.list {
+                if let Some(e) = exps.iter().find(|e| e.root_place_id == Some(place_id)) {
+                    return Some(CloudOpenHint {
+                        place_id,
+                        universe_id: e.id,
+                        team_create: e.team_create,
+                        name: e.name.clone(),
+                    });
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Known cloud metadata from a Start Page card so opening a place never loses
+/// its `universe_id` or `team_create` flag on a transient metadata lookup glitch.
+#[derive(Debug, Clone)]
+pub(crate) struct CloudOpenHint {
+    pub place_id: u64,
+    pub universe_id: u64,
+    pub team_create: Option<bool>,
+    pub name: String,
 }
 
 impl Default for StartPage {
@@ -224,6 +253,7 @@ pub(super) enum Do {
     OpenFile(Option<PathBuf>),
     OpenFolder,
     Cloud(u64, bool),
+    CloudHint(CloudOpenHint, bool),
     Forget(u64),
     ForgetFile(PathBuf),
     Refresh,
@@ -994,7 +1024,23 @@ impl Editor {
                 }
                 Do::Cloud(p, copy) => {
                     self.start.url_error = None;
-                    self.open_cloud(p, None, copy);
+                    let hint = self.start.find_experience_hint(p).or_else(|| {
+                        self.cloud.cache.recent().into_iter().find_map(|r| {
+                            let o = r.origin;
+                            (o.place_id == p && o.universe_id != 0).then(|| CloudOpenHint {
+                                place_id: p,
+                                universe_id: o.universe_id,
+                                team_create: o.team_create,
+                                name: if o.name.is_empty() { o.experience } else { o.name },
+                            })
+                        })
+                    });
+                    self.open_cloud_with_hint(p, None, copy, hint);
+                }
+                Do::CloudHint(hint, copy) => {
+                    self.start.url_error = None;
+                    let p = hint.place_id;
+                    self.open_cloud_with_hint(p, None, copy, Some(hint));
                 }
                 Do::Forget(p) => {
                     let _ = self.cloud.cache.forget(p);
@@ -1492,20 +1538,48 @@ impl Editor {
                         o.place_id,
                         o.universe_id
                     ));
+                    let recent_hint = |place_id: u64| {
+                        (o.universe_id != 0).then(|| CloudOpenHint {
+                            place_id,
+                            universe_id: o.universe_id,
+                            team_create: o.team_create,
+                            name: if place_id == o.place_id && !o.name.is_empty() {
+                                o.name.clone()
+                            } else {
+                                o.experience.clone()
+                            },
+                        })
+                    };
                     if r.clicked() {
-                        todo.push(Do::Cloud(o.place_id, false));
+                        if let Some(h) = recent_hint(o.place_id) {
+                            todo.push(Do::CloudHint(h, false));
+                        } else {
+                            todo.push(Do::Cloud(o.place_id, false));
+                        }
                     }
                     r.context_menu(|ui| {
                         if ui.button("Open").clicked() {
-                            todo.push(Do::Cloud(o.place_id, false));
+                            if let Some(h) = recent_hint(o.place_id) {
+                                todo.push(Do::CloudHint(h, false));
+                            } else {
+                                todo.push(Do::Cloud(o.place_id, false));
+                            }
                             ui.close();
                         }
                         if is_sub_place && ui.button("Open start place").clicked() {
-                            todo.push(Do::Cloud(o.root_place_id, false));
+                            if let Some(h) = recent_hint(o.root_place_id) {
+                                todo.push(Do::CloudHint(h, false));
+                            } else {
+                                todo.push(Do::Cloud(o.root_place_id, false));
+                            }
                             ui.close();
                         }
                         if ui.button("Open a local copy").clicked() {
-                            todo.push(Do::Cloud(o.place_id, true));
+                            if let Some(h) = recent_hint(o.place_id) {
+                                todo.push(Do::CloudHint(h, true));
+                            } else {
+                                todo.push(Do::Cloud(o.place_id, true));
+                            }
                             ui.close();
                         }
                         if ui.button("Copy place ID").clicked() {
@@ -2131,17 +2205,41 @@ impl Editor {
             let r = r.on_hover_text(format!("{}\nby {} · universe {}", e.name, creator(e), e.id));
             if r.clicked() {
                 if let Some(p) = e.root_place_id {
-                    todo.push(Do::Cloud(p, false));
+                    todo.push(Do::CloudHint(
+                        CloudOpenHint {
+                            place_id: p,
+                            universe_id: e.id,
+                            team_create: e.team_create,
+                            name: e.name.clone(),
+                        },
+                        false,
+                    ));
                 }
             }
             r.context_menu(|ui| {
                 if let Some(p) = e.root_place_id {
                     if ui.button("Open").clicked() {
-                        todo.push(Do::Cloud(p, false));
+                        todo.push(Do::CloudHint(
+                            CloudOpenHint {
+                                place_id: p,
+                                universe_id: e.id,
+                                team_create: e.team_create,
+                                name: e.name.clone(),
+                            },
+                            false,
+                        ));
                         ui.close();
                     }
                     if ui.button("Open a local copy").clicked() {
-                        todo.push(Do::Cloud(p, true));
+                        todo.push(Do::CloudHint(
+                            CloudOpenHint {
+                                place_id: p,
+                                universe_id: e.id,
+                                team_create: e.team_create,
+                                name: e.name.clone(),
+                            },
+                            true,
+                        ));
                         ui.close();
                     }
                     if ui.button("Copy start place ID").clicked() {

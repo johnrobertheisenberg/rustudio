@@ -491,13 +491,347 @@ fn enable_server_authority(doc: &mut Document, module: Ref) {
 /// the names inserted.
 pub fn insert_player_scripts(doc: &mut Document) -> Result<Vec<&'static str>, String> {
     let Some(root_dir) = studio_dir() else {
-        let mut added = insert_own_loader(doc);
         if crate::authority::mode(doc) == crate::authority::Mode::Server {
+            let mut added = insert_own_loader(doc);
             added.extend(insert_server_authority_fallback(doc));
+            return Ok(added);
         }
-        return Ok(added);
+        return Ok(insert_fallback_player_scripts(doc));
     };
     insert_player_scripts_from(doc, &root_dir)
+}
+
+/// Minimal built-in fallback `PlayerModule` used when Roblox Studio content is
+/// unavailable (offline, mobile first launch while Studio content downloads).
+/// Exposes `:GetControls()` (`:Enable()/:Disable()/:GetMoveVector()`) and
+/// `:GetCameras()`, drives `Humanoid:Move()` from keyboard + touch thumbstick/jump,
+/// and provides a basic follow camera while `CameraType == Custom`.
+const FALLBACK_PLAYER_MODULE: &str = r#"-- rustudio built-in fallback PlayerModule when Studio content is unavailable.
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+
+local player = Players.LocalPlayer
+local controlsEnabled = true
+local moveVector = Vector3.zero
+local touchX, touchY = 0, 0
+local touchJump = false
+local thumbTouch = nil
+local touchGui = nil
+
+local function getHumanoid()
+	local ch = player and player.Character
+	return ch and ch:FindFirstChildOfClass("Humanoid") or nil
+end
+
+local Controls = {}
+function Controls:GetMoveVector()
+	if not controlsEnabled then
+		return Vector3.zero
+	end
+	return moveVector
+end
+function Controls:IsEnabled()
+	return controlsEnabled
+end
+function Controls:Enable(enablePlayerControls)
+	if enablePlayerControls == false then
+		self:Disable()
+		return
+	end
+	controlsEnabled = true
+	if touchGui then
+		touchGui.Enabled = true
+	end
+end
+function Controls:Disable()
+	if controlsEnabled then
+		controlsEnabled = false
+		moveVector = Vector3.zero
+		touchX, touchY = 0, 0
+		touchJump = false
+		thumbTouch = nil
+		local hum = getHumanoid()
+		if hum then
+			hum:Move(Vector3.zero, false)
+		end
+	end
+	if touchGui then
+		touchGui.Enabled = false
+	end
+end
+function Controls:GetActiveController()
+	return self
+end
+function Controls:GetClickToMoveController()
+	return self
+end
+
+local Cameras = {}
+function Cameras:GetActiveCameraController()
+	return self
+end
+function Cameras:GetActiveTransparencyController()
+	return nil
+end
+
+local PlayerModule = {}
+function PlayerModule.new()
+	return setmetatable({ controls = Controls, cameras = Cameras }, { __index = PlayerModule })
+end
+function PlayerModule:GetControls()
+	return self.controls
+end
+function PlayerModule:GetCameras()
+	return self.cameras
+end
+function PlayerModule:GetClickToMoveController()
+	return self.controls
+end
+
+if player then
+	local function setupTouchGui()
+		if not UserInputService.TouchEnabled then
+			return
+		end
+		local pg = player:FindFirstChildOfClass("PlayerGui") or player:WaitForChild("PlayerGui", 10)
+		if not pg then
+			return
+		end
+		if pg:FindFirstChild("TouchGui") then
+			touchGui = pg:FindFirstChild("TouchGui")
+			return
+		end
+		local sg = Instance.new("ScreenGui")
+		sg.Name = "TouchGui"
+		sg.ResetOnSpawn = false
+		sg.DisplayOrder = 0
+		sg.Enabled = controlsEnabled
+
+		local outer = Instance.new("Frame")
+		outer.Name = "DynamicThumbstickFrame"
+		outer.Size = UDim2.fromOffset(120, 120)
+		outer.Position = UDim2.new(0, 24, 1, -144)
+		outer.BackgroundColor3 = Color3.new(0, 0, 0)
+		outer.BackgroundTransparency = 0.65
+		outer.BorderSizePixel = 0
+		outer.Active = true
+		outer.Parent = sg
+
+		local outerCorner = Instance.new("UICorner")
+		outerCorner.CornerRadius = UDim.new(0.5, 0)
+		outerCorner.Parent = outer
+
+		local knob = Instance.new("Frame")
+		knob.Name = "ThumbstickKnob"
+		knob.Size = UDim2.fromOffset(52, 52)
+		knob.AnchorPoint = Vector2.new(0.5, 0.5)
+		knob.Position = UDim2.fromScale(0.5, 0.5)
+		knob.BackgroundColor3 = Color3.new(1, 1, 1)
+		knob.BackgroundTransparency = 0.35
+		knob.BorderSizePixel = 0
+		knob.Parent = outer
+
+		local knobCorner = Instance.new("UICorner")
+		knobCorner.CornerRadius = UDim.new(0.5, 0)
+		knobCorner.Parent = knob
+
+		local maxR = 44
+		local function updateStick(pos)
+			local center = outer.AbsolutePosition + outer.AbsoluteSize * 0.5
+			local dx = pos.X - center.X
+			local dy = pos.Y - center.Y
+			local mag = math.sqrt(dx * dx + dy * dy)
+			if mag > maxR then
+				dx = dx * (maxR / mag)
+				dy = dy * (maxR / mag)
+			end
+			knob.Position = UDim2.new(0.5, dx, 0.5, dy)
+			touchX = dx / maxR
+			touchY = -dy / maxR
+		end
+
+		outer.InputBegan:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.Touch and not thumbTouch and controlsEnabled then
+				thumbTouch = input
+				updateStick(input.Position)
+			end
+		end)
+		UserInputService.InputChanged:Connect(function(input)
+			if input == thumbTouch then
+				if controlsEnabled then
+					updateStick(input.Position)
+				end
+			end
+		end)
+		UserInputService.InputEnded:Connect(function(input)
+			if input == thumbTouch then
+				thumbTouch = nil
+				touchX, touchY = 0, 0
+				knob.Position = UDim2.fromScale(0.5, 0.5)
+			end
+		end)
+
+		local jumpBtn = Instance.new("TextButton")
+		jumpBtn.Name = "JumpButton"
+		jumpBtn.Size = UDim2.fromOffset(72, 72)
+		jumpBtn.Position = UDim2.new(1, -96, 1, -112)
+		jumpBtn.BackgroundColor3 = Color3.new(0, 0, 0)
+		jumpBtn.BackgroundTransparency = 0.5
+		jumpBtn.TextColor3 = Color3.new(1, 1, 1)
+		jumpBtn.Text = "Jump"
+		jumpBtn.TextSize = 15
+		jumpBtn.Font = Enum.Font.GothamMedium
+		jumpBtn.BorderSizePixel = 0
+		jumpBtn.AutoButtonColor = false
+		jumpBtn.Parent = sg
+
+		local jumpCorner = Instance.new("UICorner")
+		jumpCorner.CornerRadius = UDim.new(0.5, 0)
+		jumpCorner.Parent = jumpBtn
+
+		jumpBtn.InputBegan:Connect(function(input)
+			if (input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1) and controlsEnabled then
+				touchJump = true
+			end
+		end)
+		jumpBtn.InputEnded:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+				touchJump = false
+			end
+		end)
+
+		sg.Parent = pg
+		touchGui = sg
+	end
+	task.spawn(setupTouchGui)
+
+	local camYaw, camPitch, camDist = 0, 0.35, 12
+	local mouseDrag = false
+	local camTouch = nil
+	local camTouchLast = nil
+
+	UserInputService.InputBegan:Connect(function(input, gpe)
+		if gpe then return end
+		if input.UserInputType == Enum.UserInputType.MouseButton2 then
+			mouseDrag = true
+		elseif input.UserInputType == Enum.UserInputType.Touch and input ~= thumbTouch and not camTouch then
+			camTouch = input
+			camTouchLast = input.Position
+		end
+	end)
+	UserInputService.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton2 then
+			mouseDrag = false
+		elseif input == camTouch then
+			camTouch = nil
+			camTouchLast = nil
+		end
+	end)
+	UserInputService.InputChanged:Connect(function(input, gpe)
+		if mouseDrag and input.UserInputType == Enum.UserInputType.MouseMovement then
+			camYaw -= input.Delta.X * 0.006
+			camPitch = math.clamp(camPitch + input.Delta.Y * 0.006, -1.2, 1.35)
+		elseif input == camTouch and camTouchLast then
+			local delta = input.Position - camTouchLast
+			camTouchLast = input.Position
+			camYaw -= delta.X * 0.008
+			camPitch = math.clamp(camPitch + delta.Y * 0.008, -1.2, 1.35)
+		elseif not gpe and input.UserInputType == Enum.UserInputType.MouseWheel then
+			camDist = math.clamp(camDist - input.Position.Z * 1.5, 4, 40)
+		end
+	end)
+
+	RunService.RenderStepped:Connect(function()
+		local ch = player.Character
+		local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+		if controlsEnabled and hum then
+			local kx, ky = 0, 0
+			local jump = touchJump
+			if not UserInputService:GetFocusedTextBox() then
+				if UserInputService:IsKeyDown(Enum.KeyCode.W) or UserInputService:IsKeyDown(Enum.KeyCode.Up) then ky += 1 end
+				if UserInputService:IsKeyDown(Enum.KeyCode.S) or UserInputService:IsKeyDown(Enum.KeyCode.Down) then ky -= 1 end
+				if UserInputService:IsKeyDown(Enum.KeyCode.D) or UserInputService:IsKeyDown(Enum.KeyCode.Right) then kx += 1 end
+				if UserInputService:IsKeyDown(Enum.KeyCode.A) or UserInputService:IsKeyDown(Enum.KeyCode.Left) then kx -= 1 end
+				if UserInputService:IsKeyDown(Enum.KeyCode.Space) then jump = true end
+			end
+			local mx = kx + touchX
+			local my = ky + touchY
+			local mag = math.sqrt(mx * mx + my * my)
+			if mag > 1 then
+				mx /= mag
+				my /= mag
+			end
+			moveVector = Vector3.new(mx, 0, -my)
+			hum:Move(moveVector, true)
+			if jump then
+				hum.Jump = true
+			end
+		end
+
+		local cam = workspace.CurrentCamera
+		if not cam or cam.CameraType ~= Enum.CameraType.Custom then
+			return
+		end
+		local root = ch and (ch:FindFirstChild("HumanoidRootPart") or ch.PrimaryPart or ch:FindFirstChild("Torso") or ch:FindFirstChild("UpperTorso"))
+		if not root then
+			return
+		end
+		local focus = root.Position + Vector3.new(0, 1.5, 0)
+		local rot = CFrame.Angles(0, camYaw, 0) * CFrame.Angles(-camPitch, 0, 0)
+		local pos = focus + (rot * Vector3.new(0, 0, camDist))
+		cam.Focus = CFrame.new(focus)
+		cam.CFrame = CFrame.lookAt(pos, focus)
+	end)
+end
+
+return PlayerModule.new()
+"#;
+
+/// Built-in fallback player scripts for classic places when `studio_dir()` is
+/// `None` (mobile / offline). Ensures `PlayerScripts.PlayerModule` always
+/// exists with `:GetControls()` / `:GetCameras()`, basic movement + touch
+/// controls, and follow camera so Playtest and cutscene scripts never soft-lock.
+pub fn insert_fallback_player_scripts(doc: &mut Document) -> Vec<&'static str> {
+    let root = doc.dom.root_ref();
+    let sp = doc.find_child(root, "StarterPlayer").unwrap_or_else(|| {
+        doc.dom.insert(
+            root,
+            InstanceBuilder::new("StarterPlayer").with_name("StarterPlayer"),
+        )
+    });
+    let sps = doc
+        .find_child(sp, "StarterPlayerScripts")
+        .unwrap_or_else(|| {
+            doc.dom.insert(
+                sp,
+                InstanceBuilder::new("StarterPlayerScripts").with_name("StarterPlayerScripts"),
+            )
+        });
+    let mut added = Vec::new();
+    let create_default = doc.prop(sp, "CreateDefaultPlayerModule") != Some(Variant::Bool(false));
+    if create_default
+        && child_named(doc, sps, "PlayerModule").is_none()
+        && child_named(doc, sp, "PlayerModule").is_none()
+    {
+        let r = doc.dom.insert(
+            sps,
+            script("ModuleScript", "PlayerModule", FALLBACK_PLAYER_MODULE.to_string()),
+        );
+        doc.mark_tree(r);
+        added.push("PlayerModule");
+    }
+    if child_named(doc, sps, "PlayerModule").is_some()
+        && child_named(doc, sps, "PlayerScriptsLoader").is_none()
+    {
+        let r = doc.dom.insert(
+            sps,
+            script("LocalScript", "PlayerScriptsLoader", PLAYER_SCRIPTS_LOADER.to_string()),
+        );
+        doc.mark_tree(r);
+        added.push("PlayerScriptsLoader");
+    }
+    added
 }
 
 /// Roblox's PlayerScriptsLoader in rustudio's words: the client puts this
@@ -1757,5 +2091,49 @@ mod tests {
             Variant::Bool(false),
         );
         assert!(insert_server_authority_fallback(&mut d2).is_empty());
+    }
+
+    #[test]
+    fn fallback_player_scripts_install_without_studio_dir() {
+        let mut d = Document::new_place();
+        let added = insert_fallback_player_scripts(&mut d);
+        assert_eq!(added, vec!["PlayerModule", "PlayerScriptsLoader"]);
+        let sp = d.find_child(d.dom.root_ref(), "StarterPlayer").unwrap();
+        let sps = d.find_child(sp, "StarterPlayerScripts").unwrap();
+        let pm = child_named(&d, sps, "PlayerModule").unwrap();
+        let loader = child_named(&d, sps, "PlayerScriptsLoader").unwrap();
+        assert_eq!(d.class_of(pm).as_deref(), Some("ModuleScript"));
+        assert_eq!(d.class_of(loader).as_deref(), Some("LocalScript"));
+        let src = match d.prop(pm, "Source") {
+            Some(Variant::String(s)) => s,
+            other => panic!("unexpected Source: {other:?}"),
+        };
+        assert!(src.contains("function PlayerModule:GetControls()"));
+        assert!(src.contains("function Controls:Disable()"));
+        assert!(src.contains("function Controls:Enable("));
+        assert!(src.contains("function PlayerModule:GetCameras()"));
+        assert!(src.contains("TouchGui"));
+        // Idempotent on second call.
+        assert!(insert_fallback_player_scripts(&mut d).is_empty());
+
+        // Custom PlayerModule in StarterPlayerScripts is preserved and gets a loader.
+        let mut custom = Document::new_place();
+        let sp = custom.find_child(custom.dom.root_ref(), "StarterPlayer").unwrap();
+        let sps = custom.find_child(sp, "StarterPlayerScripts").unwrap();
+        let own_pm = custom.dom.insert(
+            sps,
+            script("ModuleScript", "PlayerModule", "return 'custom'".into()),
+        );
+        assert_eq!(insert_fallback_player_scripts(&mut custom), vec!["PlayerScriptsLoader"]);
+        assert_eq!(child_named(&custom, sps, "PlayerModule"), Some(own_pm));
+
+        // Respects CreateDefaultPlayerModule = false.
+        let mut disabled = Document::new_place();
+        let sp = disabled.find_child(disabled.dom.root_ref(), "StarterPlayer").unwrap();
+        disabled.dom.get_by_ref_mut(sp).unwrap().properties.insert(
+            rbx_dom_weak::ustr("CreateDefaultPlayerModule"),
+            Variant::Bool(false),
+        );
+        assert!(insert_fallback_player_scripts(&mut disabled).is_empty());
     }
 }

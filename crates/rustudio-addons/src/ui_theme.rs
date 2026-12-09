@@ -133,6 +133,10 @@ pub struct UiTheme {
     pub device_side_button: Rgba,
     pub device_bezel_feature: Rgba,
     pub device_chip_bg: Rgba,
+    pub toast_bg: Rgba,
+    pub toast_text: Rgba,
+    pub toast_action: Rgba,
+    pub toast_border: Rgba,
     pub corner_radius_window: u8,
     pub corner_radius_widget: u8,
     pub item_spacing: [f32; 2],
@@ -178,6 +182,10 @@ impl UiTheme {
             device_side_button: Rgba::rgb(42, 42, 42),
             device_bezel_feature: Rgba::rgb(30, 30, 30),
             device_chip_bg: Rgba::rgb(44, 46, 52),
+            toast_bg: Rgba::rgb(25, 26, 31),
+            toast_text: Rgba::rgb(222, 223, 226),
+            toast_action: Rgba::rgb(25, 153, 255),
+            toast_border: Rgba::rgb(53, 55, 65),
             corner_radius_window: 3,
             corner_radius_widget: 2,
             item_spacing: [6.0, 4.0],
@@ -222,6 +230,10 @@ impl UiTheme {
             device_side_button: Rgba::rgb(46, 46, 48),
             device_bezel_feature: Rgba::rgb(30, 30, 30),
             device_chip_bg: Rgba::rgb(216, 220, 228),
+            toast_bg: Rgba::rgb(255, 255, 255),
+            toast_text: Rgba::rgb(27, 29, 34),
+            toast_action: Rgba::rgb(29, 91, 255),
+            toast_border: Rgba::rgb(207, 212, 220),
             corner_radius_window: 3,
             corner_radius_widget: 2,
             item_spacing: [6.0, 4.0],
@@ -320,6 +332,17 @@ impl UiTheme {
             &mut theme.device_bezel_feature,
         );
         apply_color("device_chip_bg", &c.device_chip_bg, &mut theme.device_chip_bg);
+
+        // Derive floating toast defaults from the theme's own surface, text,
+        // border, and highest-contrast interactive color unless overridden.
+        theme.toast_bg = theme.panel;
+        theme.toast_text = theme.text;
+        theme.toast_border = theme.divider;
+        apply_color("toast_bg", &c.toast_bg, &mut theme.toast_bg);
+        apply_color("toast_text", &c.toast_text, &mut theme.toast_text);
+        apply_color("toast_border", &c.toast_border, &mut theme.toast_border);
+        theme.toast_action = pick_higher_contrast(theme.toast_bg, theme.select, theme.accent);
+        apply_color("toast_action", &c.toast_action, &mut theme.toast_action);
 
         let m = &raw.metrics;
         if let Some(r) = m.corner_radius_window {
@@ -435,6 +458,36 @@ struct RawColors {
     device_side_button: Option<String>,
     device_bezel_feature: Option<String>,
     device_chip_bg: Option<String>,
+    toast_bg: Option<String>,
+    toast_text: Option<String>,
+    toast_action: Option<String>,
+    toast_border: Option<String>,
+}
+
+fn relative_luminance(c: Rgba) -> f32 {
+    let [r, g, b, _] = c.to_array();
+    let lin = |ch: u8| {
+        let s = ch as f32 / 255.0;
+        if s <= 0.039_28 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+}
+
+fn contrast_ratio(a: Rgba, b: Rgba) -> f32 {
+    let (la, lb) = (relative_luminance(a), relative_luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+fn pick_higher_contrast(bg: Rgba, primary: Rgba, fallback: Rgba) -> Rgba {
+    if contrast_ratio(fallback, bg) > contrast_ratio(primary, bg) {
+        fallback
+    } else {
+        primary
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]

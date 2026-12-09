@@ -1423,6 +1423,136 @@ mod cull_tests {
         r.stats.clone()
     }
 
+    #[test]
+    fn pixel_probe_captures_passes_and_shader_fragments() {
+        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((mut r, rs, block)) = setup() else {
+            return;
+        };
+        let r_opaque = Ref::new();
+        let r_trans = Ref::new();
+        let opaque = PartDraw {
+            color: [0.8, 0.1, 0.1],
+            alpha: 1.0,
+            ..part(block, MeshKind::Block, Vec3::new(0.0, 0.0, -10.0), Vec3::new(8.0, 8.0, 2.0))
+        };
+        let trans = PartDraw {
+            color: [0.1, 0.2, 0.9],
+            alpha: 0.5,
+            ..part(block, MeshKind::Block, Vec3::new(0.0, 0.0, -6.0), Vec3::new(8.0, 8.0, 1.0))
+        };
+        r.set_item(r_opaque, vec![opaque]);
+        r.set_item(r_trans, vec![trans]);
+
+        let (backend, tier, samples) = r.pixel_inspect_env_info();
+        let armed = r.begin_pixel_capture(
+            &rs,
+            crate::pixel_probe::CaptureMeta {
+                seq: 1,
+                viewport_pos: [160.0, 90.0],
+                viewport_rect: [0.0, 0.0, 320.0, 180.0],
+                uv: [0.5, 0.5],
+                texel: [160, 90],
+                display_size: [320, 180],
+                include_shader_probe: true,
+                backend,
+                binding_tier: tier,
+                msaa_samples: samples,
+                lighting_style: "Realistic".into(),
+                tonemap: "Default".into(),
+                exposure: 1.0,
+                world_hits: Vec::new(),
+                lighting: None,
+                gui_layers: Vec::new(),
+            },
+        );
+        assert!(armed);
+
+        let mut cam = crate::camera::Camera::default();
+        cam.pos = Vec3::ZERO;
+        cam.yaw = 0.0;
+        cam.pitch = 0.0;
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 180.0));
+        let vp_cull = cam.view_proj(rect);
+        let vp_gpu = cam.view_proj_reverse_z(rect);
+        let dir = cam.forward();
+        let mut globals: Globals = bytemuck::Zeroable::zeroed();
+        globals.view_proj = vp_gpu.to_cols_array_2d();
+        globals.inv_view_proj = cam.inv_view_proj_rel(rect).to_cols_array_2d();
+        globals.cam_pos = [cam.pos.x, cam.pos.y, cam.pos.z, 0.0];
+        globals.sun_dir = [0.0, 1.0, 0.0, 1.5];
+        globals.sun_color = [1.0, 1.0, 1.0, 0.0];
+        globals.ambient = [0.2, 0.2, 0.2, 1.0];
+        globals.outdoor = [0.3, 0.3, 0.3, 1.0];
+        globals.params = [0.0, 1.0, 0.0, 0.0];
+        globals.perf = [2.0, 0.0, 0.0, 0.0];
+        let cascades = crate::sun_shadow::cascades(cam.pos, dir, [0.5 * 16.0 / 9.0, 0.5], Vec3::Y, 0.2);
+        let frame = Frame {
+            globals,
+            postfx: Default::default(),
+            quality: None,
+            cull_view_proj: vp_cull,
+            fov_y: cam.fov_deg.to_radians(),
+            lights: &[],
+            shadows: false,
+            immediate_shadows: true,
+            sun_cascades: cascades,
+            lines: &[],
+            sky: true,
+            water: Default::default(),
+            clouds: None,
+            probe: None,
+        };
+        r.render(&rs, [320, 180], &frame);
+        r.finish_frame(&rs);
+        r.finish_pixel_capture(&rs);
+        crate::render_thread::wait();
+
+        let mut res = None;
+        for _ in 0..20 {
+            let _ = rs.device.poll(wgpu::PollType::wait_indefinitely());
+            if let Some(got) = r.poll_pixel_capture(&rs) {
+                res = Some(got);
+                break;
+            }
+        }
+        let res = res.expect("pixel capture result should arrive");
+        assert_eq!(res.loupe_size, crate::pixel_probe::LOUPE_SIZE);
+        assert_eq!(res.loupe_rgba.len(), (9 * 9 * 4) as usize);
+
+        let scene_tap = res.passes.iter().find(|p| p.id == "scene").expect("scene tap");
+        assert!(scene_tap.ran, "scene pass should run");
+        let post_tap = res.passes.iter().find(|p| p.id == "postfx_image").expect("post tap");
+        assert!(post_tap.ran && post_tap.changed, "postfx_image should run and write display");
+
+        // Verify final_srgb matches actual display buffer pixel at (160, 90)
+        if let Some((w, _h, px)) = r.read_frame(&rs) {
+            let i = (90 * w as usize + 160) * 4;
+            assert_eq!(res.final_srgb, [px[i], px[i + 1], px[i + 2], px[i + 3]]);
+        }
+
+        if r.pixel_probe.shader_probe_supported() {
+            let probe = res.shader_probe.as_ref().expect("shader probe should be present");
+            assert!(
+                probe.overdraw_count >= 2,
+                "expected >= 2 fragments (opaque + transparent), got {}",
+                probe.overdraw_count
+            );
+            let part_frags: Vec<_> = probe.fragments.iter().filter(|f| f.stage == "part").collect();
+            assert!(part_frags.len() >= 2, "expected opaque + transparent part fragments, got {part_frags:?}");
+            let red = part_frags
+                .iter()
+                .find(|f| (f.albedo[0] - 0.8).abs() < 0.02 && f.alpha > 0.99)
+                .expect("opaque red part fragment");
+            assert!((red.output_linear[0] - 0.4).abs() < 0.02, "expected 0.8*(0.2+0.3)=0.4, got {:?}", red.output_linear);
+            let blue = part_frags
+                .iter()
+                .find(|f| (f.albedo[2] - 0.9).abs() < 0.02 && (f.alpha - 0.5).abs() < 0.02)
+                .expect("transparent blue part fragment");
+            assert!(blue.flags.iter().any(|fl| fl == "Transparent"));
+        }
+    }
+
     /// A moving part above the view (the camera looks down at the floor
     /// under it) is not drawn, but its shadow falls in view: it is drawn
     /// into the sun's cascades all the same.
@@ -2757,8 +2887,11 @@ struct ViewportPipelines {
     opaque_low: Option<[[std::sync::OnceLock<wgpu::RenderPipeline>; 2]; 2]>,
     /// fs_part_enc specialised (shader.wgsl SPEC_*) for runs of untextured,
     /// non-glass/water/ForceField parts in a frame without a debug view:
-    /// [cull back, two-sided].
+    /// [cull back, two-sided]. Built eagerly when RUSTUDIO_SPEC_PIPELINE is set.
     opaque_plain: Option<[wgpu::RenderPipeline; 2]>,
+    /// Whether plain opaque runs may use background-compiled `plain_spec`
+    /// pipelines specialised to the frame's globals.
+    plain_spec_enabled: bool,
     /// Depth-only opaque parts (fs_depth_prepass), [cull back, two-sided].
     depth_prepass: [std::sync::OnceLock<wgpu::RenderPipeline>; 2],
     /// opaque_plain further specialised to a frame's globals (shader.wgsl
@@ -2808,7 +2941,9 @@ struct ViewportPipelines {
 // channels they write, so the half-float equivalents need no shader changes.
 fn post_float_formats(device: &wgpu::Device) -> (wgpu::TextureFormat, wgpu::TextureFormat) {
     use wgpu::TextureFormat::*;
-    if device.adapter_info().backend == wgpu::Backend::Gl {
+    if cfg!(any(target_os = "android", target_os = "ios"))
+        || device.adapter_info().backend == wgpu::Backend::Gl
+    {
         (R16Float, Rg16Float)
     } else {
         (R32Float, Rg32Float)
@@ -2865,6 +3000,7 @@ impl ViewportPipelines {
         bias_clamp: bool,
         storage_lights: bool,
         full_mat: bool,
+        probe_bgl: Option<&wgpu::BindGroupLayout>,
     ) -> Self {
         crate::with_shader_stack(|| {
             Self::new_inner(
@@ -2880,6 +3016,7 @@ impl ViewportPipelines {
                 bias_clamp,
                 storage_lights,
                 full_mat,
+                probe_bgl,
             )
         })
     }
@@ -2898,28 +3035,54 @@ impl ViewportPipelines {
         bias_clamp: bool,
         storage_lights: bool,
         full_mat: bool,
+        probe_bgl: Option<&wgpu::BindGroupLayout>,
     ) -> Self {
-        let source = shader_source(reduced, tight, storage_lights, full_mat).replace("const VIEWPORT_SAMPLES: i32 = 4;", &format!("const VIEWPORT_SAMPLES: i32 = {samples};"));
+        let source = shader_source_opt(reduced, tight, storage_lights, full_mat, probe_bgl.is_some())
+            .replace("const VIEWPORT_SAMPLES: i32 = 4;", &format!("const VIEWPORT_SAMPLES: i32 = {samples};"));
         let spec_base = std::sync::Arc::new(crate::gpu_caps::shader_for(device, &if samples == 1 { single_sample_shader(source) } else { source }));
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("viewport color and depth"),
+            label: Some(if probe_bgl.is_some() { "viewport pixel probe" } else { "viewport color and depth" }),
             source: wgpu::ShaderSource::Wgsl(spec_base.as_str().into()),
         });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("viewport"),
-            bind_group_layouts: &[Some(&bgl), Some(&tex_layout)],
-            immediate_size: 0,
-        });
-        let part_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("parts with glass scene"),
-            bind_group_layouts: &[Some(&bgl), Some(&tex_layout), Some(&glass_layout)],
-            immediate_size: 0,
-        });
-        let terrain_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("terrain"),
-            bind_group_layouts: &[Some(&bgl), Some(&terrain_bgl)],
-            immediate_size: 0,
-        });
+        let layout = if let Some(pb) = probe_bgl {
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("viewport probe"),
+                bind_group_layouts: &[Some(bgl), Some(tex_layout), None, Some(pb)],
+                immediate_size: 0,
+            })
+        } else {
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("viewport"),
+                bind_group_layouts: &[Some(bgl), Some(tex_layout)],
+                immediate_size: 0,
+            })
+        };
+        let part_layout = if let Some(pb) = probe_bgl {
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("parts with glass scene probe"),
+                bind_group_layouts: &[Some(bgl), Some(tex_layout), Some(glass_layout), Some(pb)],
+                immediate_size: 0,
+            })
+        } else {
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("parts with glass scene"),
+                bind_group_layouts: &[Some(bgl), Some(tex_layout), Some(glass_layout)],
+                immediate_size: 0,
+            })
+        };
+        let terrain_layout = if let Some(pb) = probe_bgl {
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("terrain probe"),
+                bind_group_layouts: &[Some(bgl), Some(terrain_bgl), None, Some(pb)],
+                immediate_size: 0,
+            })
+        } else {
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("terrain"),
+                bind_group_layouts: &[Some(bgl), Some(terrain_bgl)],
+                immediate_size: 0,
+            })
+        };
         let ssao_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ssao"),
             entries: &[
@@ -2975,10 +3138,11 @@ impl ViewportPipelines {
         let keep = std::env::var("RUSTUDIO_SPEC_KEEP").unwrap_or_default();
         let flag = |c: char| if keep.contains(c) { 1.0 } else { 0.0 };
         let plain = [("SPEC_TEXTURED", flag('t')), ("SPEC_SPECIAL_KINDS", flag('k')), ("SPEC_DEBUG_VIEWS", 1.0)];
-        // Off unless RUSTUDIO_SPEC_PIPELINE is set: on Intel (Mesa ANV) the
-        // specialised program rounds one test-place pixel's green differently
-        // (27,75,20 vs 27,74,20), so it is not yet the same image.
-        let opaque_plain = spec_pipelines_on().then(|| {
+        // Eager opaque_plain when RUSTUDIO_SPEC_PIPELINE is explicitly set;
+        // otherwise desktop non-ANV/non-GL viewports compile `plain_spec`
+        // lazily on a worker thread via `plain_for` (zero startup stall).
+        let plain_spec_enabled = probe_bgl.is_none() && spec_pipelines_for(device);
+        let opaque_plain = (probe_bgl.is_none() && spec_pipelines_forced()).then(|| {
             let src = (std::sync::Arc::new(spec_source(&spec_base, plain[0].1 > 0.5, plain[1].1 > 0.5, None)), part_layout.clone(), ms);
             [Some(wgpu::Face::Back), None].map(|cull| opaque_part_pipeline(device, &src, cull))
         });
@@ -2986,8 +3150,9 @@ impl ViewportPipelines {
         let water = crate::water::WaterPass::new(
             device,
             queue,
-            &bgl,
-            &tex_layout,
+            bgl,
+            tex_layout,
+            probe_bgl,
             SCENE_FORMAT,
             samples,
         );
@@ -3055,6 +3220,7 @@ impl ViewportPipelines {
             opaque_two_sided: std::sync::OnceLock::new(),
             opaque_low: (samples == 1).then(|| std::array::from_fn(|_| std::array::from_fn(|_| std::sync::OnceLock::new()))),
             opaque_plain,
+            plain_spec_enabled,
             depth_prepass: std::array::from_fn(|_| std::sync::OnceLock::new()),
             plain_spec: Default::default(),
             plain_src: (spec_base, part_layout, ms),
@@ -3134,7 +3300,7 @@ impl ViewportPipelines {
         bias: wgpu::DepthBiasState,
         format: wgpu::TextureFormat,
     ) -> wgpu::RenderPipeline {
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        crate::with_shader_stack(|| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(label),
             layout: Some(if fs.starts_with("fs_part") || fs.starts_with("fs_decal") { part_layout } else { layout }),
             vertex: wgpu::VertexState {
@@ -3168,7 +3334,7 @@ impl ViewportPipelines {
             }),
             multiview_mask: None,
             cache: crate::pipeline_cache::current(),
-        })
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3236,7 +3402,7 @@ impl ViewportPipelines {
     fn make_cutout(&self, device: &wgpu::Device, label: &str, cull: Option<wgpu::Face>) -> wgpu::RenderPipeline {
         let fs = if self.samples > 1 { "fs_part_cutout" } else { "fs_part_cutout_test" };
         let buffers = part_vertex_buffers();
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        crate::with_shader_stack(|| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(label),
             layout: Some(&self.part_layout),
             vertex: wgpu::VertexState {
@@ -3274,7 +3440,7 @@ impl ViewportPipelines {
             }),
             multiview_mask: None,
             cache: crate::pipeline_cache::current(),
-        })
+        }))
     }
 
     fn build_terrain_pipeline(
@@ -3285,7 +3451,7 @@ impl ViewportPipelines {
         format: wgpu::TextureFormat,
         constants: &[(&str, f64)],
     ) -> wgpu::RenderPipeline {
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        crate::with_shader_stack(|| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(label),
             layout: Some(&self.terrain_layout),
             vertex: wgpu::VertexState {
@@ -3322,11 +3488,11 @@ impl ViewportPipelines {
             }),
             multiview_mask: None,
             cache: crate::pipeline_cache::current(),
-        })
+        }))
     }
 
     fn build_grass_pipeline(&self, device: &wgpu::Device, constants: &[(&str, f64)]) -> wgpu::RenderPipeline {
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        crate::with_shader_stack(|| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(if constants.is_empty() { "grass" } else { "grass-low" }),
             layout: Some(&self.terrain_layout),
             vertex: wgpu::VertexState {
@@ -3360,7 +3526,7 @@ impl ViewportPipelines {
             }),
             multiview_mask: None,
             cache: crate::pipeline_cache::current(),
-        })
+        }))
     }
 
     fn build_ssao_pipe_targets(
@@ -3370,7 +3536,7 @@ impl ViewportPipelines {
         fs: &str,
         targets: &[Option<wgpu::ColorTargetState>],
     ) -> wgpu::RenderPipeline {
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        crate::with_shader_stack(|| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(label),
             layout: Some(&self.ssao_pl),
             vertex: wgpu::VertexState {
@@ -3390,7 +3556,7 @@ impl ViewportPipelines {
             }),
             multiview_mask: None,
             cache: crate::pipeline_cache::current(),
-        })
+        }))
     }
 
     fn build_ssao_pipe(
@@ -3529,7 +3695,7 @@ impl ViewportPipelines {
 
     fn water_pipeline(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
         let buffers = part_vertex_buffers();
-        self.water.pipeline(device, &self.shader, &buffers)
+        crate::with_shader_stack(|| self.water.pipeline(device, &self.shader, &buffers))
     }
 
     fn terrain(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
@@ -3639,6 +3805,9 @@ impl ViewportPipelines {
     /// WebGL2 / single-context / wasm32 backends compile only pipelines that
     /// are actually drawn.
     fn warm_all(&self, device: &wgpu::Device) {
+        if cfg!(any(target_os = "android", target_os = "ios")) {
+            return;
+        }
         let _ = self.opaque(device);
         let _ = self.opaque_two_sided(device);
         for s in 0..2 {
@@ -3682,11 +3851,34 @@ impl ViewportPipelines {
     }
 }
 
-/// RUSTUDIO_SPEC_PIPELINE: draw plain opaque runs with specialised fs_part
-/// pipelines (shader.wgsl SPEC_*).
-fn spec_pipelines_on() -> bool {
+/// RUSTUDIO_SPEC_PIPELINE: force eager specialised fs_part pipelines even on
+/// adapters where they are skipped by default.
+fn spec_pipelines_forced() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("RUSTUDIO_SPEC_PIPELINE").is_some())
+}
+
+/// Whether plain opaque runs should use specialised fs_part pipelines
+/// (shader.wgsl SPEC_*). On by default on desktop non-GL backends except
+/// Intel Mesa ANV (where FMA fusion rounds one test-place pixel by 1/255).
+/// RUSTUDIO_NO_SPEC_PIPELINE disables; RUSTUDIO_SPEC_PIPELINE forces on.
+fn spec_pipelines_for(device: &wgpu::Device) -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *OFF.get_or_init(|| std::env::var_os("RUSTUDIO_NO_SPEC_PIPELINE").is_some()) {
+        return false;
+    }
+    if spec_pipelines_forced() {
+        return true;
+    }
+    if cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
+        || crate::gpu_caps::single_context_backend(device)
+    {
+        return false;
+    }
+    let info = device.adapter_info();
+    let is_intel_anv = info.backend == wgpu::Backend::Vulkan
+        && (info.vendor == 0x8086 || info.driver.contains("Intel"));
+    !is_intel_anv
 }
 
 /// The frame-wide conditions fs_part branches on (shader.wgsl SPEC_MASK).
@@ -3835,7 +4027,11 @@ impl ViewportPipelines {
 /// ARB_shader_texture_image_samples, which pre-Skylake Intel drivers lack),
 /// and an OpenGL device draws one sample anyway (gpu_caps::sampled_msaa).
 fn startup_samples(caps: &crate::gpu_caps::GpuCaps) -> u32 {
-    if caps.sampled_msaa() { SAMPLES } else { 1 }
+    if cfg!(any(target_os = "android", target_os = "ios")) || !caps.sampled_msaa() {
+        1
+    } else {
+        SAMPLES
+    }
 }
 
 fn sample_slot(samples: u32) -> usize {
@@ -3874,6 +4070,10 @@ pub struct Renderer {
     /// passes use `probe_samples` (4x when sampled MSAA is supported, 1x on
     /// OpenGL); a set is some thirty pipelines through the driver's compiler.
     pipelines: [Option<ViewportPipelines>; 3],
+    /// Lazily-built `@group(3)` pixel-probe variant of `pipelines` (zero cost when unused).
+    probe_pipelines: [Option<ViewportPipelines>; 3],
+    /// Pixel Path Inspector capture/readback state (`pixel_probe.rs`).
+    pixel_probe: crate::pixel_probe::PixelProbe,
     /// Sample count used by the env probe faces and ViewportFrame targets
     /// (`startup_samples(&caps)`: 4 with sampled MSAA, 1 on OpenGL).
     probe_samples: u32,
@@ -3931,6 +4131,9 @@ pub struct Renderer {
     tight: bool,
     /// What the GPU can do (gpu_caps.rs).
     caps: crate::gpu_caps::GpuCaps,
+    /// Sticky latch set when a multisampled (>1×) viewport target fails to
+    /// allocate so subsequent frames stay at 1× instead of retrying MSAA.
+    msaa_unavailable: bool,
     /// Bumped whenever the static instances change.
     static_gen: u64,
     /// Bumped when the static scene changes in a way the shadow casters
@@ -4510,6 +4713,10 @@ impl Renderer {
         });
         let studs_view = Self::studs_texture(device, queue, 1, 1, &[128, 128, 128, 128]);
         let materials = MaterialArrays::new(device, 1, 1, full_mat);
+        let allow_aniso = !cfg!(any(target_os = "android", target_os = "ios"))
+            && caps.downlevel.contains(wgpu::DownlevelFlags::ANISOTROPIC_FILTERING);
+        let tex_aniso = if allow_aniso { rustudio_core::mech::TEXTURE_ANISOTROPY } else { 1 };
+        let low_aniso = if allow_aniso { 2 } else { 1 };
         let studs_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("studs"),
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -4519,7 +4726,7 @@ impl Renderer {
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             // Also the material maps' sampler: Studio's anisotropic filter
             // at the device default (mech::TEXTURE_ANISOTROPY).
-            anisotropy_clamp: rustudio_core::mech::TEXTURE_ANISOTROPY,
+            anisotropy_clamp: tex_aniso,
             ..Default::default()
         });
         let low_material_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -4529,12 +4736,14 @@ impl Renderer {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
-            anisotropy_clamp: 2,
+            anisotropy_clamp: low_aniso,
             ..Default::default()
         });
         let lshadow = LightShadows::new(
             device,
-            reduced || (cfg!(target_arch = "wasm32") && rustudio_core::rustudio_settings::mobile_ui()),
+            reduced
+                || cfg!(any(target_os = "ios", target_os = "android"))
+                || (cfg!(target_arch = "wasm32") && rustudio_core::rustudio_settings::mobile_ui()),
             storage_lights,
         );
         let sun = crate::sun_shadow::SunShadows::new(device, &shadow_view);
@@ -4664,7 +4873,7 @@ impl Renderer {
             // Mipmapped and anisotropic, like Studio: finely tiled textures
             // average out at a distance instead of sparkling.
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
-            anisotropy_clamp: rustudio_core::mech::TEXTURE_ANISOTROPY,
+            anisotropy_clamp: tex_aniso,
             ..Default::default()
         });
         let glass_entries: Vec<_> = if tight {
@@ -4955,8 +5164,11 @@ impl Renderer {
 
         let instance_cap = 1024;
         let line_cap = 4096;
+        let pixel_probe = crate::pixel_probe::PixelProbe::new(&caps);
         let mut r = Renderer {
             pipelines: [None, None, None],
+            probe_pipelines: [None, None, None],
+            pixel_probe,
             probe_samples,
             pipelines_pending: [None, None, None],
             terrain_layout: terrain_bgl,
@@ -5015,6 +5227,7 @@ impl Renderer {
             reduced,
             tight,
             caps,
+            msaa_unavailable: false,
             static_gen: 0,
             caster_gen: 0,
             mesh_gen: 0,
@@ -5107,7 +5320,7 @@ impl Renderer {
         // shared GL context, and wgpu-hal's context lock gives up after 1 s
         // ("Could not lock adapter context").
         let start = startup_samples(&r.caps);
-        if !cfg!(target_arch = "wasm32")
+        if !cfg!(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
             && !crate::gpu_caps::single_context_backend(device)
             && start != 1
             && std::env::var_os("RUSTUDIO_NO_PIPELINE_PREBUILD").is_none()
@@ -5138,7 +5351,7 @@ impl Renderer {
                     .spawn(move || {
                     let Some(_gpu) = crate::render_thread::gpu_work() else { return };
                     let (device, queue, g, t, gl, tr, tx) = (device, queue, g, t, gl, tr, tx);
-                    let made = ViewportPipelines::new(&device, &queue, &g, &t, &gl, &tr, samples, reduced, tight, clamp, storage_lights, full_mat);
+                    let made = ViewportPipelines::new(&device, &queue, &g, &t, &gl, &tr, samples, reduced, tight, clamp, storage_lights, full_mat, None);
                     made.warm_all(&device);
                     let _ = tx.send(made);
                 });
@@ -6768,7 +6981,7 @@ impl Renderer {
                 let made = ViewportPipelines::new(
                     &rs.device, &rs.queue, &self.globals_layout, &self.tex_layout, &self.glass_layout,
                     &self.terrain_layout, samples, self.reduced, self.tight, self.caps.depth_bias_clamp(),
-                    self.caps.storage_buffers(), full_mat_params(&self.caps),
+                    self.caps.storage_buffers(), full_mat_params(&self.caps), None,
                 );
                 #[cfg(target_arch = "wasm32")]
                 log::info!(target: "rustudio::gpu", "viewport_init: base pipelines ready samples={samples} ms={}", t0.elapsed().as_millis());
@@ -6781,12 +6994,259 @@ impl Renderer {
         self.pipelines[slot].as_ref().expect("just made")
     }
 
+    /// Lazily builds the `@group(3)` pixel-probe variant of `ViewportPipelines`
+    /// on first inspect capture (zero startup or steady-state overhead).
+    fn ensure_probe_pipelines(&mut self, rs: &egui_wgpu::RenderState, samples: u32) {
+        let slot = sample_slot(samples);
+        if self.probe_pipelines[slot].is_some() {
+            return;
+        }
+        let probe_bgl = self.pixel_probe.bind_group_layout(&rs.device).clone();
+        let made = ViewportPipelines::new(
+            &rs.device,
+            &rs.queue,
+            &self.globals_layout,
+            &self.tex_layout,
+            &self.glass_layout,
+            &self.terrain_layout,
+            samples,
+            self.reduced,
+            self.tight,
+            self.caps.depth_bias_clamp(),
+            self.caps.storage_buffers(),
+            full_mat_params(&self.caps),
+            Some(&probe_bgl),
+        );
+        self.probe_pipelines[slot] = Some(made);
+    }
+
+    /// Arms a one-shot Pixel Path Inspector capture for the upcoming frame.
+    pub fn begin_pixel_capture(
+        &mut self,
+        rs: &egui_wgpu::RenderState,
+        meta: crate::pixel_probe::CaptureMeta,
+    ) -> bool {
+        self.pixel_probe.begin_capture(&rs.device, &rs.queue, meta)
+    }
+
+    pub fn pixel_probe_busy(&self) -> bool {
+        self.pixel_probe.busy()
+    }
+
+    pub fn pixel_probe_recording(&self) -> bool {
+        self.pixel_probe.is_recording()
+    }
+
+    pub fn release_pixel_probe(&mut self) {
+        self.pixel_probe.release();
+        for p in &mut self.probe_pipelines {
+            *p = None;
+        }
+    }
+
+    /// Finalizes a recording pixel capture after all post-display passes
+    /// (`draw_adorn`, `draw_highlights`) have run: copies the `9×9` loupe patch
+    /// from `target.display` and schedules the non-blocking `map_async`.
+    pub fn finish_pixel_capture(&mut self, rs: &egui_wgpu::RenderState) {
+        if !self.pixel_probe.is_recording() {
+            return;
+        }
+        let mut enc = rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("pixel probe finish"),
+        });
+        if let Some(t) = self.target.as_ref() {
+            self.pixel_probe.copy_loupe(&mut enc, &t.display, t.size);
+        }
+        let after = self.pixel_probe.finish_recording();
+        crate::render_thread::perform(&rs.queue, vec![enc], after);
+    }
+
+    /// Non-blocking poll for a completed Pixel Path Inspector capture.
+    pub fn poll_pixel_capture(
+        &mut self,
+        rs: &egui_wgpu::RenderState,
+    ) -> Option<rustudio_core::profiler::pixel_inspect::PixelInspectResult> {
+        self.pixel_probe.poll(&rs.device)
+    }
+
+    /// Returns `(backend_name, binding_tier, current_msaa_samples)` for metadata.
+    pub fn pixel_inspect_env_info(&self) -> (String, String, u32) {
+        let backend = format!("{:?}", self.caps.backend);
+        let tier = if self.tight {
+            "Tight (<=13 tex)"
+        } else if self.reduced {
+            "Reduced (<=16 tex)"
+        } else {
+            "Full"
+        }
+        .to_string();
+        let samples = self.target.as_ref().map_or(1, |t| t.samples);
+        (backend, tier, samples)
+    }
+
+    /// CPU-side lighting, shadow cascade, lightgrid, local light cluster, and
+    /// active PostFX attribution at `world_pos`.
+    pub fn attribute_lighting(
+        &self,
+        doc: &rustudio_core::doc::Document,
+        world_pos: Vec3,
+        lights: &[LightRaw],
+        light_refs: &[Ref],
+        lightgrid: Option<&crate::lightgrid::LightGrid>,
+    ) -> rustudio_core::profiler::pixel_inspect::LightingAttribution {
+        use rustudio_core::profiler::pixel_inspect::{LightingAttribution, LocalLightHit};
+
+        let g: Globals = self.vf.base.unwrap_or_else(bytemuck::Zeroable::zeroed);
+        let pf = &self.last_postfx;
+
+        // Which sun shadow cascade sphere contains world_pos (innermost first)?
+        let mut sun_cascade = None;
+        for ci in 0..4 {
+            let s = g.sun_sphere[ci];
+            let r2 = s[3];
+            if r2 > 0.0 {
+                let dx = world_pos.x - s[0];
+                let dy = world_pos.y - s[1];
+                let dz = world_pos.z - s[2];
+                if dx * dx + dy * dy + dz * dz <= r2 {
+                    sun_cascade = Some(ci as u8);
+                    break;
+                }
+            }
+        }
+
+        // LightGrid trilinear sample at world_pos (reusing effects::SceneLight math).
+        let (lightgrid_skylight, lightgrid_sun) = if let Some(grid) = lightgrid {
+            let origin = Vec3::new(
+                grid.origin[0] as f32,
+                grid.origin[1] as f32,
+                grid.origin[2] as f32,
+            );
+            let dims = crate::lightgrid::dims();
+            let p = (world_pos - origin) / 4.0 - Vec3::splat(0.5);
+            let ix = p.x.floor() as i32;
+            let iy = p.y.floor() as i32;
+            let iz = p.z.floor() as i32;
+            if ix >= 0
+                && iy >= 0
+                && iz >= 0
+                && (ix as usize) < dims[0]
+                && (iy as usize) < dims[1]
+                && (iz as usize) < dims[2]
+            {
+                let idx = ((iy as usize * dims[2] + iz as usize) * dims[0] + ix as usize) * 2;
+                if idx + 1 < grid.data.len() {
+                    (
+                        Some(grid.data[idx] as f32 / 255.0),
+                        Some(grid.data[idx + 1] as f32 / 255.0),
+                    )
+                } else {
+                    (None, None)
+                }
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+
+        // Local lights whose reach covers world_pos.
+        let mut local_lights = Vec::new();
+        for (i, l) in lights.iter().enumerate() {
+            let pos = Vec3::new(l.pos_range[0], l.pos_range[1], l.pos_range[2]);
+            let range = l.pos_range[3];
+            let mut reach = range;
+            if l.color[3] > 1.5 {
+                reach += (l.surface_u[3] * l.surface_u[3] + l.surface_v[3] * l.surface_v[3]).sqrt();
+            }
+            let dist = (world_pos - pos).length();
+            if dist > reach {
+                continue;
+            }
+            let r = light_refs.get(i).copied();
+            let path = r.map_or_else(
+                || format!("Light #{i}"),
+                |rf| rustudio_core::profiler::pixel_inspect::instance_path(doc, rf),
+            );
+            let kind = if l.color[3] < 0.5 {
+                "PointLight"
+            } else if l.color[3] < 1.5 {
+                "SpotLight"
+            } else {
+                "SurfaceLight"
+            }
+            .to_string();
+            let shadow_mode = if l.extra[2] <= 0.5 {
+                "Unshadowed".to_string()
+            } else if l.extra[3] >= 0.0 {
+                format!("ShadowMap (slot {})", l.extra[3].round() as i32)
+            } else {
+                "VoxelOcc raymarch".to_string()
+            };
+            let rgb = [l.color[0], l.color[1], l.color[2]];
+            let brightness = rgb[0].max(rgb[1]).max(rgb[2]);
+            local_lights.push(LocalLightHit {
+                instance_ref: r,
+                path,
+                kind,
+                distance: dist,
+                range,
+                brightness,
+                color: rgb,
+                shadow_mode,
+            });
+        }
+        local_lights.sort_by(|a, b| a.distance.total_cmp(&b.distance));
+
+        let mut active_postfx = Vec::new();
+        if pf.dof[3] > 0.0 || pf.dof[2] > 0.0 {
+            active_postfx.push(format!("DepthOfField (far={:.2}, near={:.2})", pf.dof[3], pf.dof[2]));
+        }
+        if pf.bloom_allowed && pf.bloom_intensity > 0.0001 {
+            active_postfx.push(format!(
+                "Bloom (int={:.2}, thresh={:.2}, size={:.0})",
+                pf.bloom_intensity, pf.bloom_threshold, pf.bloom_size
+            ));
+        }
+        if pf.sun_rays_enabled && pf.sun_rays_intensity > 0.0 {
+            active_postfx.push(format!("SunRays (int={:.2})", pf.sun_rays_intensity));
+        }
+        if pf.blur_size > 0.0 {
+            active_postfx.push(format!("Blur (size={:.1})", pf.blur_size));
+        }
+        if pf.cc_enabled {
+            active_postfx.push(format!(
+                "ColorCorrection (br={:.2}, ct={:.2}, sat={:.2})",
+                pf.cc_brightness, pf.cc_contrast, pf.cc_saturation
+            ));
+        }
+
+        LightingAttribution {
+            world_pos: world_pos.to_array(),
+            sun_cascade,
+            sun_irradiance: g.sun_dir[3],
+            sun_shadows_enabled: g.bloom[2] > 0.5,
+            lightgrid_skylight,
+            lightgrid_sun,
+            env_diffuse_scale: g.sky_grad[0][3],
+            env_specular_scale: g.env_spec[0],
+            env_probe_blend: g.env_spec[3],
+            fog_enabled: g.fog[2] > 0.5,
+            atmosphere_density: g.atmos[3],
+            local_lights,
+            active_postfx,
+        }
+    }
+
     fn ensure_target(&mut self, rs: &egui_wgpu::RenderState, size: [u32; 2], samples: u32) {
         if self.target.as_ref().is_some_and(|t| t.size == size && t.samples == samples) {
             return;
         }
         if self.try_make_target(rs, size, samples) {
             return;
+        }
+        if samples > 1 {
+            self.msaa_unavailable = true;
         }
         // Reclaim optional mip caches, inactive sample-count passes, and old
         // full-res targets so the 1× fallback allocation actually has room.
@@ -7031,8 +7491,11 @@ impl Renderer {
                 }
             }
         }
-        let pass = self.world_gui[slot]
-            .get_or_insert_with(|| crate::world_gui::WorldGuiPass::new(&rs.device, &rs.queue, DISPLAY_FORMAT, t.samples));
+        let pass = self.world_gui[slot].get_or_insert_with(|| {
+            crate::with_shader_stack(|| {
+                crate::world_gui::WorldGuiPass::new(&rs.device, &rs.queue, DISPLAY_FORMAT, t.samples)
+            })
+        });
         pass.font_texture_update = Some(font_texture_update);
         pass.sun_atlas = self.sun.atlas_view.clone();
         pass.sun_grid = self.lightgrid_view.clone();
@@ -7046,6 +7509,16 @@ impl Renderer {
             .post_encoder
             .get_or_insert_with(|| rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("viewport post") }));
         pass.effects(rs, encoder, &t.hdr_view, t.size, &t.depth, batches, fx, tone_curve, self.gui_fog.0, self.gui_fog.1, self.gui_exposure);
+        if self.pixel_probe.is_recording() && (!batches.is_empty() || fx.is_some()) {
+            self.pixel_probe.tap_tex(
+                encoder,
+                crate::pixel_probe::TAP_WORLD_GUI,
+                &t.hdr,
+                t.size,
+                crate::pixel_probe::TapFormat::SceneRgb10a2,
+                format!("{} world gui batch(es)", batches.len()),
+            );
+        }
     }
 
     /// Draws visible `ForceField` instances into the scene HDR target before
@@ -7094,6 +7567,16 @@ impl Renderer {
             self.gui_exposure,
             list,
         );
+        if self.pixel_probe.is_recording() {
+            self.pixel_probe.tap_tex(
+                encoder,
+                crate::pixel_probe::TAP_FORCEFIELD,
+                &t.hdr,
+                t.size,
+                crate::pixel_probe::TapFormat::SceneRgb10a2,
+                format!("{} forcefield(s)", list.len()),
+            );
+        }
     }
 
     /// Records the post chain of the frame `render` recorded (PostFx:
@@ -7112,7 +7595,17 @@ impl Renderer {
         if let Some(target) = self.target.as_ref() {
             // (its uniforms are written to the queue here, and land before
             // the submit that carries these commands)
-            self.postfx.encode(&rs.device, &rs.queue, &mut encoder, &target.display_view, &self.last_postfx, true);
+            let probe = self.pixel_probe.is_recording().then_some(&self.pixel_probe);
+            self.postfx.encode(
+                &rs.device,
+                &rs.queue,
+                &mut encoder,
+                &target.display,
+                &target.display_view,
+                &self.last_postfx,
+                true,
+                probe,
+            );
         }
         crate::render_thread::perform(&rs.queue, vec![encoder], None);
     }
@@ -7209,6 +7702,16 @@ impl Renderer {
         if list.is_empty() {
             return;
         }
+        let borrowed: Vec<crate::highlight::HighlightDrawRef<'_>> = list.iter().take(crate::highlight::MAX).map(|h| h.as_ref()).collect();
+        self.draw_highlights_borrowed(rs, &borrowed);
+    }
+
+    /// Borrowed variant of [`draw_highlights`] that avoids cloning large
+    /// selection/hover `Vec<Ref>` slices every frame.
+    pub fn draw_highlights_borrowed(&mut self, rs: &egui_wgpu::RenderState, list: &[crate::highlight::HighlightDrawRef<'_>]) {
+        if list.is_empty() {
+            return;
+        }
         self.pool.flush();
         let Some(t) = self.target.as_ref() else { return };
         let slot = sample_slot(t.samples);
@@ -7225,10 +7728,17 @@ impl Renderer {
             })
         });
         let planes = frustum(self.last_cull_vp);
-        let mut work = Vec::new();
-        for h in list.iter().take(crate::highlight::MAX) {
-            let mut entries: Vec<(usize, crate::highlight::Inst)> = Vec::new();
-            for r in &h.items {
+        pass.scratch_insts.clear();
+        pass.scratch_runs.clear();
+        let mut work: Vec<crate::highlight::PreparedHighlight<'_>> = Vec::with_capacity(list.len().min(crate::highlight::MAX));
+        for &h in list.iter().take(crate::highlight::MAX) {
+            pass.scratch_entries.clear();
+            pass.scratch_entries.reserve(h.items.len());
+            let mut single_slot = true;
+            let mut first_slot = usize::MAX;
+            let mut all_have_bounds = true;
+            let (mut wlo, mut whi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+            for r in h.items {
                 let Some(item) = self.items.get(r) else { continue };
                 for d in &item.draws {
                     // (decals are skipped: the part's own shape is enough;
@@ -7244,38 +7754,104 @@ impl Renderer {
                     if !m.storage && !sphere_visible(&planes, d.xf.pos, radius_of(d)) {
                         continue;
                     }
-                    let raw = to_raw(d, 0.0);
-                    let bias = item.bias;
-                    entries.push((ms, crate::highlight::Inst { r0: raw.r0, r1: raw.r1, r2: raw.r2, size: [raw.size[0], raw.size[1], raw.size[2], bias] }));
+                    if all_have_bounds {
+                        if let Some((blo, bhi)) = m.screen_bounds() {
+                            let mid = (blo + bhi) * 0.5 * d.size;
+                            let half = ((bhi - blo) * 0.5 * d.size).abs();
+                            let rot = d.xf.rot;
+                            let center = d.xf.pos + rot.x_axis * mid.x + rot.y_axis * mid.y + rot.z_axis * mid.z;
+                            let ext = rot.x_axis.abs() * half.x + rot.y_axis.abs() * half.y + rot.z_axis.abs() * half.z;
+                            wlo = wlo.min(center - ext);
+                            whi = whi.max(center + ext);
+                        } else {
+                            all_have_bounds = false;
+                        }
+                    }
+                    if first_slot == usize::MAX {
+                        first_slot = ms;
+                    } else if ms != first_slot {
+                        single_slot = false;
+                    }
+                    let rot = d.xf.rot;
+                    let pos = d.xf.pos;
+                    pass.scratch_entries.push((
+                        ms,
+                        crate::highlight::Inst {
+                            r0: [rot.x_axis.x, rot.x_axis.y, rot.x_axis.z, pos.x],
+                            r1: [rot.y_axis.x, rot.y_axis.y, rot.y_axis.z, pos.y],
+                            r2: [rot.z_axis.x, rot.z_axis.y, rot.z_axis.z, pos.z],
+                            size: [d.size.x, d.size.y, d.size.z, item.bias],
+                        },
+                    ));
                 }
             }
-            if entries.is_empty() {
+            if pass.scratch_entries.is_empty() {
                 continue;
             }
-            // Group equal meshes into contiguous instanced draws so big Models
-            // render in a handful of GPU draw calls instead of one per part.
-            entries.sort_unstable_by_key(|e| e.0);
-            let mut runs: Vec<(&Mesh, std::ops::Range<u32>)> = Vec::new();
-            let mut insts: Vec<crate::highlight::Inst> = Vec::with_capacity(entries.len());
-            let mut cur_slot = usize::MAX;
-            let mut cur_start = 0u32;
-            for (idx, (ms, inst)) in entries.into_iter().enumerate() {
-                let i = idx as u32;
-                if ms != cur_slot {
-                    if cur_slot != usize::MAX {
-                        runs.push((&self.meshes[cur_slot], cur_start..i));
-                    }
-                    cur_slot = ms;
-                    cur_start = i;
+            let run_start_idx = pass.scratch_runs.len();
+            let inst_base = pass.scratch_insts.len() as u32;
+            pass.scratch_insts.reserve(pass.scratch_entries.len());
+            if single_slot {
+                // Fast path: all selected parts share one mesh (e.g. plain Blocks) — skip sorting.
+                for &(_, inst) in &pass.scratch_entries {
+                    pass.scratch_insts.push(inst);
                 }
-                insts.push(inst);
+                let inst_end = pass.scratch_insts.len() as u32;
+                pass.scratch_runs.push((first_slot, inst_base..inst_end));
+            } else {
+                // Group equal meshes into contiguous instanced draws so big Models
+                // render in a handful of GPU draw calls instead of one per part.
+                pass.scratch_entries.sort_unstable_by_key(|e| e.0);
+                let mut cur_slot = usize::MAX;
+                let mut cur_start = inst_base;
+                for &(ms, inst) in &pass.scratch_entries {
+                    let i = pass.scratch_insts.len() as u32;
+                    if ms != cur_slot {
+                        if cur_slot != usize::MAX {
+                            pass.scratch_runs.push((cur_slot, cur_start..i));
+                        }
+                        cur_slot = ms;
+                        cur_start = i;
+                    }
+                    pass.scratch_insts.push(inst);
+                }
+                if cur_slot != usize::MAX {
+                    let inst_end = pass.scratch_insts.len() as u32;
+                    pass.scratch_runs.push((cur_slot, cur_start..inst_end));
+                }
             }
-            if cur_slot != usize::MAX {
-                runs.push((&self.meshes[cur_slot], cur_start..insts.len() as u32));
-            }
-            work.push((h, runs, insts));
+            let run_end_idx = pass.scratch_runs.len();
+            work.push(crate::highlight::PreparedHighlight {
+                draw: h,
+                runs: run_start_idx..run_end_idx,
+                world_bounds: all_have_bounds.then_some((wlo, whi)),
+            });
         }
-        pass.draw(&rs.device, &rs.queue, t.size, t.samples, &t.depth, &t.display_view, self.last_view_proj, &work);
+        pass.draw(
+            &rs.device,
+            &rs.queue,
+            t.size,
+            t.samples,
+            &t.depth,
+            &t.display_view,
+            self.last_view_proj,
+            &self.meshes,
+            &work,
+        );
+        if self.pixel_probe.is_recording() && !work.is_empty() {
+            let mut enc = rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("pixel probe tap highlights"),
+            });
+            self.pixel_probe.tap_tex(
+                &mut enc,
+                crate::pixel_probe::TAP_HIGHLIGHTS,
+                &t.display,
+                t.size,
+                crate::pixel_probe::TapFormat::DisplayRgba8,
+                format!("{} highlight group(s)", work.len()),
+            );
+            crate::render_thread::perform(&rs.queue, vec![enc], None);
+        }
     }
 
     /// 3D viewport adornments (collaborator camera gizmos, adorn.rs) drawn
@@ -7289,6 +7865,20 @@ impl Renderer {
             crate::with_shader_stack(|| crate::adorn::AdornPass::new(&rs.device, &rs.queue, DISPLAY_FORMAT, t.samples))
         });
         pass.draw(&rs.device, &rs.queue, &t.depth, &t.display_view, self.last_view_proj, list);
+        if self.pixel_probe.is_recording() {
+            let mut enc = rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("pixel probe tap adorn"),
+            });
+            self.pixel_probe.tap_tex(
+                &mut enc,
+                crate::pixel_probe::TAP_ADORN,
+                &t.display,
+                t.size,
+                crate::pixel_probe::TapFormat::DisplayRgba8,
+                format!("{} adornment(s)", list.len()),
+            );
+            crate::render_thread::perform(&rs.queue, vec![enc], None);
+        }
     }
 
     /// The last frame's fog (`Globals::fog`) and its linear colour, as
@@ -7341,10 +7931,14 @@ impl Renderer {
         if samples == 2 && !supports_two_samples(rs) {
             samples = 1;
         }
-        // (no multisampled textures to sample on OpenGL: gpu_caps.rs; also
-        // stay at 1× once VRAM has hit OOM so Automatic quality never triggers
-        // a 4× MSAA target reallocation that fails)
-        if !self.caps.sampled_msaa() || crate::gpu_health::oom_seen() {
+        // (no multisampled textures to sample on OpenGL/mobile: gpu_caps.rs; also
+        // stay at 1× once VRAM has hit OOM or an MSAA target allocation failed so
+        // Automatic/manual quality never retries a failing MSAA reallocation)
+        if cfg!(any(target_os = "ios", target_os = "android"))
+            || !self.caps.sampled_msaa()
+            || self.msaa_unavailable
+            || crate::gpu_health::oom_seen()
+        {
             samples = 1;
         }
         self.ensure_target(rs, size, samples);
@@ -7355,6 +7949,9 @@ impl Renderer {
             return self.texture_id;
         };
         samples = t.samples;
+        if self.pixel_probe.shader_probe_active() {
+            self.ensure_probe_pipelines(rs, samples);
+        }
         if frame.probe.as_ref().is_some_and(|pf| pf.tasks.iter().any(|t| matches!(t, env_probe_gpu::Task::Face(_)))) {
             self.ensure_pipelines(rs, self.probe_samples);
         }
@@ -7622,7 +8219,7 @@ impl Renderer {
         };
         // Each shadowed light's position and reach (its range around the
         // whole emitting rectangle, as its shadow pass below).
-        let lit_reach: Vec<(Vec3, f32)> = if self.reduced {
+        let lit_reach: Vec<(Vec3, f32)> = if self.reduced || self.lshadow.disabled {
             Vec::new()
         } else {
             frame.lights[..frame.lights.len().min(rustudio_core::mech::MAX_LIGHTS)]
@@ -7927,8 +8524,45 @@ impl Renderer {
             }
         }
 
+        if self.pixel_probe.is_recording() {
+            let (backend, binding_tier, _) = self.pixel_inspect_env_info();
+            let lighting_style = if globals.sun_color[3] < 0.5 {
+                "Realistic".to_string()
+            } else {
+                "Soft".to_string()
+            };
+            let tonemap = if globals.params[2] > 0.5 {
+                "Retro".to_string()
+            } else {
+                "Default (Filmic/ACES)".to_string()
+            };
+            let disp_size = self.target.as_ref().map_or(size, |t| t.size);
+            self.pixel_probe.update_frame_meta(
+                backend,
+                binding_tier,
+                samples,
+                lighting_style,
+                tonemap,
+                self.gui_exposure,
+                disp_size,
+            );
+        }
+        let probe_active = self.pixel_probe.shader_probe_active();
+        let probe_bg = if probe_active {
+            self.pixel_probe.probe_bind_group().cloned()
+        } else {
+            None
+        };
+
         let target = self.target.as_ref()?;
-        let viewport = self.pipelines[sample_slot(samples)].as_ref()?;
+        let normal_viewport = self.pipelines[sample_slot(samples)].as_ref()?;
+        let viewport = if probe_active {
+            self.probe_pipelines[sample_slot(samples)]
+                .as_ref()
+                .unwrap_or(normal_viewport)
+        } else {
+            normal_viewport
+        };
         // (the probe's faces draw with the probe_samples set: below)
         let probe_viewport = self.pipelines[sample_slot(self.probe_samples)].as_ref();
         let cloud_slot = sample_slot(samples);
@@ -7951,15 +8585,18 @@ impl Renderer {
                     None => (&self.globals_layout, &self.globals_bg),
                 };
                 let clouds = self.clouds[cloud_slot].get_or_insert_with(|| {
-                    crate::clouds::CloudsGpu::new(
-                        device,
-                        queue,
-                        globals_layout,
-                        &shader_source(self.reduced, self.tight, self.caps.storage_buffers(), full_mat_params(&self.caps)),
-                        SCENE_FORMAT,
-                        DEPTH_FORMAT,
-                        samples,
-                    )
+                    let src = shader_source(self.reduced, self.tight, self.caps.storage_buffers(), full_mat_params(&self.caps));
+                    crate::with_shader_stack(|| {
+                        crate::clouds::CloudsGpu::new(
+                            device,
+                            queue,
+                            globals_layout,
+                            &src,
+                            SCENE_FORMAT,
+                            DEPTH_FORMAT,
+                            samples,
+                        )
+                    })
                 });
                 clouds.encode(device, queue, &mut encoder, globals_bg, look, -frame.globals.sun_dir[1], target.size);
             }
@@ -7970,6 +8607,9 @@ impl Renderer {
             }
         }
         crate::gpu_timing::mark(&mut encoder, "gpu: clouds");
+        if frame.shadows {
+            self.sun.clear_atlas_if_needed(&mut encoder);
+        }
         let r_scope = rustudio_core::bench::scope("r_sun_encode");
         for (ci, cascade) in frame.sun_cascades.iter().enumerate() {
             if !sun_due[ci] {
@@ -8168,12 +8808,12 @@ impl Renderer {
             };
             // This frame's moving parts and the grass (its blades depend on
             // the camera's distance).
-            let draw_moving = |pass: &mut wgpu::RenderPass| {
+            let draw_moving = |pass: &mut wgpu::RenderPass, include_skinned_static: bool| {
                 cast_bound.set(UNBOUND);
                 pass.set_pipeline(&self.shadow);
                 pass.set_bind_group(0, &self.shadow_globals_bg, &[]);
                 self.sun.bind(pass, ci);
-                if ci > 0 && SunCache::on() {
+                if include_skinned_static {
                     pass.set_vertex_buffer(1, self.static_buf.slice(..));
                     for r in shadow_ranges.iter().filter(|r| skinned(r.0)) {
                         cast(pass, r.0, r.1..r.2);
@@ -8183,7 +8823,7 @@ impl Renderer {
                 for r in &moving_ranges {
                     cast(pass, r.0, r.1..r.2);
                 }
-                if ci > 0 && SunCache::on() && !shadow_cutout_ranges.is_empty() {
+                if include_skinned_static && !shadow_cutout_ranges.is_empty() {
                     pass.set_vertex_buffer(1, self.static_buf.slice(..));
                     cast_cutout_list(pass, &shadow_cutout_ranges, Some(true));
                 }
@@ -8195,7 +8835,8 @@ impl Renderer {
             };
             // Cascade 0 follows the camera (redrawn every frame anyway, and
             // small); 1..3 snap and hold still.
-            if ci > 0 && SunCache::on() {
+            let mut used_cache = false;
+            if ci > 0 && self.sun_cache.enabled() {
                 let key = {
                     use std::hash::{Hash, Hasher};
                     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -8207,26 +8848,30 @@ impl Renderer {
                     cascade.centre.to_array().map(f32::to_bits).hash(&mut h);
                     h.finish()
                 };
-                let slot = self.sun_cache.slot(device, ci, side);
-                if slot.key != Some(key) {
-                    slot.key = Some(key);
-                    slot.planes = [sp[0], sp[1], sp[2], sp[3]];
-                    rustudio_core::bench::add("sun_cache_redraw", 0.0, 1);
-                    let mut pass = depth_pass(&mut encoder, &slot.view, "sun cascade static casters");
-                    draw_static(&mut pass, false);
-                    drop(pass);
-                    crate::gpu_timing::mark(&mut encoder, "gpu: sun cache redraw");
+                if let Some(slot) = self.sun_cache.slot(device, ci, side) {
+                    if slot.key != Some(key) {
+                        slot.key = Some(key);
+                        slot.planes = [sp[0], sp[1], sp[2], sp[3]];
+                        rustudio_core::bench::add("sun_cache_redraw", 0.0, 1);
+                        let mut pass = depth_pass(&mut encoder, &slot.view, "sun cascade static casters");
+                        draw_static(&mut pass, false);
+                        drop(pass);
+                        crate::gpu_timing::mark(&mut encoder, "gpu: sun cache redraw");
+                    }
+                    if let (Some(pipe), Some(slot)) = (self.sun_cache.pipe.as_ref(), self.sun_cache.slots[ci].as_ref()) {
+                        let mut pass = depth_pass(&mut encoder, &self.shadow_view, "sun shadow cascade");
+                        pass.set_pipeline(pipe);
+                        pass.set_bind_group(0, &slot.bg, &[]);
+                        pass.draw(0..3, 0..1);
+                        draw_moving(&mut pass, true);
+                        used_cache = true;
+                    }
                 }
-                let slot = self.sun_cache.slots[ci].as_ref().expect("sun cache slot");
-                let mut pass = depth_pass(&mut encoder, &self.shadow_view, "sun shadow cascade");
-                pass.set_pipeline(&self.sun_cache.pipe);
-                pass.set_bind_group(0, &slot.bg, &[]);
-                pass.draw(0..3, 0..1);
-                draw_moving(&mut pass);
-            } else {
+            }
+            if !used_cache {
                 let mut pass = depth_pass(&mut encoder, &self.shadow_view, "sun shadow cascade");
                 draw_static(&mut pass, true);
-                draw_moving(&mut pass);
+                draw_moving(&mut pass, false);
             }
             crate::gpu_timing::mark(&mut encoder, if ci == 0 { "gpu: sun cascade 0 draw" } else { "gpu: sun cascade 1-3 draw" });
             self.sun.blur(&mut encoder, cascade, ci);
@@ -8983,12 +9628,15 @@ impl Renderer {
             pass.set_bind_group(2, &target.glass_bg, &[]);
             pass.set_bind_group(0, &self.globals_bg, &[]);
             pass.set_bind_group(1, &self.textures[0], &[]);
+            if let Some(bg) = probe_bg.as_ref() {
+                pass.set_bind_group(3, bg, &[]);
+            }
 
             // Loaded meshes are two-sided unless mesh_cull_slot culls them
             // (file meshes, unless a MeshPart is DoubleSided: as Studio).
             let low_opaque = frame.quality.filter(|profile| profile.detail() < 2.0 && viewport.has_opaque_low());
             static NO_PLAIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            let no_debug_view = viewport.opaque_plain.is_some() && frame.globals.sky_rot[2] <= 0.5 && !*NO_PLAIN.get_or_init(|| std::env::var_os("RUSTUDIO_NO_PLAIN_PIPELINE").is_some());
+            let no_debug_view = (viewport.plain_spec_enabled || viewport.opaque_plain.is_some()) && frame.globals.sky_rot[2] <= 0.5 && !*NO_PLAIN.get_or_init(|| std::env::var_os("RUSTUDIO_NO_PLAIN_PIPELINE").is_some());
             let plain_spec = if no_debug_view { viewport.plain_for(device, spec_mask(&globals)) } else { None };
             let opaque_pipe = |key: (usize, usize), instances: &[InstanceRaw]| {
                 let culls_back = self.culls_back(key.0);
@@ -9217,10 +9865,23 @@ impl Renderer {
             }
         }
         crate::gpu_timing::mark(&mut encoder, "gpu: scene (opaque, terrain, blends)");
+        if self.pixel_probe.is_recording() {
+            self.pixel_probe.tap_tex(
+                &mut encoder,
+                crate::pixel_probe::TAP_SCENE,
+                &target.hdr,
+                target.size,
+                crate::pixel_probe::TapFormat::SceneRgb10a2,
+                format!("{} draw call(s){}", calls, if split { "" } else { " (incl. transparents)" }),
+            );
+            if !split {
+                self.pixel_probe.copy_shader_probe(&mut encoder);
+            }
+        }
         drop(r_scope);
         if split {
-            let u = viewport.water.uniforms(&frame.water, target.size);
-            queue.write_buffer(&viewport.water.buf, 0, bytemuck::bytes_of(&u));
+            let u = normal_viewport.water.uniforms(&frame.water, target.size);
+            queue.write_buffer(&normal_viewport.water.buf, 0, bytemuck::bytes_of(&u));
             encoder.copy_texture_to_texture(
                 target.hdr.as_image_copy(),
                 target.scene_copy.as_image_copy(),
@@ -9258,6 +9919,9 @@ impl Renderer {
                 pass.set_pipeline(viewport.water_pipeline(device));
                 pass.set_bind_group(0, &self.globals_bg, &[]);
                 pass.set_bind_group(2, &target.water_bg, &[]);
+                if let Some(bg) = probe_bg.as_ref() {
+                    pass.set_bind_group(3, bg, &[]);
+                }
                 unbind();
                 if !water_runs.is_empty() {
                     pass.set_vertex_buffer(1, self.instance_buf.slice(..));
@@ -9293,7 +9957,7 @@ impl Renderer {
                         ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
                     depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None, multiview_mask: None,
                 });
-                pass.set_pipeline(viewport.glass_resolve(device));
+                pass.set_pipeline(normal_viewport.glass_resolve(device));
                 pass.set_bind_group(0, &self.globals_bg, &[]);
                 pass.set_bind_group(1, &target.ssao_bgs[0], &[]);
                 pass.draw(0..3, 0..1);
@@ -9301,10 +9965,28 @@ impl Renderer {
             {
                 let mut pass = scene_pass(&mut encoder, "see-through", false, true, true);
                 pass.set_bind_group(0, &self.globals_bg, &[]);
+                if let Some(bg) = probe_bg.as_ref() {
+                    pass.set_bind_group(3, bg, &[]);
+                }
                 see_through(&mut pass, &mut calls);
                 lines(&mut pass);
             }
             crate::gpu_timing::mark(&mut encoder, "gpu: water, glass, split see-through");
+            if self.pixel_probe.is_recording() {
+                self.pixel_probe.tap_tex(
+                    &mut encoder,
+                    crate::pixel_probe::TAP_SPLIT,
+                    &target.hdr,
+                    target.size,
+                    crate::pixel_probe::TapFormat::SceneRgb10a2,
+                    format!(
+                        "water={}, glass={}",
+                        water_seen || !water_runs.is_empty() || has_chunk_water,
+                        has_glass
+                    ),
+                );
+                self.pixel_probe.copy_shader_probe(&mut encoder);
+            }
         }
         stats.draw_calls = calls;
         // SSAO, then its multiply into the scene.
@@ -9338,16 +10020,16 @@ impl Renderer {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
-                pass.set_pipeline(viewport.ssao_down(device));
+                pass.set_pipeline(normal_viewport.ssao_down(device));
                 pass.set_bind_group(0, &self.globals_bg, &[]);
                 pass.set_bind_group(1, &target.ssao_bgs[0], &[]);
                 pass.draw(0..3, 0..1);
             }
             let steps: [(&str, &wgpu::RenderPipeline, usize, &wgpu::TextureView, bool); 4] = [
-                ("ssao", viewport.ssao_main(device), 1, &target.ssao_views[0], true),
-                ("ssao blur across", viewport.ssao_blur_x(device), 2, &target.ssao_views[1], true),
-                ("ssao blur down", viewport.ssao_blur_y(device), 3, &target.ssao_views[0], true),
-                ("ssao apply", viewport.ssao_apply(device), 4, &target.hdr_view, false),
+                ("ssao", normal_viewport.ssao_main(device), 1, &target.ssao_views[0], true),
+                ("ssao blur across", normal_viewport.ssao_blur_x(device), 2, &target.ssao_views[1], true),
+                ("ssao blur down", normal_viewport.ssao_blur_y(device), 3, &target.ssao_views[0], true),
+                ("ssao apply", normal_viewport.ssao_apply(device), 4, &target.hdr_view, false),
             ];
             for (label, pipeline, bg, view, clear) in steps {
                 if label == "ssao apply" && (std::env::var_os("RUSTUDIO_TERRAIN_CAPTURE_NO_AO").is_some() || std::env::var_os("RUSTUDIO_TERRAIN_CAPTURE_ID").is_some()) { continue; }
@@ -9371,6 +10053,16 @@ impl Renderer {
                 pass.set_bind_group(0, &self.globals_bg, &[]);
                 pass.set_bind_group(1, &target.ssao_bgs[bg], &[]);
                 pass.draw(0..3, 0..1);
+            }
+            if self.pixel_probe.is_recording() {
+                self.pixel_probe.tap_tex(
+                    &mut encoder,
+                    crate::pixel_probe::TAP_SSAO,
+                    &target.hdr,
+                    target.size,
+                    crate::pixel_probe::TapFormat::SceneRgb10a2,
+                    String::new(),
+                );
             }
         }
         crate::gpu_timing::mark(&mut encoder, "gpu: ssao");
@@ -9444,8 +10136,8 @@ impl Renderer {
 /// Place B redrew 1.3M static caster triangles a frame, Studio's Play drew
 /// 60-68k (stats().ShadowsTriangleCount). RUSTUDIO_SHADOW_CACHE=0: off.
 struct SunCache {
-    bgl: wgpu::BindGroupLayout,
-    pipe: wgpu::RenderPipeline,
+    bgl: Option<wgpu::BindGroupLayout>,
+    pipe: Option<wgpu::RenderPipeline>,
     slots: [Option<SunCacheSlot>; crate::sun_shadow::CASCADES],
 }
 
@@ -9460,11 +10152,28 @@ struct SunCacheSlot {
 
 impl SunCache {
     fn on() -> bool {
+        if cfg!(any(target_os = "ios", target_os = "android")) {
+            return false;
+        }
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| std::env::var("RUSTUDIO_SHADOW_CACHE").ok().as_deref() != Some("0"))
     }
 
+    fn enabled(&self) -> bool {
+        self.pipe.is_some()
+    }
+
     fn new(device: &wgpu::Device) -> Self {
+        // Mobile GPUs and OpenGL/GLES backends skip the cached-depth restore
+        // pass (`@builtin(frag_depth)` breaks early-Z / TBDR depth compression
+        // and triggers validation/driver bugs on PowerVR & GLES).
+        if !Self::on() || device.adapter_info().backend == wgpu::Backend::Gl {
+            return SunCache {
+                bgl: None,
+                pipe: None,
+                slots: std::array::from_fn(|_| None),
+            };
+        }
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sun cache"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -9518,7 +10227,7 @@ fn fs(@builtin(position) p: vec4<f32>) -> @builtin(frag_depth) f32 {
             multiview_mask: None,
             cache: crate::pipeline_cache::current(),
         });
-        SunCache { bgl, pipe, slots: std::array::from_fn(|_| None) }
+        SunCache { bgl: Some(bgl), pipe: Some(pipe), slots: std::array::from_fn(|_| None) }
     }
 
     /// Drops the cached cascades that one of these changed casters reaches.
@@ -9533,8 +10242,11 @@ fn fs(@builtin(position) p: vec4<f32>) -> @builtin(frag_depth) f32 {
     }
 
     /// Cascade `ci`'s slot, at least `side` texels square.
-    fn slot(&mut self, device: &wgpu::Device, ci: usize, side: u32) -> &mut SunCacheSlot {
+    fn slot(&mut self, device: &wgpu::Device, ci: usize, side: u32) -> Option<&mut SunCacheSlot> {
+        let bgl = self.bgl.as_ref()?;
         if self.slots[ci].as_ref().is_none_or(|s| s.side < side) {
+            let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+            let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
             let tex = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("sun cascade cache"),
                 size: wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
@@ -9548,12 +10260,22 @@ fn fs(@builtin(position) p: vec4<f32>) -> @builtin(frag_depth) f32 {
             let view = tex.create_view(&Default::default());
             let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("sun cache"),
-                layout: &self.bgl,
+                layout: bgl,
                 entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) }],
             });
+            let val_err = crate::gpu_caps::pop_error_scope(val_scope);
+            let oom_err = crate::gpu_caps::pop_error_scope(oom_scope);
+            if let Some(err) = oom_err {
+                crate::gpu_health::mark_oom("sun cascade cache", &err.to_string());
+                return None;
+            }
+            if let Some(err) = val_err {
+                log::warn!(target: "rustudio::gpu", "sun cascade cache allocation failed ({side}x{side}): {err}");
+                return None;
+            }
             self.slots[ci] = Some(SunCacheSlot { planes: [glam::Vec4::ZERO; 4], side, view, bg, key: None });
         }
-        self.slots[ci].as_mut().expect("sun cache slot")
+        self.slots[ci].as_mut()
     }
 }
 
@@ -10567,7 +11289,14 @@ fn reduce_bindings<T>(reduced: bool, tight: bool, mut entries: Vec<T>, binding: 
 /// `//#if STORAGE_LIGHTS` / `//#if FULL_MAT_PARAMS` / `//#else` / `//#endif`
 /// blocks: the first branch when the flag is on, the second when off.
 /// The full source is shader.wgsl's code unchanged.
-fn select_bindings(src: &str, reduced: bool, tight: bool, storage_lights: bool, full_mat: bool) -> String {
+fn select_bindings(
+    src: &str,
+    reduced: bool,
+    tight: bool,
+    storage_lights: bool,
+    full_mat: bool,
+    pixel_probe: bool,
+) -> String {
     let mut out = String::with_capacity(src.len());
     // Active block: Some((flag_enabled, in_then_branch)).
     let mut branch: Option<(bool, bool)> = None;
@@ -10593,6 +11322,11 @@ fn select_bindings(src: &str, reduced: bool, tight: bool, storage_lights: bool, 
                 branch = Some((full_mat, true));
                 continue;
             }
+            "//#if PIXEL_PROBE" => {
+                assert!(branch.is_none(), "nested //#if");
+                branch = Some((pixel_probe, true));
+                continue;
+            }
             "//#else" => {
                 let (flag, in_then) = branch.expect("//#else without //#if");
                 assert!(in_then, "duplicate //#else");
@@ -10615,7 +11349,17 @@ fn select_bindings(src: &str, reduced: bool, tight: bool, storage_lights: bool, 
 }
 
 fn shader_source(reduced: bool, tight: bool, storage_lights: bool, full_mat: bool) -> String {
-    select_bindings(&shader_source_all(), reduced, tight, storage_lights, full_mat)
+    shader_source_opt(reduced, tight, storage_lights, full_mat, false)
+}
+
+fn shader_source_opt(
+    reduced: bool,
+    tight: bool,
+    storage_lights: bool,
+    full_mat: bool,
+    pixel_probe: bool,
+) -> String {
+    select_bindings(&shader_source_all(), reduced, tight, storage_lights, full_mat, pixel_probe)
 }
 
 fn shader_source_all() -> String {
@@ -11530,7 +12274,9 @@ mod gles_shader_tests {
             "fs_part_enc",
             "fs_part_cutout_test",
             "fs_part_opaque_low",
+            "fs_part_opaque_shadowed",
             "fs_decal_low_enc",
+            "fs_decal_low_shadowed_enc",
             "fs_terrain",
             "fs_terrain_enc",
             "fs_grass",

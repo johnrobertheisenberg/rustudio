@@ -150,19 +150,43 @@ pub fn parse_avatar(user_id: u64, v: &serde_json::Value) -> AvatarInfo {
         col("leftLegColor3", "leftLegColor"),
         col("rightLegColor3", "rightLegColor"),
     ];
-    // avatar-fetch lists worn items as assetAndAssetTypeIds (ids only).
+    // avatar-fetch lists worn items as assetAndAssetTypeIds (ids only), and may
+    // carry top-level `accessoryRefinements` or sibling `assets[].meta`.
+    let mut refinements: std::collections::HashMap<u64, AccessoryMeta> = std::collections::HashMap::new();
+    if let Some(map) = v.get("accessoryRefinements").and_then(|m| m.as_object()) {
+        for (k, val) in map {
+            if let Ok(id) = k.parse::<u64>() {
+                refinements.insert(id, parse_meta(Some(val)));
+            }
+        }
+    }
+    if let Some(arr) = v.get("accessoryRefinements").and_then(|a| a.as_array()) {
+        for item in arr {
+            if let Some(id) = item.get("assetId").or_else(|| item.get("id")).and_then(|x| x.as_u64()) {
+                let m = parse_meta(item.get("meta").or(Some(item)));
+                refinements.insert(id, m);
+            }
+        }
+    }
     let fetched: Vec<WornAsset> = v
         .get("assetAndAssetTypeIds")
         .and_then(|a| a.as_array())
         .map(|list| {
             list.iter()
                 .filter_map(|a| {
+                    let id = a.get("assetId")?.as_u64()?;
+                    let inline = parse_meta(a.get("meta"));
+                    let meta = if inline != AccessoryMeta::default() {
+                        inline
+                    } else {
+                        refinements.get(&id).cloned().unwrap_or(inline)
+                    };
                     Some(WornAsset {
-                        id: a.get("assetId")?.as_u64()?,
+                        id,
                         name: String::new(),
                         type_id: a.get("assetTypeId").and_then(|i| i.as_u64()).unwrap_or(0) as u32,
                         type_name: String::new(),
-                        meta: parse_meta(a.get("meta")),
+                        meta,
                     })
                 })
                 .collect()

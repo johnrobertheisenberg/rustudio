@@ -161,8 +161,39 @@ pub fn load(client: &SharedClient, log: &mut dyn FnMut(String)) -> Result<Avatar
             .and_then(|(_, text)| serde_json::from_str::<serde_json::Value>(&text).ok())
             .filter(|v| v.get("resolvedAvatarType").is_some());
         match fetched {
-            Some(v) => (id, v),
-            None => (id, c.avatar_json().map_err(|e| e.to_string())?),
+            Some(v) => {
+                // `avatar-fetch` gives resolvedAvatarType + animationAssetIds + emotes,
+                // but often omits per-accessory `meta` adjustments; merge `meta` from
+                // fresh `v2/avatar/avatar` so Accessory Adjustment (position/rotation/scale)
+                // stays in sync with avatar edits on Roblox.com.
+                let mut merged = v;
+                if let Ok(v2) = c.fetch_avatar_json_fresh().or_else(|_| c.avatar_json()) {
+                    if let Some(v2_assets) = v2.get("assets").and_then(|a| a.as_array()) {
+                        let meta_by_id: std::collections::HashMap<u64, serde_json::Value> = v2_assets
+                            .iter()
+                            .filter_map(|a| Some((a.get("id")?.as_u64()?, a.get("meta")?.clone())))
+                            .collect();
+                        if let Some(list) = merged.get_mut("assetAndAssetTypeIds").and_then(|a| a.as_array_mut()) {
+                            for item in list {
+                                if item.get("meta").is_none() {
+                                    if let Some(aid) = item.get("assetId").and_then(|x| x.as_u64()) {
+                                        if let Some(m) = meta_by_id.get(&aid) {
+                                            item["meta"] = m.clone();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                (id, merged)
+            }
+            None => (
+                id,
+                c.fetch_avatar_json_fresh()
+                    .or_else(|_| c.avatar_json())
+                    .map_err(|e| e.to_string())?,
+            ),
         }
     };
     let info = info_from_json(user_id, &json);
@@ -207,7 +238,28 @@ pub async fn load_async(client: SharedClient) -> Result<(AvatarLook, Vec<String>
         _ => None,
     };
     let json = match fetched {
-        Some(v) => v,
+        Some(mut v) => {
+            if let Ok(v2) = client_copy.avatar_json_async().await {
+                if let Some(v2_assets) = v2.get("assets").and_then(|a| a.as_array()) {
+                    let meta_by_id: std::collections::HashMap<u64, serde_json::Value> = v2_assets
+                        .iter()
+                        .filter_map(|a| Some((a.get("id")?.as_u64()?, a.get("meta")?.clone())))
+                        .collect();
+                    if let Some(list) = v.get_mut("assetAndAssetTypeIds").and_then(|a| a.as_array_mut()) {
+                        for item in list {
+                            if item.get("meta").is_none() {
+                                if let Some(aid) = item.get("assetId").and_then(|x| x.as_u64()) {
+                                    if let Some(m) = meta_by_id.get(&aid) {
+                                        item["meta"] = m.clone();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            v
+        }
         None => client_copy
             .avatar_json_async()
             .await
@@ -1259,7 +1311,13 @@ pub fn hold_accessory_refined(dom: &mut WeakDom, model: Ref, acc: Ref, meta: &Ac
         .iter()
         .any(|c| dom.get_by_ref(*c).is_some_and(|i| i.class == "WrapLayer"));
     if !is_layered {
-        scale_rigid_accessory_factor(dom, acc, handle, refinement_scale(meta.scale));
+        let head_scale = if dom.get_by_ref(part).is_some_and(|i| i.name == "Head") {
+            head_scale_from_rig(dom, model)
+        } else {
+            glam::Vec3::ONE
+        };
+        let s = refinement_scale(meta.scale) * head_scale;
+        scale_rigid_accessory_factor(dom, acc, handle, s);
     }
     let mut c0 = cf(dom, a0, "CFrame");
     if !is_layered && is_non_identity_refinement(meta) {

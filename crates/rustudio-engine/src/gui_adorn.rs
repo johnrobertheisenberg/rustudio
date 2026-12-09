@@ -8,6 +8,9 @@
 //! Drawn over the world without depth (Studio draws AlwaysOnTop ones so;
 //! the others it depth-tests).
 
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
 use egui::{Pos2, Shape, Stroke};
 use glam::{Mat3, Vec3};
 
@@ -16,6 +19,72 @@ use rustudio_core::math::Xform;
 use rustudio_render::scene::{vec3_of, xform_of};
 
 const HANDLE_R: f32 = 0.55;
+const HANDLE_HIT_SLOP_TOUCH: f32 = 28.0;
+const HANDLE_HIT_SLOP_MOUSE: f32 = 12.0;
+
+/// Recorded 2D screen-space geometry for visible `Handles` and `ArcHandles`
+/// drawn in the most recent `Gui::draw_adornments` call, enabling synchronous
+/// frame-1 touch/click hit testing without giant bounding-box false positives.
+#[derive(Default)]
+struct HandleAdornHits {
+    /// 2D screen segments `(a, b, half_width)` for `Handles` shafts/cones and
+    /// `ArcHandles` ring polylines.
+    segments: Vec<(Pos2, Pos2, f32)>,
+    /// 2D screen discs `(center, radius)` for `Handles` resize spheres / tips
+    /// and `ArcHandles` grab spheres.
+    discs: Vec<(Pos2, f32)>,
+    /// Tight per-cone screen rects for individual `Handles` movement arrowheads.
+    rects: Vec<Rect>,
+}
+
+impl HandleAdornHits {
+    fn is_empty(&self) -> bool {
+        self.segments.is_empty() && self.discs.is_empty() && self.rects.is_empty()
+    }
+
+    fn hit_test(&self, p: Pos2, slop: f32) -> bool {
+        for &(center, radius) in &self.discs {
+            let r = radius + slop;
+            if (p - center).length_sq() <= r * r {
+                return true;
+            }
+        }
+        for &(a, b, half_w) in &self.segments {
+            let r = half_w + slop;
+            if point_to_segment_dist_sq(p, a, b) <= r * r {
+                return true;
+            }
+        }
+        for rect in &self.rects {
+            if rect.expand(slop).contains(p) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn handle_hits_map() -> &'static Mutex<HashMap<usize, HandleAdornHits>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, HandleAdornHits>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[inline]
+fn point_to_segment_dist_sq(p: Pos2, a: Pos2, b: Pos2) -> f32 {
+    let ab = b - a;
+    let len_sq = ab.length_sq();
+    if len_sq <= 1e-6 {
+        return (p - a).length_sq();
+    }
+    let t = ((p - a).dot(ab) / len_sq).clamp(0.0, 1.0);
+    let closest = a + ab * t;
+    (p - closest).length_sq()
+}
+
+#[inline]
+fn seg_intersects_rect(a: Pos2, b: Pos2, rect: Rect) -> bool {
+    Rect::from_two_pos(a, b).intersects(rect)
+}
 
 pub(super) fn is_adornment(class: &str) -> bool {
     doc::is_a(class, "HandleAdornment")
@@ -142,13 +211,11 @@ fn adornee(d: &Document, a: Ref) -> Option<(Xform, Vec3)> {
         return Some((xform_of(d, ad)?, vec3_of(d.prop(ad, "Size")).unwrap_or(Vec3::ONE)));
     }
     if doc::is_a(&class, "Attachment") {
-        let parent = d.dom.get_by_ref(ad)?.parent();
-        let p_xf = xform_of(d, parent).unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
-        let local = match d.prop(ad, "CFrame") {
-            Some(Variant::CFrame(c)) => Xform::from_cframe(&c),
-            _ => Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
-        };
-        return Some((then(&p_xf, &local), Vec3::ZERO));
+        let xf = rustudio_core::attachment::world(d, ad, true).unwrap_or(Xform {
+            pos: Vec3::ZERO,
+            rot: Mat3::IDENTITY,
+        });
+        return Some((xf, Vec3::ZERO));
     }
     if class == "Model" {
         // Its parts' box, axis-aligned to the world.
@@ -241,27 +308,19 @@ fn clip_project_poly(vp: glam::Mat4, rect: Rect, pts: &[Vec3]) -> Option<Vec<Pos
     Some(screen)
 }
 
-/// Draws a 3D polyline (or closed loop) with exact camera near-plane clipping
-/// and single-stroke rendering so translucent rings have uniform alpha with no
-/// vertex overlap dots or behind-camera chord glitches.
-fn draw_clipped_polyline(
-    vp: glam::Mat4,
-    rect: Rect,
-    pts: &[Vec3],
-    closed: bool,
-    stroke: Stroke,
-    painter: &egui::Painter,
-) {
+/// Clips a 3D polyline (or closed loop) against the camera near plane and
+/// projects each visible run to 2D screen space. Returns `(runs, closed_loop)`.
+fn clip_project_polyline(vp: glam::Mat4, rect: Rect, pts: &[Vec3], closed: bool) -> (Vec<Vec<Pos2>>, bool) {
     if pts.len() < 2 {
-        return;
+        return (Vec::new(), false);
     }
     let clip: Vec<glam::Vec4> = pts.iter().map(|p| vp * p.extend(1.0)).collect();
     if closed && clip.iter().all(|c| c.w >= ADORN_NEAR_W) {
         let screen: Vec<Pos2> = clip.into_iter().map(|c| clip_to_screen(c, rect)).collect();
-        painter.add(Shape::closed_line(screen, stroke));
-        return;
+        return (vec![screen], true);
     }
     let seg_count = if closed { pts.len() } else { pts.len() - 1 };
+    let mut runs: Vec<Vec<Pos2>> = Vec::new();
     let mut run: Vec<Pos2> = Vec::new();
     for i in 0..seg_count {
         let a = clip[i];
@@ -282,7 +341,7 @@ fn draw_clipped_polyline(
                 let t = (ADORN_NEAR_W - a.w) / (b.w - a.w);
                 run.push(clip_to_screen(a + (b - a) * t, rect));
                 if run.len() >= 2 {
-                    painter.add(Shape::line(std::mem::take(&mut run), stroke));
+                    runs.push(std::mem::take(&mut run));
                 } else {
                     run.clear();
                 }
@@ -294,7 +353,7 @@ fn draw_clipped_polyline(
             }
             (false, false) => {
                 if run.len() >= 2 {
-                    painter.add(Shape::line(std::mem::take(&mut run), stroke));
+                    runs.push(std::mem::take(&mut run));
                 } else {
                     run.clear();
                 }
@@ -302,7 +361,29 @@ fn draw_clipped_polyline(
         }
     }
     if run.len() >= 2 {
-        painter.add(Shape::line(run, stroke));
+        runs.push(run);
+    }
+    (runs, false)
+}
+
+/// Draws a 3D polyline (or closed loop) with exact camera near-plane clipping
+/// and single-stroke rendering so translucent rings have uniform alpha with no
+/// vertex overlap dots or behind-camera chord glitches.
+fn draw_clipped_polyline(
+    vp: glam::Mat4,
+    rect: Rect,
+    pts: &[Vec3],
+    closed: bool,
+    stroke: Stroke,
+    painter: &egui::Painter,
+) {
+    let (runs, is_closed) = clip_project_polyline(vp, rect, pts, closed);
+    for run in runs {
+        if is_closed {
+            painter.add(Shape::closed_line(run, stroke));
+        } else {
+            painter.add(Shape::line(run, stroke));
+        }
     }
 }
 
@@ -377,10 +458,29 @@ fn extend_rect_with(bounds: &mut Option<Rect>, add: Rect) {
 }
 
 impl Gui {
+    /// Synchronous screen-space hit test against exact per-handle 2D segments,
+    /// rings, cones, and grab spheres drawn this frame for visible `Handles`
+    /// and `ArcHandles` instances.
+    ///
+    /// Uses touch-friendly screen-space slop (`28.0` dp on touch, `12.0` dp on
+    /// mouse) and avoids false hits in the empty space between rotation rings.
+    pub fn hit_test_handle_adorn(&self, pos: Pos2, touch: bool) -> bool {
+        let p = self.pointer_map.map_or(pos, |m| m * pos);
+        let slop = if touch {
+            HANDLE_HIT_SLOP_TOUCH
+        } else {
+            HANDLE_HIT_SLOP_MOUSE
+        };
+        let key = self as *const Self as usize;
+        let map = handle_hits_map().lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&key).is_some_and(|hits| hits.hit_test(p, slop))
+    }
+
     /// Adornments the scripts made, under the LocalPlayer's PlayerGui and in
     /// Workspace (found with `sync_roots`' scan: `adorn_roots`).
     pub(super) fn draw_adornments(&mut self, d: &Document, cam: &Camera, rect: Rect, painter: &egui::Painter) {
         self.adorn_screen_rects.clear();
+        let mut handle_hits = HandleAdornHits::default();
         let mut list: Vec<Ref> = self.adorn_roots.iter().copied().filter(|r| d.exists(*r)).collect();
         // The LocalPlayer's PlayerGui's, in tree order (`sync_roots` keeps
         // the set from the journal; the order is found again when it changes).
@@ -553,9 +653,27 @@ impl Gui {
                             // Movement arrow: shaft from face + cone head
                             let tip = world_pos + world_dir * 0.85;
                             let base_cone = world_pos - world_dir * 0.35;
+                            let wpp = cam.world_per_px(rect, world_pos).max(1e-4);
+                            let shaft_px = (0.18 / wpp).clamp(2.0, 6.0);
                             if let Some(seg) = clip_project_segment(vp, rect, world_base, base_cone) {
-                                let wpp = cam.world_per_px(rect, world_pos).max(1e-4);
-                                painter.line_segment(seg, Stroke::new((0.18 / wpp).clamp(2.0, 6.0), col));
+                                painter.line_segment(seg, Stroke::new(shaft_px, col));
+                                if alpha > 0.01 && seg_intersects_rect(seg[0], seg[1], rect) {
+                                    handle_hits.segments.push((seg[0], seg[1], shaft_px * 0.5));
+                                }
+                            }
+                            if alpha > 0.01 {
+                                if let Some(cone_seg) = clip_project_segment(vp, rect, base_cone, tip) {
+                                    if seg_intersects_rect(cone_seg[0], cone_seg[1], rect) {
+                                        let cone_half = (0.45 / wpp).clamp(2.0, 14.0);
+                                        handle_hits.segments.push((cone_seg[0], cone_seg[1], cone_half));
+                                    }
+                                }
+                                if let Some(tp) = proj(tip) {
+                                    let tip_r = (0.35 / wpp).clamp(2.0, 10.0);
+                                    if Rect::from_center_size(tp, egui::Vec2::splat(tip_r * 2.0)).intersects(rect) {
+                                        handle_hits.discs.push((tp, tip_r));
+                                    }
+                                }
                             }
                             let up = if world_dir.y.abs() < 0.7 { Vec3::Y } else { Vec3::X };
                             let u = world_dir.cross(up).normalize_or_zero();
@@ -574,11 +692,24 @@ impl Gui {
                             }
                             cap.reverse();
                             cfaces.push(cap);
-                            draw_culled_faces(vp, cam.pos, rect, cfaces, col, painter, &mut hit_bounds);
+                            let mut cone_bounds: Option<Rect> = None;
+                            draw_culled_faces(vp, cam.pos, rect, cfaces, col, painter, &mut cone_bounds);
+                            if alpha > 0.01 {
+                                if let Some(cb) = cone_bounds {
+                                    if cb.intersects(rect) {
+                                        handle_hits.rects.push(cb);
+                                    }
+                                }
+                            }
                         } else if let Some(p) = proj(world_pos) {
                             let px = HANDLE_R / cam.world_per_px(rect, world_pos).max(1e-4);
                             draw_shaded_sphere(painter, p, px, rgb, alpha);
-                            extend_rect_with(&mut hit_bounds, Rect::from_center_size(p, egui::Vec2::splat((px * 2.0).max(4.0))));
+                            if alpha > 0.01 {
+                                let hit_r = px.max(2.0);
+                                if Rect::from_center_size(p, egui::Vec2::splat(hit_r * 2.0)).intersects(rect) {
+                                    handle_hits.discs.push((p, hit_r));
+                                }
+                            }
                         }
                     }
                 }
@@ -604,10 +735,28 @@ impl Gui {
                                 cf.apply((u * t.cos() + v * t.sin()) * radius)
                             })
                             .collect();
-                        draw_clipped_polyline(vp, rect, &pts, true, Stroke::new(1.75, c), painter);
-                        for pt in &pts {
-                            if let Some(sp) = proj(*pt) {
-                                extend_rect(&mut hit_bounds, sp);
+                        let stroke = Stroke::new(1.75, c);
+                        let (runs, is_closed) = clip_project_polyline(vp, rect, &pts, true);
+                        let ring_half_w = stroke.width * 0.5;
+                        for run in runs {
+                            if alpha > 0.01 && run.len() >= 2 {
+                                for win in run.windows(2) {
+                                    if seg_intersects_rect(win[0], win[1], rect) {
+                                        handle_hits.segments.push((win[0], win[1], ring_half_w));
+                                    }
+                                }
+                                if is_closed {
+                                    let a_pt = *run.last().unwrap();
+                                    let b_pt = run[0];
+                                    if seg_intersects_rect(a_pt, b_pt, rect) {
+                                        handle_hits.segments.push((a_pt, b_pt, ring_half_w));
+                                    }
+                                }
+                            }
+                            if is_closed {
+                                painter.add(Shape::closed_line(run, stroke));
+                            } else {
+                                painter.add(Shape::line(run, stroke));
                             }
                         }
                         let spot = if flag == A::X { Vec3::Z } else if flag == A::Y { Vec3::X } else { Vec3::Y };
@@ -616,7 +765,12 @@ impl Gui {
                             if let Some(p) = proj(wp) {
                                 let px = HANDLE_R / cam.world_per_px(rect, wp).max(1e-4);
                                 draw_shaded_sphere(painter, p, px, arc_rgb, alpha);
-                                extend_rect_with(&mut hit_bounds, Rect::from_center_size(p, egui::Vec2::splat((px * 2.0).max(4.0))));
+                                if alpha > 0.01 {
+                                    let hit_r = px.max(2.0);
+                                    if Rect::from_center_size(p, egui::Vec2::splat(hit_r * 2.0)).intersects(rect) {
+                                        handle_hits.discs.push((p, hit_r));
+                                    }
+                                }
                             }
                         }
                     }
@@ -809,13 +963,20 @@ impl Gui {
                 }
             }
             if let Some(b) = hit_bounds {
-                if b.intersects(rect)
-                    && alpha > 0.01
-                    && (doc::is_a(&class, "HandleAdornment") || doc::is_a(&class, "HandlesBase"))
-                {
+                if b.intersects(rect) && alpha > 0.01 && doc::is_a(&class, "HandleAdornment") {
                     self.adorn_screen_rects.push(b);
                 }
             }
+        }
+        let key = self as *const Self as usize;
+        let mut map = handle_hits_map().lock().unwrap_or_else(|e| e.into_inner());
+        if handle_hits.is_empty() {
+            map.remove(&key);
+        } else {
+            if map.len() > 64 && !map.contains_key(&key) {
+                map.clear();
+            }
+            map.insert(key, handle_hits);
         }
     }
 }
@@ -823,6 +984,27 @@ impl Gui {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rbx_dom_weak::{InstanceBuilder, types::Vector3 as RVec3};
+
+    fn make_part_and_adorn(
+        class: &str,
+        size: Vec3,
+        extra: Vec<(&str, Variant)>,
+    ) -> (Document, Ref, Ref) {
+        let mut d = Document::new_place();
+        let ws = d.default_parent();
+        let part = d.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_property("Size", Variant::Vector3(RVec3::new(size.x, size.y, size.z))),
+        );
+        let mut b = InstanceBuilder::new(class).with_property("Adornee", Variant::Ref(part));
+        for (k, v) in extra {
+            b = b.with_property(k, v);
+        }
+        let adorn = d.dom.insert(ws, b);
+        (d, part, adorn)
+    }
 
     #[test]
     fn clip_project_segment_clips_behind_camera() {
@@ -841,5 +1023,104 @@ mod tests {
         assert!(seg[1].x.is_finite() && seg[1].y.is_finite());
         // Completely behind camera must be culled.
         assert!(clip_project_segment(vp, rect, behind, cam.pos - fwd * 2.0).is_none());
+    }
+
+    #[test]
+    fn arc_handles_hit_test_hits_ring_but_misses_empty_interior() {
+        // Only Z-axis ring (XY plane) so the center is clearly empty space!
+        let (d, _part, adorn) = make_part_and_adorn(
+            "ArcHandles",
+            Vec3::splat(2.0),
+            vec![("Axes", Variant::Axes(rbx_dom_weak::types::Axes::Z))],
+        );
+        let mut cam = Camera::default();
+        cam.pos = Vec3::new(0.0, 0.0, 12.0);
+        cam.yaw = 0.0;
+        cam.pitch = 0.0;
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        gui.adorn_roots.insert(adorn);
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+            let painter = ui.painter();
+            gui.draw_adornments(&d, &cam, rect, painter);
+        });
+        out.textures_delta.clear();
+
+        // No giant bounding-box rect pushed for ArcHandles.
+        assert!(
+            gui.adorn_screen_rects.is_empty(),
+            "ArcHandles must not push a giant bounding box into adorn_screen_rects"
+        );
+
+        let radius = (Vec3::splat(2.0) * 0.5).length() + 2.0;
+        // Point on the Z ring at 45 degrees (away from the ±Y grab spheres).
+        let ring_world = Vec3::new(radius * 0.7071, radius * 0.7071, 0.0);
+        let ring_px = cam.project(rect, ring_world).expect("ring point projects");
+        assert!(
+            gui.hit_test_handle_adorn(ring_px, false),
+            "mouse hit on ArcHandles ring curve should succeed"
+        );
+        assert!(
+            gui.hit_test_handle_adorn(ring_px + egui::vec2(20.0, 0.0), true),
+            "touch hit within 28dp slop of ArcHandles ring should succeed"
+        );
+
+        // Center of the ring is far from the curve -> must NOT block camera orbit!
+        let center_px = cam.project(rect, Vec3::ZERO).expect("center projects");
+        assert!(
+            !gui.hit_test_handle_adorn(center_px, true),
+            "empty space inside ArcHandles ring must not falsely hit"
+        );
+    }
+
+    #[test]
+    fn handles_movement_arrows_hit_shaft_cone_and_tip_accurately() {
+        use rbx_dom_weak::types::Faces as F;
+        let faces = F::from_bits(F::RIGHT.bits() | F::TOP.bits()).unwrap();
+        // Movement style (1), only Right (+X) and Top (+Y) faces.
+        let (d, _part, adorn) = make_part_and_adorn(
+            "Handles",
+            Vec3::splat(2.0),
+            vec![
+                ("Style", Variant::Enum(rbx_dom_weak::types::Enum::from_u32(1))),
+                ("Faces", Variant::Faces(faces)),
+            ],
+        );
+        let mut cam = Camera::default();
+        cam.pos = Vec3::new(0.0, 0.0, 14.0);
+        cam.yaw = 0.0;
+        cam.pitch = 0.0;
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        gui.adorn_roots.insert(adorn);
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+            let painter = ui.painter();
+            gui.draw_adornments(&d, &cam, rect, painter);
+        });
+        out.textures_delta.clear();
+
+        assert!(gui.adorn_screen_rects.is_empty());
+
+        // +X shaft midpoint (x=1.8), cone base (x=2.65), and tip (x=3.85).
+        for x in [1.8_f32, 2.65, 3.85] {
+            let px = cam.project(rect, Vec3::new(x, 0.0, 0.0)).expect("arrow point projects");
+            assert!(
+                gui.hit_test_handle_adorn(px, false),
+                "expected mouse hit on +X movement handle at x={x}"
+            );
+            assert!(
+                gui.hit_test_handle_adorn(px + egui::vec2(0.0, 22.0), true),
+                "expected touch hit within 28dp slop of +X movement handle at x={x}"
+            );
+        }
+
+        // Empty diagonal space between +X and +Y arrows (x=3.0, y=3.0) must miss!
+        let diag_px = cam.project(rect, Vec3::new(3.0, 3.0, 0.0)).expect("diag projects");
+        assert!(
+            !gui.hit_test_handle_adorn(diag_px, true),
+            "empty space between +X and +Y movement arrows must not falsely hit"
+        );
     }
 }

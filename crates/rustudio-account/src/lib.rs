@@ -16,6 +16,7 @@ pub mod delivery;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod api;
 pub mod assistant;
+pub mod code_assist;
 #[cfg(not(target_arch = "wasm32"))]
 mod asset_upload;
 #[cfg(not(target_arch = "wasm32"))]

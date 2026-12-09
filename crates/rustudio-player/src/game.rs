@@ -284,10 +284,7 @@ impl Game {
             return false;
         }
         #[cfg(target_os = "ios")]
-        if rustudio_core::ios_ffi::is_ipad()
-            && rustudio_core::ios_ffi::has_hardware_keyboard()
-            && !rustudio_core::rustudio_settings::mobile_ui()
-        {
+        if rustudio_core::ios_ffi::has_hardware_keyboard() {
             return false;
         }
         self.device.is_none()

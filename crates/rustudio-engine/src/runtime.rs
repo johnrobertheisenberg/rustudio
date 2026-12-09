@@ -1210,18 +1210,18 @@ pub fn inst_value(lua: &Lua, r: Ref) -> mlua::Result<Value> {
 /// Instances (Logger, EditableImage, EditableMesh…: Studio's typeof says
 /// "Object" for them).
 fn new_inst_ud(lua: &Lua, r: Ref) -> mlua::Result<AnyUserData> {
-    if instance_is_object(lua, r) {
-        lua.create_userdata(LObj(r))
+    let class = class_for_ud(lua, r);
+    if !class.is_empty() && !is_instance_class(class) {
+        lua.create_userdata(LObj(r, class))
     } else {
-        lua.create_userdata(LInst(r))
+        lua.create_userdata(LInst(r, class))
     }
 }
 
-fn instance_is_object(lua: &Lua, r: Ref) -> bool {
-    lua
-        .app_data_ref::<World>()
-        .and_then(|w| w.doc.as_ref().and_then(|d| d.class_of(r)))
-        .is_some_and(|class| !is_instance_class(class))
+fn class_for_ud(lua: &Lua, r: Ref) -> rbx_dom_weak::Ustr {
+    lua.app_data_ref::<World>()
+        .and_then(|w| w.doc.as_ref().and_then(|d| d.class_any(r)))
+        .unwrap_or_default()
 }
 
 impl Cache {
@@ -1235,10 +1235,20 @@ impl Cache {
 
 /// Whether Studio's API has `class` under Instance (unknown classes are).
 fn is_instance_class(class: rbx_dom_weak::Ustr) -> bool {
+    const SLOTS: usize = 64;
     thread_local! {
+        static RECENT: [std::cell::Cell<(usize, bool)>; SLOTS] = const { [const { std::cell::Cell::new((0, true)) }; SLOTS] };
         static CACHE: std::cell::RefCell<rustc_hash::FxHashMap<rbx_dom_weak::Ustr, bool>> = Default::default();
     }
-    CACHE.with(|c| {
+    let cid = class.as_str().as_ptr() as usize;
+    let slot = (cid >> 4) & (SLOTS - 1);
+    if let Some(hit) = RECENT.with(|r| {
+        let (k, v) = r[slot].get();
+        (k == cid).then_some(v)
+    }) {
+        return hit;
+    }
+    let res = CACHE.with(|c| {
         *c.borrow_mut().entry(class).or_insert_with(|| {
             let name = class.as_str();
             match rustudio_core::api::get() {
@@ -1246,20 +1256,26 @@ fn is_instance_class(class: rbx_dom_weak::Ustr) -> bool {
                 _ => true,
             }
         })
-    })
+    });
+    RECENT.with(|r| r[slot].set((cid, res)));
+    res
 }
 
+#[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct LInst(pub Ref);
+pub struct LInst(pub Ref, pub rbx_dom_weak::Ustr);
 
 /// A non-Instance engine object: an `LInst` in all but its typeof.
+#[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct LObj(pub Ref);
+pub struct LObj(pub Ref, pub rbx_dom_weak::Ustr);
+
+const _: () = assert!(std::mem::offset_of!(LInst, 1) == std::mem::offset_of!(LObj, 1));
 
 impl FromLua for LInst {
     fn from_lua(v: Value, _: &Lua) -> mlua::Result<Self> {
         opt_inst(&v)
-            .map(LInst)
+            .map(|r| LInst(r, rbx_dom_weak::Ustr::default()))
             .ok_or_else(|| rt_err(format!("Instance expected, got {}", v.type_name())))
     }
 }
@@ -3102,7 +3118,11 @@ fn attachment_frames(lua: &Lua, r: Ref) -> mlua::Result<(Xform, Xform)> {
             rot: glam::Mat3::IDENTITY,
         },
     };
-    let part = rustudio_core::attachment::parent(d, r, true).unwrap_or(Xform {
+    // Bone.WorldCFrame / Bone.WorldPosition stays in bind pose (whereas
+    // Bone.TransformedWorldCFrame applies ancestor & self Bone.Transform).
+    // A regular Attachment parented under a Bone follows the posed Bone.Transform.
+    let transformed = d.class_of(r).map(|c| c.as_str()) != Some("Bone");
+    let part = rustudio_core::attachment::parent(d, r, transformed).unwrap_or(Xform {
         pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY,
     });
     Ok((local, part))
@@ -5625,17 +5645,17 @@ fn get_service(lua: &Lua, class: &str, create: bool) -> mlua::Result<Option<Ref>
         if !known {
             return Err(rt_err(format!("'{class}' is not a valid Service name")));
         }
-        if doc::is_script_creatable(class) {
+        if create && doc::is_script_creatable(class) {
             drop(w);
             security::check_create(lua, class)?;
         }
         return Ok(None);
     }
     drop(w);
-    security::check_create(lua, class)?;
     if !create {
         return Ok(None);
     }
+    security::check_create(lua, class)?;
     let service_name = match class {
         "RunService" => "Run Service",
         "TeleportService" => "Teleport Service",
@@ -7372,8 +7392,8 @@ return inst_index, inst_newindex, wrap
 /// as in Studio: one throwaway object of each type.
 fn lock_bridge(lua: &Lua) -> mlua::Result<()> {
     use crate::cmeta::lock;
-    lock(lua, &lua.create_userdata(LInst(Ref::none()))?)?;
-    lock(lua, &lua.create_userdata(LObj(Ref::none()))?)?;
+    lock(lua, &lua.create_userdata(LInst(Ref::none(), rbx_dom_weak::Ustr::default()))?)?;
+    lock(lua, &lua.create_userdata(LObj(Ref::none(), rbx_dom_weak::Ustr::default()))?)?;
     lock(lua, &lua.create_userdata(LConn { key: (Ref::none(), String::new()), id: 0 })?)?;
     let sig: AnyUserData = lua
         .globals()
@@ -8683,7 +8703,17 @@ impl Runtime {
         let lua = &self.lua;
         domains::data::bind_context(lua)?;
         let (root, ws) = {
-            let w = world(lua)?;
+            let mut w = world(lua)?;
+            if w.side == Side::Client && w.mode != RunMode::Edit {
+                let root = w.d().dom.root_ref();
+                if w.d().find_child(root, "NetworkClient").is_none() {
+                    let nc = w
+                        .dm()
+                        .dom
+                        .insert(root, InstanceBuilder::new("NetworkClient").with_name("NetworkClient"));
+                    w.dm().mark_tree(nc);
+                }
+            }
             let d = w.d();
             (d.dom.root_ref(), d.workspace().unwrap_or_else(Ref::none))
         };
@@ -12876,6 +12906,87 @@ mod legacy_tests {
         }
     }
 
+    /// Client Play DataModels start with a NetworkClient service so client
+    /// scripts (e.g. Adonis's Client module) can call `game:GetService("NetworkClient")`
+    /// without hitting the Plugin-only creation check; Server DataModels do not.
+    #[test]
+    fn network_client_present_on_client_not_server() {
+        let server_doc = Document::new_place();
+        let (mut client_doc, _) = crate::replicate::initial_client(&server_doc, "c".into());
+        assert!(
+            client_doc.find_child(client_doc.dom.root_ref(), "NetworkClient").is_some(),
+            "initial_client must create NetworkClient"
+        );
+        let sp = client_doc.find_child(client_doc.dom.root_ref(), "StarterPlayer").unwrap();
+        let sps = client_doc.find_child(sp, "StarterPlayerScripts").unwrap();
+        let c_script = client_doc.dom.insert(
+            sps,
+            InstanceBuilder::new("LocalScript").with_name("C").with_property(
+                "Source",
+                r#"
+                    local nc = game:GetService("NetworkClient")
+                    local conn = nc.ChildRemoved:Connect(function() end)
+                    local found = game:FindService("NetworkClient")
+                    local ok_new, err_new = pcall(Instance.new, "NetworkClient")
+                    print("client", nc.ClassName, nc == found, conn.Connected, ok_new, err_new)
+                "#
+                .to_string(),
+            ),
+        );
+        let crt = Runtime::new().unwrap();
+        let mut cw = World::new(client_doc, RunMode::Play);
+        cw.side = Side::Client;
+        crt.enter(cw);
+        crt.bind_globals().unwrap();
+        crt.run_script(c_script);
+        crt.step(1.0 / 60.0);
+        let cout: Vec<String> = crt
+            .leave()
+            .output
+            .into_iter()
+            .map(|(_, t)| t.split("  —").next().unwrap_or("").to_string())
+            .collect();
+        assert!(
+            cout.iter().any(|t| {
+                t == "client NetworkClient true true false The current thread cannot create 'NetworkClient' (lacking capability Plugin)"
+            }),
+            "client output: {cout:?}"
+        );
+
+        let mut sdoc = Document::new_place();
+        let sss = sdoc.find_child(sdoc.dom.root_ref(), "ServerScriptService").unwrap();
+        let s_script = sdoc.dom.insert(
+            sss,
+            InstanceBuilder::new("Script").with_name("S").with_property(
+                "Source",
+                r#"
+                    local ok_get, err_get = pcall(function() return game:GetService("NetworkClient") end)
+                    local ok_find, val_find = pcall(function() return game:FindService("NetworkClient") end)
+                    print("server", ok_get, err_get, ok_find, val_find)
+                "#
+                .to_string(),
+            ),
+        );
+        let srt = Runtime::new().unwrap();
+        let sw = World::new(sdoc, RunMode::Play);
+        srt.enter(sw);
+        srt.bind_globals().unwrap();
+        srt.run_script(s_script);
+        srt.step(1.0 / 60.0);
+        let sout: Vec<String> = srt
+            .leave()
+            .output
+            .into_iter()
+            .map(|(_, t)| t.split("  —").next().unwrap_or("").to_string())
+            .collect();
+        assert!(
+            sout.iter().any(|t| {
+                t == "server false The current thread cannot create 'NetworkClient' (lacking capability Plugin) true nil"
+            }),
+            "server output: {sout:?}"
+        );
+    }
+
     /// Engine errors caught by pcall are the engine's text without a
     /// position (round 26). (GetProductInfo, once tested here, is
     /// web_social_http's now: domains/web_social.rs tests it.)
@@ -13306,9 +13417,9 @@ mod weld_offset_tests {
             assert(folder:FindFirstChild("ContentProvider") == nil, "only on DataModel")
             local ok_f = pcall(function() return folder.ContentProvider end)
             assert(not ok_f, "folder.ContentProvider errors")
-            assert(UserSettings().GameSettings.SavedQualityLevel == Enum.SavedQualitySetting.QualityLevel10, "SavedQualityLevel default")
+            assert(UserSettings().GameSettings.SavedQualityLevel == Enum.SavedQualitySetting.Automatic, "SavedQualityLevel default")
             local ok_setql, err_setql = pcall(function()
-                UserSettings().GameSettings.SavedQualityLevel = Enum.SavedQualitySetting.Automatic
+                UserSettings().GameSettings.SavedQualityLevel = Enum.SavedQualitySetting.QualityLevel10
             end)
             assert(not ok_setql and string.find(err_setql, "lacking capability RobloxScript"),
                 "SavedQualityLevel write denied from identity 2: " .. tostring(err_setql))
@@ -15156,5 +15267,82 @@ mod weld_offset_tests {
         assert!(w.output.iter().all(|(l, _)| *l != Level::Error), "{:?}", w.output);
         assert_eq!(line(&w.output, "REQ"), "12345 playerList 1", "{:?}", w.output);
         assert_eq!(line(&w.output, "FALLBACK"), "true false", "{:?}", w.output);
+    }
+
+    #[test]
+    fn input_object_inherits_from_instance_and_supports_raw_index() {
+        let mut d = Document::empty();
+        let root = d.dom.root_ref();
+        let sss = d.dom.insert(root, InstanceBuilder::new("ServerScriptService").with_name("ServerScriptService"));
+        let script = d.dom.insert(
+            sss,
+            InstanceBuilder::new("Script").with_name("Test").with_property(
+                "Source",
+                r#"
+                local __raw_get
+                xpcall(function() return game[""] end, function() __raw_get = debug.info(2, "f") end)
+                local io = __rs_input_object("Begin", "MouseButton1", "Unknown", 10, 20, 0, 0, 0)
+                local changed = 0
+                io:GetPropertyChangedSignal("UserInputState"):Connect(function()
+                    changed += 1
+                end)
+                local uit = __raw_get(io, "UserInputType")
+                __rs_input_object("End", "MouseButton1", "Unknown", 10, 20, 0, 0, 0)
+                task.wait()
+                print("IO", typeof(io), io:IsA("Instance"), io:IsA("InputObject"), uit == Enum.UserInputType.MouseButton1, io:IsModifierKeyDown(Enum.ModifierKey.Shift), changed)
+                "#
+                .to_string(),
+            ),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Play));
+        rt.bind_globals().unwrap();
+        rt.run_script(script);
+        for _ in 0..3 {
+            rt.step(1.0 / 60.0);
+        }
+        let w = rt.leave();
+        assert!(w.output.iter().all(|(l, _)| *l != Level::Error), "{:?}", w.output);
+        assert_eq!(line(&w.output, "IO"), "Instance true true true false 1", "{:?}", w.output);
+    }
+
+    #[test]
+    fn bone_world_cframe_stays_bind_pose_while_transformed_world_cframe_includes_transform() {
+        let mut d = Document::empty();
+        let root = d.dom.root_ref();
+        let ws = d.dom.insert(root, InstanceBuilder::new("Workspace").with_name("Workspace"));
+        let sss = d.dom.insert(root, InstanceBuilder::new("ServerScriptService").with_name("ServerScriptService"));
+        let script = d.dom.insert(
+            sss,
+            InstanceBuilder::new("Script").with_name("Test").with_property(
+                "Source",
+                r#"
+                local part = Instance.new("Part")
+                part.CFrame = CFrame.new(10, 0, 0)
+                part.Parent = workspace
+                local b1 = Instance.new("Bone")
+                b1.CFrame = CFrame.new(0, 2, 0)
+                b1.Transform = CFrame.new(0, 5, 0)
+                b1.Parent = part
+                local b2 = Instance.new("Bone")
+                b2.CFrame = CFrame.new(0, 3, 0)
+                b2.Transform = CFrame.new(0, 1, 0)
+                b2.Parent = b1
+                print("BIND", math.round(b2.WorldCFrame.Position.X), math.round(b2.WorldCFrame.Position.Y))
+                print("POSED", math.round(b2.TransformedWorldCFrame.Position.X), math.round(b2.TransformedWorldCFrame.Position.Y))
+                "#
+                .to_string(),
+            ),
+        );
+        let _ = ws;
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Play));
+        rt.bind_globals().unwrap();
+        rt.run_script(script);
+        rt.dispatch();
+        let w = rt.leave();
+        assert!(w.output.iter().all(|(l, _)| *l != Level::Error), "{:?}", w.output);
+        assert_eq!(line(&w.output, "BIND"), "10 5", "{:?}", w.output);
+        assert_eq!(line(&w.output, "POSED"), "10 11", "{:?}", w.output);
     }
 }

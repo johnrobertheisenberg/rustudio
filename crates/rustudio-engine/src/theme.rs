@@ -49,6 +49,11 @@ pub mod defaults {
     pub const DEVICE_BEZEL_FEATURE: Color32 = Color32::from_rgb(30, 30, 30);
     /// The size chip in the device dropdown.
     pub const DEVICE_CHIP_BG: Color32 = Color32::from_rgb(44, 46, 52);
+    /// Floating toast notification defaults (derived from the theme palette).
+    pub const TOAST_BG: Color32 = PANEL;
+    pub const TOAST_TEXT: Color32 = TEXT;
+    pub const TOAST_ACTION: Color32 = SELECT;
+    pub const TOAST_BORDER: Color32 = DIVIDER;
     pub const WARN: Color32 = Color32::from_rgb(240, 200, 90);
     pub const ERROR: Color32 = Color32::from_rgb(240, 96, 86);
     pub const SUCCESS: Color32 = Color32::from_rgb(78, 201, 120);
@@ -105,6 +110,10 @@ pub struct UiThemePalette {
     pub device_side_button: Color32,
     pub device_bezel_feature: Color32,
     pub device_chip_bg: Color32,
+    pub toast_bg: Color32,
+    pub toast_text: Color32,
+    pub toast_action: Color32,
+    pub toast_border: Color32,
     pub corner_radius_window: u8,
     pub corner_radius_widget: u8,
     pub item_spacing: [f32; 2],
@@ -146,6 +155,10 @@ impl UiThemePalette {
             device_side_button: defaults::DEVICE_SIDE_BUTTON,
             device_bezel_feature: defaults::DEVICE_BEZEL_FEATURE,
             device_chip_bg: defaults::DEVICE_CHIP_BG,
+            toast_bg: defaults::TOAST_BG,
+            toast_text: defaults::TOAST_TEXT,
+            toast_action: defaults::TOAST_ACTION,
+            toast_border: defaults::TOAST_BORDER,
             corner_radius_window: defaults::CORNER_RADIUS_WINDOW,
             corner_radius_widget: defaults::CORNER_RADIUS_WIDGET,
             item_spacing: defaults::ITEM_SPACING,
@@ -214,6 +227,10 @@ static SLOT_DEVICE_FRAME_BODY_GREY: AtomicU32 = AtomicU32::new(pack(defaults::DE
 static SLOT_DEVICE_SIDE_BUTTON: AtomicU32 = AtomicU32::new(pack(defaults::DEVICE_SIDE_BUTTON));
 static SLOT_DEVICE_BEZEL_FEATURE: AtomicU32 = AtomicU32::new(pack(defaults::DEVICE_BEZEL_FEATURE));
 static SLOT_DEVICE_CHIP_BG: AtomicU32 = AtomicU32::new(pack(defaults::DEVICE_CHIP_BG));
+static SLOT_TOAST_BG: AtomicU32 = AtomicU32::new(pack(defaults::TOAST_BG));
+static SLOT_TOAST_TEXT: AtomicU32 = AtomicU32::new(pack(defaults::TOAST_TEXT));
+static SLOT_TOAST_ACTION: AtomicU32 = AtomicU32::new(pack(defaults::TOAST_ACTION));
+static SLOT_TOAST_BORDER: AtomicU32 = AtomicU32::new(pack(defaults::TOAST_BORDER));
 
 static SLOT_CORNER_RADIUS_WINDOW: AtomicU8 = AtomicU8::new(defaults::CORNER_RADIUS_WINDOW);
 static SLOT_CORNER_RADIUS_WIDGET: AtomicU8 = AtomicU8::new(defaults::CORNER_RADIUS_WIDGET);
@@ -356,6 +373,26 @@ pub fn device_bezel_feature() -> Color32 {
 pub fn device_chip_bg() -> Color32 {
     load_color(&SLOT_DEVICE_CHIP_BG)
 }
+#[inline]
+pub fn toast_bg() -> Color32 {
+    load_color(&SLOT_TOAST_BG)
+}
+#[inline]
+pub fn toast_text() -> Color32 {
+    load_color(&SLOT_TOAST_TEXT)
+}
+#[inline]
+pub fn toast_action() -> Color32 {
+    load_color(&SLOT_TOAST_ACTION)
+}
+#[inline]
+pub fn toast_border() -> Color32 {
+    load_color(&SLOT_TOAST_BORDER)
+}
+#[inline]
+pub fn corner_radius_window() -> u8 {
+    SLOT_CORNER_RADIUS_WINDOW.load(Ordering::Relaxed)
+}
 
 /// Active theme appearance (`Dark` or `Light`).
 #[inline]
@@ -409,6 +446,10 @@ pub fn palette() -> UiThemePalette {
         device_side_button: device_side_button(),
         device_bezel_feature: device_bezel_feature(),
         device_chip_bg: device_chip_bg(),
+        toast_bg: toast_bg(),
+        toast_text: toast_text(),
+        toast_action: toast_action(),
+        toast_border: toast_border(),
         corner_radius_window: SLOT_CORNER_RADIUS_WINDOW.load(Ordering::Relaxed),
         corner_radius_widget: SLOT_CORNER_RADIUS_WIDGET.load(Ordering::Relaxed),
         item_spacing: [
@@ -461,6 +502,10 @@ pub fn set_palette(p: &UiThemePalette) -> u64 {
     store_color(&SLOT_DEVICE_SIDE_BUTTON, p.device_side_button);
     store_color(&SLOT_DEVICE_BEZEL_FEATURE, p.device_bezel_feature);
     store_color(&SLOT_DEVICE_CHIP_BG, p.device_chip_bg);
+    store_color(&SLOT_TOAST_BG, p.toast_bg);
+    store_color(&SLOT_TOAST_TEXT, p.toast_text);
+    store_color(&SLOT_TOAST_ACTION, p.toast_action);
+    store_color(&SLOT_TOAST_BORDER, p.toast_border);
 
     SLOT_CORNER_RADIUS_WINDOW.store(p.corner_radius_window, Ordering::Relaxed);
     SLOT_CORNER_RADIUS_WIDGET.store(p.corner_radius_widget, Ordering::Relaxed);
@@ -584,10 +629,12 @@ pub fn dock_style(style: &egui::Style) -> egui_dock::Style {
     if cfg!(any(target_os = "ios", target_os = "android"))
         || rustudio_core::rustudio_settings::touch_device()
     {
-        // Wider visual divider and generous 40dp total touch grab target on
-        // Mobile Desktop UI so docked/split panel edges are easy to drag.
+        // Keep the full-height touch hit strip thin (~9dp total, ~2.5dp overhang
+        // per side) so it stays completely clear of Explorer's expand chevrons
+        // (+5..23dp); `egui_dock::show_separator` provides a centered 32×52dp
+        // touch grab notch for comfortable panel resizing.
         s.separator.width = s.separator.width.max(4.0);
-        s.separator.extra_interact_width = 36.0;
+        s.separator.extra_interact_width = 5.0;
     }
     s.separator.color_idle = divider();
     s.separator.color_hovered = accent();
@@ -682,8 +729,8 @@ mod tests {
             touch_dock.separator.width
         );
         assert!(
-            touch_dock.separator.extra_interact_width >= 36.0,
-            "touch dock separator interact width should be >= 36.0, got {}",
+            (touch_dock.separator.extra_interact_width - 5.0).abs() < 1e-3,
+            "touch dock separator interact width should be 5.0 (thin full-height strip), got {}",
             touch_dock.separator.extra_interact_width
         );
 

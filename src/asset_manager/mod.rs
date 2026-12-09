@@ -506,7 +506,7 @@ pub enum Msg {
     Groups(Result<Vec<(u64, String)>, Failure>),
     Places {
         universe_id: u64,
-        result: Result<Vec<CloudPlace>, String>,
+        result: Result<(Vec<CloudPlace>, Option<u64>), String>,
     },
     PlaceCreated {
         universe_id: u64,
@@ -1000,14 +1000,15 @@ impl AssetManager {
             self.places.loading = false;
             return;
         };
+        let known_root = self.places.root_place_id;
         #[cfg(not(target_arch = "wasm32"))]
         self.pool.spawn(move |_| {
-            let res = api::fetch_places(&sess, universe_id);
+            let res = api::fetch_places(&sess, universe_id, known_root);
             Some(Msg::Places { universe_id, result: res })
         });
         #[cfg(target_arch = "wasm32")]
         self.pool.spawn_web(move |_| async move {
-            let res = api::fetch_places_async(&sess, universe_id).await;
+            let res = api::fetch_places_async(&sess, universe_id, known_root).await;
             Some(Msg::Places { universe_id, result: res })
         });
     }
@@ -1207,14 +1208,20 @@ impl AssetManager {
                         self.places.loading = false;
                         self.places.loaded = true;
                         match result {
-                            Ok(list) => {
+                            Ok((list, fetched_root)) => {
                                 self.places.error = None;
-                                let root_id = self.places.root_place_id;
+                                // Prefer an authoritative rootPlaceId from the universe endpoint
+                                // or document metadata. Never assume `i == 0` is the Start Place
+                                // because Roblox's `/universes/{id}/places` endpoint sorts by
+                                // PlaceId ascending, so newer/lower-ID sub-places appear first.
+                                let root_id = fetched_root
+                                    .filter(|&id| id > 0)
+                                    .or(self.places.root_place_id.filter(|&id| id > 0));
+                                self.places.root_place_id = root_id;
                                 self.places.places = list
                                     .iter()
-                                    .enumerate()
-                                    .map(|(i, p)| {
-                                        let is_start = root_id.map_or(i == 0, |root| p.id == root);
+                                    .map(|p| {
+                                        let is_start = root_id.map_or(list.len() == 1, |root| p.id == root);
                                         AssetEntry::from_place(p, is_start)
                                     })
                                     .collect();
@@ -1945,5 +1952,35 @@ mod tests {
         assert!(am.place_dialog.is_none());
         assert_eq!(am.places.places.iter().find(|p| p.id == 200).unwrap().name, "Boss Arena");
         assert!(am.actions.iter().any(|a| matches!(a, Action::PlaceRenamed { place_id: 200, name } if name == "Boss Arena")));
+    }
+
+    #[test]
+    fn places_never_mislabel_first_place_as_start_when_root_unknown_and_apply_fetched_root() {
+        let mut am = AssetManager::default();
+        am.places.universe_id = 7156261961;
+        am.places.root_place_id = None;
+        let places = vec![
+            CloudPlace { id: 94774043038848, universe_id: 7156261961, name: "Sky Kingdom".into() },
+            CloudPlace { id: 95434197422236, universe_id: 7156261961, name: "Assets".into() },
+            CloudPlace { id: 119603541601063, universe_id: 7156261961, name: "Find the Fennecs".into() },
+        ];
+
+        // Unknown root with multiple places: never guess index 0 ("Sky Kingdom").
+        let _ = am.pool.tx.send(Msg::Places {
+            universe_id: 7156261961,
+            result: Ok((places.clone(), None)),
+        });
+        assert!(am.poll());
+        assert!(am.places.places.iter().all(|p| !p.is_start_place));
+
+        // Authoritative fetched rootPlaceId marks only the true Start Place.
+        let _ = am.pool.tx.send(Msg::Places {
+            universe_id: 7156261961,
+            result: Ok((places, Some(119603541601063))),
+        });
+        assert!(am.poll());
+        assert_eq!(am.places.root_place_id, Some(119603541601063));
+        assert!(!am.places.places.iter().find(|p| p.id == 94774043038848).unwrap().is_start_place);
+        assert!(am.places.places.iter().find(|p| p.id == 119603541601063).unwrap().is_start_place);
     }
 }

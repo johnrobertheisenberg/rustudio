@@ -5,7 +5,7 @@ resolver = "2"
 [workspace.package]
 edition = "2021"
 license = "GPL-3.0-only"
-version = "0.10.2"
+version = "0.10.3"
 
 [package]
 name = "rustudio"
@@ -192,10 +192,13 @@ epaint = { path = "vendor/epaint" }
 # egui_dock 0.21.1 + a pop-out button next to each tab's close × (TabViewer::
 # show_pop_out_button / on_pop_out, marked rustudio): src/panels.rs.
 egui_dock = { path = "vendor/egui_dock" }
-# rbx_dom_weak 4.2.0 + detach_children / detach_descendants and an
-# end-first child removal: bulk Destroy / ClearAllChildren without a scan
-# of the parent's child list per child (round 2 perf, bulk).
+# rbx_dom_weak 4.2.0 + detach_children / detach_descendants, COW PropMap,
+# and streaming PropTemplate helpers for low-peak-RSS decoding and Play.
 rbx_dom_weak = { path = "vendor/rbx_dom_weak" }
+# rbx_binary 3.0.1 + streaming class-level PropTemplate sharing during
+# deserialization (avoids allocating ~4–5 GiB of duplicate property vectors
+# on 1M+ instance places before WeakDom::share_properties runs).
+rbx_binary = { path = "vendor/rbx_binary" }
 # rapier3d 0.36.1 + CollisionPipeline::contact_recycle_distance (marked
 # rustudio): the Studio solver port (the default; src/solver) runs
 # rapier's collision detection alone and needs its contact recycling to cost

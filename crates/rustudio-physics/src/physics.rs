@@ -189,6 +189,9 @@ fn own_mass(d: &Document, r: Ref) -> PMass {
     if let Some(m) = head_mesh_mass(d, r, &class, s, rho) {
         return m;
     }
+    if let Some(pm) = unscaled_mesh_mass(d, r, &class, s, rho) {
+        return PMass { mass: pm.mass, com: pm.com, inertia: Vec3::new(pm.i[0], pm.i[4], pm.i[8]) };
+    }
     let box_i = |m: f32, s: Vec3| {
         Vec3::new(s.y * s.y + s.z * s.z, s.x * s.x + s.z * s.z, s.x * s.x + s.y * s.y) * (m / 12.0)
     };
@@ -230,8 +233,12 @@ pub fn studio_part_mass(d: &Document, r: Ref) -> Option<crate::solver::mass::Par
     }
     let size = part_size(d, r).unwrap_or(Vec3::ONE);
     let rho = phys_props(d, r).density;
-    if head_mesh_mass(d, r, &class, size.max(Vec3::splat(0.05)), rho).is_some() {
+    let clamped = size.max(Vec3::splat(0.05));
+    if head_mesh_mass(d, r, &class, clamped, rho).is_some() {
         return None;
+    }
+    if let Some(pm) = unscaled_mesh_mass(d, r, &class, clamped, rho) {
+        return Some(pm);
     }
     let code = match shape(d, r, &class) {
         Shape::Ball => mass::BALL,
@@ -241,6 +248,77 @@ pub fn studio_part_mass(d: &Document, r: Ref) -> Option<crate::solver::mass::Par
         Shape::CornerWedge => mass::CORNER_WEDGE,
     };
     Some(mass::part(code, size, rho))
+}
+
+/// Authored mesh/union mass properties (`UnscaledVolume`, `UnscaledCofm`,
+/// `UnscaledVolInertiaDiags`, `UnscaledVolInertiaOffDiags`) scaled from
+/// `InitialSize` to current `Size` by `solver::mass::scale`.
+fn unscaled_mesh_mass(
+    d: &Document,
+    r: Ref,
+    class: &str,
+    s: Vec3,
+    rho: f32,
+) -> Option<crate::solver::mass::PartMass> {
+    if class != "MeshPart" && !doc::is_a(class, "PartOperation") {
+        return None;
+    }
+    if !rho.is_finite() || rho <= 0.0 {
+        return None;
+    }
+    let vol = match d.prop(r, "UnscaledVolume") {
+        Some(Variant::Float32(v)) => v,
+        Some(Variant::Float64(v)) => v as f32,
+        _ => return None,
+    };
+    if !vol.is_finite() || vol <= 1e-6 {
+        return None;
+    }
+    let cofm = vec3_of(d.prop(r, "UnscaledCofm")).unwrap_or(Vec3::ZERO);
+    let diag = vec3_of(d.prop(r, "UnscaledVolInertiaDiags"))?;
+    let off = vec3_of(d.prop(r, "UnscaledVolInertiaOffDiags")).unwrap_or(Vec3::ZERO);
+    if !cofm.is_finite() || !diag.is_finite() || !off.is_finite() {
+        return None;
+    }
+    let initial = vec3_of(d.prop(r, "InitialSize"))
+        .or_else(|| vec3_of(d.prop(r, "MeshSize")))
+        .filter(|v| v.is_finite() && v.min_element() > 1e-4)
+        .unwrap_or(s);
+    let scale = s / initial;
+    if !scale.is_finite() || scale.min_element() <= 1e-5 {
+        return None;
+    }
+    let unit_i = [
+        diag.x, off.x, off.y,
+        off.x, diag.y, off.z,
+        off.y, off.z, diag.z,
+    ];
+    let (v, c, i) = crate::solver::mass::scale(vol, [cofm.x, cofm.y, cofm.z], unit_i, [scale.x, scale.y, scale.z]);
+    let mass = rho * v;
+    if !mass.is_finite() || mass <= 1e-6 {
+        return None;
+    }
+    let mut di = [0.0f32; 9];
+    for k in 0..9 {
+        di[k] = rho * i[k];
+        if !di[k].is_finite() {
+            return None;
+        }
+    }
+    // Sylvester's criterion: inertia tensor must be strictly positive-definite.
+    let m1 = di[0];
+    let m2 = di[0] * di[4] - di[1] * di[1];
+    let m3 = di[0] * (di[4] * di[8] - di[5] * di[5])
+        - di[1] * (di[1] * di[8] - di[5] * di[2])
+        + di[2] * (di[1] * di[5] - di[4] * di[2]);
+    if m1 <= 1e-7 || m2 <= 1e-12 || m3 <= 1e-18 {
+        return None;
+    }
+    let com = Vec3::from(c);
+    if !com.is_finite() {
+        return None;
+    }
+    Some(crate::solver::mass::PartMass { mass, com, i: di })
 }
 
 /// A Humanoid character's MeshPart Head: mass, centre and inertia of its
@@ -1755,10 +1833,15 @@ pub struct Physics {
     env_hurried: bool,
     /// 60 Hz frames since the environment last stepped a tick.
     env_starved: u32,
-    /// Tracked ControllerManager / ControllerPartSensor / BuoyancySensor / TrussPart refs.
+    /// Tracked ControllerManager / ControllerPartSensor / BuoyancySensor / TrussPart / VehicleSeat refs.
     controller_refs: HashSet<Ref>,
     sensor_refs: HashSet<Ref>,
     truss_parts: HashSet<Ref>,
+    vehicle_seats: HashSet<Ref>,
+    /// Per-frame `VehicleSeat` drive targets `(target_ang_vel, max_torque)` for `Rotate` hinges.
+    vehicle_drives: HashMap<Ref, (f32, f32)>,
+    /// Per-frame `VehicleSeat` chassis yaw steering targets `(chassis_body, up_axis, target_yaw_rad_s, max_accel, wheel_bodies)`.
+    vehicle_yaw: Vec<(rp::RigidBodyHandle, Vec3, f32, f32, Vec<rp::RigidBodyHandle>)>,
     /// Per-frame snapshotted ControllerManagers and Sensors (read on main thread
     /// in `prepare_frame`, stepped on main or worker thread in `advance_world`).
     controllers: Vec<crate::controller::ManagerCfg>,
@@ -2059,6 +2142,9 @@ impl Physics {
             controller_refs: Default::default(),
             sensor_refs: Default::default(),
             truss_parts: Default::default(),
+            vehicle_seats: Default::default(),
+            vehicle_drives: Default::default(),
+            vehicle_yaw: Vec::new(),
             controllers: Default::default(),
             sensors: Default::default(),
             sensor_results: Default::default(),
@@ -2375,6 +2461,9 @@ impl Physics {
             controller_refs: Default::default(),
             sensor_refs: Default::default(),
             truss_parts: Default::default(),
+            vehicle_seats: Default::default(),
+            vehicle_drives: Default::default(),
+            vehicle_yaw: Vec::new(),
             controllers: Default::default(),
             sensors: Default::default(),
             sensor_results: Default::default(),
@@ -2508,6 +2597,9 @@ impl Physics {
         self.controller_refs.clear();
         self.sensor_refs.clear();
         self.truss_parts.clear();
+        self.vehicle_seats.clear();
+        self.vehicle_drives.clear();
+        self.vehicle_yaw.clear();
         self.controllers.clear();
         self.sensors.clear();
         self.sensor_results.clear();
@@ -2531,6 +2623,8 @@ impl Physics {
                 self.sensor_refs.insert(r);
             } else if i.class == "TrussPart" {
                 self.truss_parts.insert(r);
+            } else if i.class == "VehicleSeat" {
+                self.vehicle_seats.insert(r);
             }
             if is_rigid_joint(&i.class) {
                 self.read_joint(doc, ws, r);
@@ -3638,6 +3732,8 @@ impl Physics {
             self.sensor_refs.insert(r);
         } else if class.is_some_and(|c| c == "TrussPart") {
             self.truss_parts.insert(r);
+        } else if class.is_some_and(|c| c == "VehicleSeat") {
+            self.vehicle_seats.insert(r);
         }
         if self.movers.contains_key(&r) || class.is_some_and(|c| is_mover_class(&c)) {
             movers.insert(r);
@@ -5806,6 +5902,7 @@ impl Physics {
             self.controller_forces(h);
             self.link_forces(h);
             self.apply_buoyancy(h);
+            self.apply_vehicle_steering(h);
             let wsc = rustudio_core::bench::scope("ph_world_step");
             self.world_step();
             drop(wsc);
@@ -5891,6 +5988,7 @@ impl Physics {
                 self.apply_springs(doc, h);
             }
             self.apply_buoyancy(h);
+            self.apply_vehicle_steering(h);
             let wsc = rustudio_core::bench::scope("ph_world_step");
             self.world_step();
             drop(wsc);

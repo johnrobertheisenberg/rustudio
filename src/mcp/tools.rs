@@ -101,6 +101,13 @@ pub static TOOLS: &[ToolDef] = &[
         r#"{"before": {"type": "string", "description": "Absolute path to the baseline capture file"},
             "after": {"type": "string", "description": "Absolute path to the new capture file"},
             "top": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Top changed scopes to include (default 25)"}}"#, ["before", "after"]),
+    tool!("inspect_pixel", Read, false, false,
+        "Inspects one pixel in the 3D viewport and returns every path that produced it: pass-by-pass HDR/sRGB color waterfall (scene, split water/glass, SSAO, WorldGui/FX, ForceField, DoF, Bloom, SunRays, Blur, tonemap, adornments, highlights), per-fragment WGSL shading math and overdraw count, multi-hit 3D world geometry/terrain stack, lighting/shadow/lightgrid/local-light attribution, and 2D GUI layers. Pass normalized `u`/`v` (0..1) or display pixel `x`/`y` (defaults to viewport center).",
+        r#"{"u": {"type": "number", "minimum": 0, "maximum": 1, "description": "Normalized horizontal viewport coordinate (0=left, 1=right)"},
+            "v": {"type": "number", "minimum": 0, "maximum": 1, "description": "Normalized vertical viewport coordinate (0=top, 1=bottom)"},
+            "x": {"type": "integer", "minimum": 0, "description": "Display texture X pixel coordinate (overrides u when set)"},
+            "y": {"type": "integer", "minimum": 0, "description": "Display texture Y pixel coordinate (overrides v when set)"},
+            "include_shader_probe": {"type": "boolean", "description": "Also capture WGSL @group(3) shading terms and overdraw count when supported (default true)"}}"#, []),
     // ---- edit
     tool!("run_luau", Edit, true, false,
         "Runs Luau like the Command Bar and returns the chunk's return values (as JSON; Instances as full names) and the Output printed while it ran. target \"edit\" (default) runs in the edit DataModel (needs no Play; on a live Team Create place its writes reach the server and need the live group); \"server\" / \"client\" run in the Play DataModels (Play group). The chunk may yield (task.wait); it is waited for up to `timeout` seconds.",

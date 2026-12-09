@@ -123,7 +123,16 @@ impl AssetManager {
         // The experience's places load whatever the scope (one request): the
         // sidebar's Places count read 0 until Places was opened.
         if let Some(u) = dctx.universe_id {
-            self.places.root_place_id = dctx.root_place_id;
+            if self.places.universe_id != u {
+                self.places.root_place_id = dctx.root_place_id.filter(|&id| id > 0);
+            } else if let Some(root) = dctx.root_place_id.filter(|&id| id > 0) {
+                if self.places.root_place_id != Some(root) {
+                    self.places.root_place_id = Some(root);
+                    for p in &mut self.places.places {
+                        p.is_start_place = p.id == root;
+                    }
+                }
+            }
             self.ensure_places(u, false);
         }
         // Ensure cloud data is requested for the active scope when signed in.

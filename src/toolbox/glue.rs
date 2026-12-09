@@ -280,6 +280,15 @@ impl Editor {
                     self.select(refs.clone());
                     refs
                 } else {
+                    // Solve character rig joints (Motor6D / AccessoryWeld) for
+                    // all inserted roots — including non-Workspace targets
+                    // (ReplicatedStorage, ServerStorage, StarterPack, etc.) —
+                    // before routing and AABB + MoveTo so R15/R6/custom rigs
+                    // with stale limb CFrames snap together instead of piling
+                    // at origin.
+                    if !roots.is_empty() {
+                        insert::pose_rigs(&mut dom, &roots);
+                    }
                     let lighting = self.game.doc.find_child(self.game.doc.dom.root_ref(), "Lighting");
                     let material = self.game.doc.find_child(self.game.doc.dom.root_ref(), "MaterialService");
                     let terrain = self.game.doc.workspace().and_then(|w| {
@@ -320,12 +329,6 @@ impl Editor {
                     } else {
                         (roots.clone(), Vec::new(), Vec::new(), Vec::new())
                     };
-                    // Solve character rig joints (Motor6D / AccessoryWeld)
-                    // before AABB + MoveTo so R15 / NPC rigs with stale limb
-                    // CFrames snap together instead of piling at origin.
-                    if !world.is_empty() {
-                        insert::pose_rigs(&mut dom, &world);
-                    }
                     // Placement: only what goes into Workspace, and not when it
                     // was dropped on an Explorer row (Studio keeps the
                     // model's own position there).

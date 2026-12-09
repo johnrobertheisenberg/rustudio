@@ -1213,13 +1213,31 @@ pub fn joints_key(doc: &Document, model: Ref) -> u64 {
     h.finish()
 }
 
+/// Resolves a rig model's root `BasePart` for joint solving:
+/// `HumanoidRootPart` → `Model.PrimaryPart` → `Torso` → `UpperTorso` → `LowerTorso`.
+pub fn rig_root(doc: &Document, model: Ref) -> Option<Ref> {
+    let is_part = |r: Ref| doc.class_of(r).is_some_and(|c| doc::is_a(&c, "BasePart"));
+    if let Some(hrp) = doc.find_named(model, "HumanoidRootPart").filter(|&r| is_part(r)) {
+        return Some(hrp);
+    }
+    if let Some(Variant::Ref(pp)) = doc.prop(model, "PrimaryPart") {
+        if doc.exists(pp) && is_part(pp) {
+            return Some(pp);
+        }
+    }
+    for name in ["Torso", "UpperTorso", "LowerTorso"] {
+        if let Some(p) = doc.find_named(model, name).filter(|&r| is_part(r)) {
+            return Some(p);
+        }
+    }
+    None
+}
+
 impl Rig {
     /// Reads the Motor6Ds of a character, ordered from the root outward,
     /// and attaches accessories by matching attachment names.
     pub fn read(doc: &Document, model: Ref) -> Rig {
-        let root = doc
-            .find_named(model, "HumanoidRootPart")
-            .unwrap_or_else(Ref::none);
+        let root = rig_root(doc, model).unwrap_or_else(Ref::none);
         let mut motors: Vec<(Joint, bool)> = doc
             .dom
             .descendants_of(model)
@@ -1606,6 +1624,59 @@ impl Rig {
         }
         out
     }
+
+    /// Like `solve`, writing directly into a reusable `FxHashMap` without
+    /// intermediate `Vec` or `HashMap` allocations.
+    pub fn solve_into_map<S: std::hash::BuildHasher>(
+        &self,
+        root: Xform,
+        transforms: &HashMap<Ref, Xform, S>,
+        out: &mut rustc_hash::FxHashMap<Ref, Xform>,
+    ) {
+        out.clear();
+        let need = self.joints.len() + self.attached.len() + 1;
+        if out.capacity() < need {
+            out.reserve(need - out.len());
+        }
+        out.insert(self.root, root);
+        for j in &self.joints {
+            let Some(p0) = out.get(&j.part0).copied() else {
+                continue;
+            };
+            let t = transforms.get(&j.motor).copied().unwrap_or(Xform {
+                pos: Vec3::ZERO,
+                rot: Mat3::IDENTITY,
+            });
+            let xf = cf_mul(&cf_mul(&cf_mul(&p0, &j.c0), &t), &cf_inv(&j.c1));
+            out.insert(j.part1, xf);
+        }
+        if !self.attached.is_empty() {
+            // Compute against body-part transforms before inserting handles so
+            // handle-to-handle chaining matches `solve`'s `world` map exactly.
+            let mut extras = [(Ref::none(), Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY }); 8];
+            if self.attached.len() <= extras.len() {
+                let mut n = 0;
+                for a in &self.attached {
+                    if let Some(p) = out.get(&a.part) {
+                        extras[n] = (a.handle, cf_mul(p, &a.offset));
+                        n += 1;
+                    }
+                }
+                for &(h, xf) in &extras[..n] {
+                    out.insert(h, xf);
+                }
+            } else {
+                let extras: Vec<(Ref, Xform)> = self
+                    .attached
+                    .iter()
+                    .filter_map(|a| out.get(&a.part).map(|p| (a.handle, cf_mul(p, &a.offset))))
+                    .collect();
+                for (h, xf) in extras {
+                    out.insert(h, xf);
+                }
+            }
+        }
+    }
 }
 
 /// Shared by native keyframe evaluation, NPC pose solving and its queries.
@@ -1658,14 +1729,15 @@ pub fn write_pose(doc: &mut Document, pose: &[(Ref, Xform)], map: Option<&rustud
     }
 }
 
-/// Moves `model`'s parts to where its joints put them from its
-/// HumanoidRootPart, at rest. Studio's CreateHumanoidModelFromDescription
+/// Moves `model`'s parts to where its joints put them from its rig root
+/// (`HumanoidRootPart` → `Model.PrimaryPart` → `Torso` / `UpperTorso` /
+/// `LowerTorso`), at rest. Studio's CreateHumanoidModelFromDescription
 /// R15 parts sit there (empty description, relative to the root: Head y
 /// 1.674, UpperTorso 0.250, feet -3.036, hands x ±1.472, all where the
 /// joints' attachments solve to; the file's own part CFrames are off).
 pub fn place_by_joints(doc: &mut Document, model: Ref) {
-    let Some(hrp) = doc.find_named(model, "HumanoidRootPart") else { return };
-    let root = cf_prop(doc, hrp, "CFrame");
+    let Some(root_part) = rig_root(doc, model) else { return };
+    let root = cf_prop(doc, root_part, "CFrame");
     let pose = Rig::read(doc, model).solve(root, &HashMap::new());
     write_pose(doc, &pose, None);
 }
@@ -1942,6 +2014,39 @@ mod tests {
         place_by_joints(&mut d, m);
         let got = cf_prop(&d, head, "CFrame");
         assert!((got.pos - want.pos).length() < 1e-4, "{:?} vs {:?}", got.pos, want.pos);
+    }
+
+    #[test]
+    fn place_by_joints_falls_back_from_hrp_to_primary_part_and_torso() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let m = d.dom.insert(ws, InstanceBuilder::new("Model").with_name("NoHrpRig"));
+        let torso_cf = Xform { pos: Vec3::new(0.0, 5.0, 0.0), rot: Mat3::IDENTITY };
+        let torso = d.dom.insert(
+            m,
+            InstanceBuilder::new("Part")
+                .with_name("Torso")
+                .with_property("CFrame", Variant::CFrame(torso_cf.to_cframe())),
+        );
+        let head = d.dom.insert(
+            m,
+            InstanceBuilder::new("Part")
+                .with_name("Head")
+                .with_property("CFrame", Variant::CFrame(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY }.to_cframe())),
+        );
+        d.dom.insert(
+            torso,
+            InstanceBuilder::new("Motor6D")
+                .with_name("Neck")
+                .with_property("Part0", Variant::Ref(torso))
+                .with_property("Part1", Variant::Ref(head))
+                .with_property("C0", Variant::CFrame(Xform { pos: Vec3::new(0.0, 1.0, 0.0), rot: Mat3::IDENTITY }.to_cframe()))
+                .with_property("C1", Variant::CFrame(Xform { pos: Vec3::new(0.0, -0.5, 0.0), rot: Mat3::IDENTITY }.to_cframe())),
+        );
+        assert_eq!(rig_root(&d, m), Some(torso));
+        place_by_joints(&mut d, m);
+        let got = cf_prop(&d, head, "CFrame");
+        assert!((got.pos - Vec3::new(0.0, 6.5, 0.0)).length() < 1e-4, "head={:?}", got.pos);
     }
 
     #[test]

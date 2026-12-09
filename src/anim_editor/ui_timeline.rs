@@ -19,6 +19,23 @@ pub const MIN_VISIBLE_TICKS: f64 = 24.0;
 /// Compact height for the timeline ruler strip (px).
 pub const TIMELINE_RULER_HEIGHT: f32 = 22.0;
 
+/// Touch-friendly height for the timeline ruler strip (dp) so fingers scrubbing
+/// the playhead don't slip into the dopesheet marquee area.
+pub const TIMELINE_RULER_TOUCH_HEIGHT: f32 = 36.0;
+
+pub use crate::anim_editor::ui_main::ANIM_TIMELINE_NO_SCROLL_RECT_KEY;
+
+/// Active timeline ruler height for the current input mode.
+pub fn timeline_ruler_height() -> f32 {
+    if rustudio_core::rustudio_settings::touch_device()
+        || rustudio_core::rustudio_settings::mobile_ui()
+    {
+        TIMELINE_RULER_TOUCH_HEIGHT
+    } else {
+        TIMELINE_RULER_HEIGHT
+    }
+}
+
 /// Returns the padded timeline length in ticks for `state`.
 pub fn padded_timeline_length(state: &EditorState) -> f64 {
     let anim_start = state
@@ -178,11 +195,12 @@ impl TimelineMetrics {
         self.usable_width() / ((self.end_tick - self.start_tick).max(1) as f32)
     }
 
-    /// Exact `TrackUtils.getScaledKeyframePosition` offset by `usable_left()`.
+    /// Maps a tick to its screen X coordinate, rounded to the nearest pixel so
+    /// ruler ticks, keyframe diamonds, scrubber overlay, and `x_to_tick` match.
     #[inline]
     pub fn tick_to_x(&self, tick: Tick) -> f32 {
         let span = (self.end_tick - self.start_tick).max(1) as f64;
-        let dx = (((tick - self.start_tick) as f64) * (self.usable_width() as f64) / span).floor();
+        let dx = (((tick - self.start_tick) as f64) * (self.usable_width() as f64) / span).round();
         self.usable_left() + (dx as f32)
     }
 
@@ -552,9 +570,14 @@ pub fn show_timeline_header(
         Stroke::new(1.0, theme.border),
     );
 
-    // Click / drag scrubbing
+    // Click / drag scrubbing (including immediate frame-1 press-down so touch
+    // taps and drags seek the playhead without skipping).
     let mut playhead_changed = false;
-    if (resp.clicked() || resp.dragged()) && !ui.input(|i| i.pointer.secondary_down()) {
+    let primary_press_on_ruler =
+        resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down());
+    if (resp.clicked() || resp.dragged() || primary_press_on_ruler)
+        && !ui.input(|i| i.pointer.secondary_down())
+    {
         if let Some(pos) = resp.interact_pointer_pos() {
             let raw = metrics
                 .x_to_tick(pos.x)

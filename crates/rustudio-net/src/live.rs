@@ -751,6 +751,7 @@ async fn receive_lane(
     shared_schema: Arc<Mutex<Option<Schema>>>,
     shared_known: Arc<Mutex<crate::writer::SharedSent>>,
     next_id: Arc<AtomicU64>,
+    ping_back_tx: tokio::sync::mpsc::UnboundedSender<crate::replicator::PingData>,
 ) {
     let Some((channel, tag)) = rtcio::read_header(&mut stream).await else {
         return;
@@ -991,6 +992,11 @@ async fn receive_lane(
         if frame[0] == packet_id::NEW_SCHEMA {
             *shared_schema.lock().unwrap() = decoder.schema.clone();
         }
+        for op in &ops {
+            if let RepOp::Ping(ping) = op {
+                let _ = ping_back_tx.send(*ping);
+            }
+        }
         reserve_seen_ids(&next_id, &ops);
         let new_instances = ops.iter().filter(|op| matches!(op, RepOp::NewInstance { .. })).count();
         let instances = new_instances > 0;
@@ -1213,19 +1219,59 @@ async fn run(
     let mut dgram_capture = std::env::var("RUSTUDIO_TC_LANES_OUT").ok().and_then(|dir| {
         std::fs::File::create(std::path::Path::new(&dir).join("datagrams.bin")).ok()
     });
+    let (ping_back_tx, mut ping_back_rx) =
+        tokio::sync::mpsc::unbounded_channel::<crate::replicator::PingData>();
+    let mut dgram_ping_seq: u64 = 1;
+    let mut dgram_ping_backs: u64 = 0;
+    let mut reliable_ping_backs: u64 = 0;
+    let mut dgram_closed = false;
     loop {
         tokio::select! {
-            dgram = connection.read_datagram() => {
-                if let (Ok(d), Some(f)) = (&dgram, dgram_capture.as_mut()) {
-                    use std::io::Write;
-                    let _ = f.write_all(&rtcio::frame(d));
+            dgram = connection.read_datagram(), if !dgram_closed => {
+                match dgram {
+                    Ok(d) => {
+                        if let Some(f) = dgram_capture.as_mut() {
+                            use std::io::Write;
+                            let _ = f.write_all(&rtcio::frame(&d));
+                        }
+                        if let Some((_lane, _seq, payload)) = rtcio::split_datagram(&d) {
+                            if let Some(ping) = crate::replicator::decode_ping_packet(payload, true) {
+                                let body = crate::writer::ping_back(&ping);
+                                let wire = rtcio::datagram(rtcio::DATAGRAM_LANE_REP_PING, dgram_ping_seq, &body);
+                                dgram_ping_seq = dgram_ping_seq.wrapping_add(1);
+                                if connection.send_datagram(wire.into()).is_ok() {
+                                    dgram_ping_backs += 1;
+                                    if dgram_ping_backs == 1 {
+                                        log::info!(
+                                            "Team Create: answered server datagram PingItem (place={place}, ts={})",
+                                            ping.ts
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        dgram_capture = None;
+                        dgram_closed = true;
+                    }
                 }
-                if dgram.is_err() { dgram_capture = None; }
+            }
+            Some(ping) = ping_back_rx.recv() => {
+                let body = crate::writer::ping_back(&ping);
+                rtcio::send(&mut replication, &body).await?;
+                reliable_ping_backs += 1;
+                if reliable_ping_backs == 1 {
+                    log::info!(
+                        "Team Create: answered server reliable PingItem (place={place}, ts={})",
+                        ping.ts
+                    );
+                }
             }
             incoming = connection.accept_uni() => {
                 match incoming {
                     Ok(stream) => {
-                        tokio::spawn(receive_lane(place, stream, tx.clone(), cancel.clone(), seen_sync.clone(), initial.clone(), ready_done.clone(), lane_ended.clone(), shared_schema.clone(), shared_known.clone(), next_id.clone()));
+                        tokio::spawn(receive_lane(place, stream, tx.clone(), cancel.clone(), seen_sync.clone(), initial.clone(), ready_done.clone(), lane_ended.clone(), shared_schema.clone(), shared_known.clone(), next_id.clone(), ping_back_tx.clone()));
                     }
                     Err(_) => {
                         emit(&tx, &cancel, LiveEvent::Disconnected("The Team Create connection ended".into())).await;
@@ -1354,10 +1400,15 @@ async fn run(
             }
         }
     }
-    if !cancel.load(Ordering::Acquire) && !recent.is_empty() {
-        log::warn!("Team Create session ended (place={place}); the last {} edit(s) written, oldest first:", recent.len());
-        for (at, what) in &recent {
-            log::warn!("  {:.1} s before the end: {what}", at.elapsed().as_secs_f32());
+    if !cancel.load(Ordering::Acquire) {
+        log::info!(
+            "Team Create session ended (place={place}, ping_backs: dgram={dgram_ping_backs}, reliable={reliable_ping_backs})"
+        );
+        if !recent.is_empty() {
+            log::warn!("Team Create session ended (place={place}); the last {} edit(s) written, oldest first:", recent.len());
+            for (at, what) in &recent {
+                log::warn!("  {:.1} s before the end: {what}", at.elapsed().as_secs_f32());
+            }
         }
     }
     connection.close(0u32.into(), b"editor closed session");

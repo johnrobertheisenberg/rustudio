@@ -294,7 +294,7 @@ fn create_props(doc: &Document, model: &LiveModel, r: Ref, skipped: &mut Vec<(Re
             if !emitted.insert(target_ustr) {
                 continue;
             }
-            if server_owned(class, target_name) {
+            if server_owned(class, target_name) || is_binary_only_alias(target_name) {
                 continue;
             }
             let owned;
@@ -309,7 +309,11 @@ fn create_props(doc: &Document, model: &LiveModel, r: Ref, skipped: &mut Vec<(Re
             // The server's default is the constructor's (Studio's measured
             // values where the reflection database is wrong: a Part's Smooth
             // top, the database's default, has to be sent, or it is Studs).
-            if !always && rustudio_core::doc::class_default(class, target_name).as_ref() == Some(value) {
+            if !always
+                && rustudio_core::doc::class_default(class, target_name)
+                    .as_ref()
+                    .is_some_and(|def| same_default_value(def, value))
+            {
                 continue;
             }
             if !always && is_materialized_default_base_prop(target_name, value) {
@@ -326,6 +330,32 @@ fn create_props(doc: &Document, model: &LiveModel, r: Ref, skipped: &mut Vec<(Re
         }
     }
     props
+}
+
+/// Compares a property value against its class default, normalizing
+/// `Color3uint8` ↔ `Color3` so materialized default part colors (e.g. from
+/// `rbx_binary` Copy/Paste or Duplicate) are not needlessly sent in `NewObject`.
+fn same_default_value(default: &Variant, value: &Variant) -> bool {
+    if default == value {
+        return true;
+    }
+    match (default, value) {
+        (Variant::Color3(d), Variant::Color3uint8(v))
+        | (Variant::Color3uint8(v), Variant::Color3(d)) => {
+            let vc = rbx_types::Color3::from(*v);
+            (d.r - vc.r).abs() <= 0.5 / 255.0
+                && (d.g - vc.g).abs() <= 0.5 / 255.0
+                && (d.b - vc.b).abs() <= 0.5 / 255.0
+        }
+        _ => false,
+    }
+}
+
+/// Non-replicated `rbx_binary` serialization-only alias names that should not
+/// be sent directly in `NewObject` (canonical properties like `FormFactor` and
+/// `Attributes` still map through `writer::wire_name_for` when non-default).
+fn is_binary_only_alias(name: &str) -> bool {
+    matches!(name, "formFactorRaw" | "formFactor" | "AttributesSerialize")
 }
 
 /// Base `Instance` / `BasePart` / `Model` properties that `rbx_binary`
@@ -427,6 +457,7 @@ fn canonical_live_props<'a>(class: &str, name: &'a str) -> Vec<&'a str> {
         ("BodyColors", "TorsoColor") => return vec!["TorsoColor3"],
         ("Humanoid", "Health") => return vec!["Health_XML"],
         ("Sound", "Pitch") => return vec!["PlaybackSpeed"],
+        ("Decal" | "Texture", "ColorMap" | "ColorMapContent") => return vec!["TextureContent"],
         ("TrussPart", "style") => return vec!["Style"],
         ("Model", "WorldPivot") => return vec!["WorldPivotData"],
         ("UICorner", "CornerRadius") => {
@@ -467,7 +498,12 @@ pub fn server_owned(class: &str, name: &str) -> bool {
     use rbx_reflection::{PropertyKind, PropertySerialization, PropertyTag};
     if matches!(
         name,
-        "numExpectedDirectChildren" | "NetworkOwnerV3" | "NetworkOwnerV2" | "NetworkIsSleeping"
+        "numExpectedDirectChildren"
+            | "NetworkOwnerV3"
+            | "NetworkOwnerV2"
+            | "NetworkIsSleeping"
+            | "UniqueId"
+            | "HistoryId"
     ) {
         return true;
     }
@@ -1327,6 +1363,48 @@ mod studio_parity_tests {
             assert!(!names.contains(&forbidden), "default/empty {forbidden} should be stripped; got {names:?}");
         }
         assert!(names.contains(&"Size"), "non-default Size should be kept; got {names:?}");
+    }
+
+    #[test]
+    fn server_owned_rejects_unique_id_and_history_id_and_create_props_normalizes_defaults() {
+        assert!(server_owned("Part", "UniqueId"));
+        assert!(server_owned("Part", "HistoryId"));
+        assert!(server_owned("Script", "UniqueId"));
+        assert!(server_owned("Frame", "HistoryId"));
+
+        let mut doc = Document::new_place();
+        let ws = doc.find_child(doc.dom.root_ref(), "Workspace").unwrap();
+        let mut model = LiveModel::new();
+        model.bind_local(1, ws);
+
+        let part = doc.insert(ws, rbx_dom_weak::InstanceBuilder::new("Part").with_name("ClonedPart"));
+        {
+            let inst = doc.dom.get_by_ref_mut(part).unwrap();
+            inst.properties.insert("UniqueId".into(), Variant::UniqueId(rbx_types::UniqueId::new(1, 2, 3)));
+            inst.properties.insert("HistoryId".into(), Variant::UniqueId(rbx_types::UniqueId::new(4, 5, 6)));
+            // Materialized default Medium stone grey (163, 162, 165) as Color3uint8.
+            inst.properties.insert("Color".into(), Variant::Color3uint8(rbx_types::Color3uint8::new(163, 162, 165)));
+            inst.properties.insert("formFactorRaw".into(), Variant::Enum(rbx_types::Enum::from_u32(1)));
+            inst.properties.insert("formFactor".into(), Variant::Enum(rbx_types::Enum::from_u32(1)));
+            inst.properties.insert("AttributesSerialize".into(), Variant::BinaryString(vec![1, 2, 3].into()));
+        }
+        let mut skipped = Vec::new();
+        let mut deferred = Vec::new();
+        let props = create_props(&doc, &model, part, &mut skipped, &mut deferred);
+        let names: Vec<&str> = props.iter().map(|(n, _)| n.as_str()).collect();
+        for forbidden in ["UniqueId", "HistoryId", "Color", "formFactorRaw", "formFactor", "AttributesSerialize"] {
+            assert!(!names.contains(&forbidden), "{forbidden} should be omitted; got {names:?}");
+        }
+        assert!(skipped.is_empty(), "{skipped:?}");
+
+        // Non-default Color3uint8 must still be emitted.
+        doc.dom
+            .get_by_ref_mut(part)
+            .unwrap()
+            .properties
+            .insert("Color".into(), Variant::Color3uint8(rbx_types::Color3uint8::new(255, 0, 0)));
+        let props2 = create_props(&doc, &model, part, &mut skipped, &mut deferred);
+        assert!(props2.iter().any(|(n, _)| n == "Color"), "non-default Color must be emitted; got {props2:?}");
     }
 
     #[test]

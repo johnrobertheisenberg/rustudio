@@ -1516,6 +1516,7 @@ struct QueryCache {
     cached_terrain: HashMap<String, CachedTerrain>,
     /// Reusable scratch buffers for incremental journal sync in `query_parts`.
     scratch_touched: rustc_hash::FxHashSet<Ref>,
+    scratch_marks: Vec<doc::Mark>,
     cached_terrain_seq: u64,
     /// Whether a class is a BasePart (a query part when under Workspace):
     /// property marks of other instances (a rig's Bones, Attachments) are
@@ -1864,209 +1865,205 @@ fn query_parts(lua: &Lua) -> mlua::Result<std::rc::Rc<Vec<QPart>>> {
     }
     let mut w = world(lua)?;
     let d = w.dm();
-    let marks = d.marks_for(doc::Reader::Query);
     let mut c = lua
         .app_data_mut::<QueryCache>()
         .ok_or_else(|| rt_err("query cache missing"))?;
-    let marks = if c.doc_id != d.id {
-        doc::Marks::All
-    } else {
-        marks
-    };
-    match marks {
-        doc::Marks::All => {
-            let _scope = rustudio_core::bench::scope("ray_query_rebuild");
-            let parts: Vec<QPart> = match d.workspace() {
-                Some(ws) => d
-                    .dom
-                    .descendants_of(ws)
-                    .skip(1)
-                    .filter_map(|i| {
-                        // This traversal already established Workspace ancestry.
-                        let class = i.class;
-                        let part = *c.part_classes.entry(class).or_insert_with(|| {
-                            class != "Terrain" && doc::is_a(class.as_str(), "BasePart")
-                        });
-                        part.then(|| world_root_part(d, i.referent(), class.as_str())).flatten()
-                    })
-                    .collect(),
-                None => Vec::new(),
-            };
-            c.index = parts.iter().enumerate().map(|(i, p)| (p.r, i)).collect();
-            c.grid.rebuild(&parts);
-            c.parts = std::rc::Rc::new(parts);
-            c.doc_id = d.id;
-            c.terrain_valid = false;
+    let mut m = std::mem::take(&mut c.scratch_marks);
+    m.clear();
+    let incremental = d.visit_marks_for(doc::Reader::Query, |&mark| m.push(mark)) && c.doc_id == d.id;
+    if !incremental {
+        let _scope = rustudio_core::bench::scope("ray_query_rebuild");
+        let parts: Vec<QPart> = match d.workspace() {
+            Some(ws) => d
+                .dom
+                .descendants_of(ws)
+                .skip(1)
+                .filter_map(|i| {
+                    // This traversal already established Workspace ancestry.
+                    let class = i.class;
+                    let part = *c.part_classes.entry(class).or_insert_with(|| {
+                        class != "Terrain" && doc::is_a(class.as_str(), "BasePart")
+                    });
+                    part.then(|| world_root_part(d, i.referent(), class.as_str())).flatten()
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        c.index = parts.iter().enumerate().map(|(i, p)| (p.r, i)).collect();
+        c.grid.rebuild(&parts);
+        c.parts = std::rc::Rc::new(parts);
+        c.doc_id = d.id;
+        c.terrain_valid = false;
+    } else if !m.is_empty() {
+        let mut touched = std::mem::take(&mut c.scratch_touched);
+        touched.clear();
+        // Property changes of parts already listed: class and place in
+        // the tree are as they were, only these values are read again.
+        // Their place in `parts`, and which of CFrame 1, Size 2,
+        // CanCollide 4, CanQuery 8 changed (`queued`, each part once:
+        // `queued_at` by part index says whether this sync has it).
+        c.stamp = c.stamp.wrapping_add(1);
+        if c.stamp == 0 {
+            c.queued_at.iter_mut().for_each(|e| *e = (0, 0));
+            c.stamp = 1;
         }
-        doc::Marks::Some(m) if !m.is_empty() => {
-            let mut touched = std::mem::take(&mut c.scratch_touched);
-            touched.clear();
-            // Property changes of parts already listed: class and place in
-            // the tree are as they were, only these values are read again.
-            // Their place in `parts`, and which of CFrame 1, Size 2,
-            // CanCollide 4, CanQuery 8 changed (`queued`, each part once:
-            // `queued_at` by part index says whether this sync has it).
-            c.stamp = c.stamp.wrapping_add(1);
-            if c.stamp == 0 {
-                c.queued_at.iter_mut().for_each(|e| *e = (0, 0));
-                c.stamp = 1;
-            }
-            let stamp = c.stamp;
-            c.queued.clear();
-            // Work counts for the bench: marks read, parts read again.
-            rustudio_core::bench::add("rq_marks", 0.0, m.len() as u64);
-            // (Names compared as interned pointers: a frame of animation
-            // writes is thousands of marks, most of other properties.)
-            thread_local!(static NAMES: [rbx_dom_weak::Ustr; 6] =
-                ["CFrame", "Size", "CanCollide", "CanQuery", "SmoothGrid", "Shape"].map(rbx_dom_weak::ustr));
-            let [n_cf, n_size, n_collide, n_query, n_smooth, n_shape] = NAMES.with(|k| *k);
-            let ws = d.workspace();
-            for mark in m {
-                match mark {
-                    doc::Mark::Prop(r, name) => {
-                        let bit = if name == n_cf {
-                            1
-                        } else if name == n_size {
-                            2
-                        } else if name == n_collide {
-                            4
-                        } else if name == n_query {
-                            8
-                        } else {
-                            0
-                        };
-                        // Parts only (a rig's Bones and Attachments are most
-                        // of a frame's marks: qpart answers None for them).
-                        // A listed part is one (looked up once: a frame of
-                        // animation is a thousand of these).
-                        if bit != 0 {
-                            let listed = c.index.get(&r).copied();
-                            if let Some(i) = listed {
-                                if c.queued_at.len() <= i {
-                                    let n = c.parts.len().max(i + 1);
-                                    c.queued_at.resize(n, (0, 0));
-                                }
-                                let (s, at) = c.queued_at[i];
-                                if s == stamp {
-                                    c.queued[at as usize].1 |= bit;
-                                } else {
-                                    c.queued_at[i] = (stamp, c.queued.len() as u32);
-                                    c.queued.push((i, bit));
-                                }
-                            } else if c.is_part(d, r) {
-                                // Only parts actually under Workspace can enter
-                                // the query cache (off-tree probes like NavGrid's
-                                // unparented box mutate CFrame/Size millions of
-                                // times without ever entering Workspace).
-                                if ws.is_some_and(|ws| d.is_ancestor(ws, r)) {
-                                    touched.insert(r);
-                                }
+        let stamp = c.stamp;
+        c.queued.clear();
+        // Work counts for the bench: marks read, parts read again.
+        rustudio_core::bench::add("rq_marks", 0.0, m.len() as u64);
+        // (Names compared as interned pointers: a frame of animation
+        // writes is thousands of marks, most of other properties.)
+        thread_local!(static NAMES: [rbx_dom_weak::Ustr; 6] =
+            ["CFrame", "Size", "CanCollide", "CanQuery", "SmoothGrid", "Shape"].map(rbx_dom_weak::ustr));
+        let [n_cf, n_size, n_collide, n_query, n_smooth, n_shape] = NAMES.with(|k| *k);
+        let ws = d.workspace();
+        for &mark in &m {
+            match mark {
+                doc::Mark::Prop(r, name) => {
+                    let bit = if name == n_cf {
+                        1
+                    } else if name == n_size {
+                        2
+                    } else if name == n_collide {
+                        4
+                    } else if name == n_query {
+                        8
+                    } else {
+                        0
+                    };
+                    // Parts only (a rig's Bones and Attachments are most
+                    // of a frame's marks: qpart answers None for them).
+                    // A listed part is one (looked up once: a frame of
+                    // animation is a thousand of these).
+                    if bit != 0 {
+                        let listed = c.index.get(&r).copied();
+                        if let Some(i) = listed {
+                            if c.queued_at.len() <= i {
+                                let n = c.parts.len().max(i + 1);
+                                c.queued_at.resize(n, (0, 0));
+                            }
+                            let (s, at) = c.queued_at[i];
+                            if s == stamp {
+                                c.queued[at as usize].1 |= bit;
+                            } else {
+                                c.queued_at[i] = (stamp, c.queued.len() as u32);
+                                c.queued.push((i, bit));
+                            }
+                        } else if c.is_part(d, r) {
+                            // Only parts actually under Workspace can enter
+                            // the query cache (off-tree probes like NavGrid's
+                            // unparented box mutate CFrame/Size millions of
+                            // times without ever entering Workspace).
+                            if ws.is_some_and(|ws| d.is_ancestor(ws, r)) {
+                                touched.insert(r);
                             }
                         }
-                        if bit == 0 && name == n_smooth {
-                            c.terrain_valid = false;
-                        }
-                        // A part's Shape: read the part again in full.
-                        if bit == 0 && name == n_shape {
-                            touched.insert(r);
-                        }
                     }
-                    doc::Mark::Tree(r) => {
-                        if d.class_of(r).is_some_and(|k| k == "Terrain" || k == "Workspace") {
-                            c.terrain_valid = false;
-                        }
-                        touched.extend(d.subtree(r))
+                    if bit == 0 && name == n_smooth {
+                        c.terrain_valid = false;
+                    }
+                    // A part's Shape: read the part again in full.
+                    if bit == 0 && name == n_shape {
+                        touched.insert(r);
                     }
                 }
-            }
-            // (Nothing to read again: the shared part list isn't copied.)
-            if !c.queued.is_empty() || !touched.is_empty() {
-                let QueryCache {
-                    parts, index, grid, queued, ..
-                } = &mut *c;
-                let parts = std::rc::Rc::make_mut(parts);
-                for &(i, bits) in queued.iter() {
-                    let r = parts[i].r;
-                    if touched.contains(&r) {
-                        continue;
+                doc::Mark::Tree(r) => {
+                    if d.class_of(r).is_some_and(|k| k == "Terrain" || k == "Workspace") {
+                        c.terrain_valid = false;
                     }
-                    // The instance once, names interned once (stored values;
-                    // Document::prop_key for defaults).
-                    thread_local!(static KEYS: [rbx_dom_weak::Ustr; 4] =
-                        ["CFrame", "Size", "CanCollide", "CanQuery"].map(rbx_dom_weak::ustr));
-                    let [k_cf, k_size, k_collide, k_query] = KEYS.with(|k| *k);
-                    let Some(inst) = d.dom.get_by_ref(r) else {
+                    touched.extend(d.subtree(r))
+                }
+            }
+        }
+        // (Nothing to read again: the shared part list isn't copied.)
+        if !c.queued.is_empty() || !touched.is_empty() {
+            let QueryCache {
+                parts, index, grid, queued, ..
+            } = &mut *c;
+            let parts = std::rc::Rc::make_mut(parts);
+            let [k_cf, k_size, k_collide, k_query] = [n_cf, n_size, n_collide, n_query];
+            for &(i, bits) in queued.iter() {
+                let r = parts[i].r;
+                if !touched.is_empty() && touched.contains(&r) {
+                    continue;
+                }
+                let Some(inst) = d.dom.get_by_ref(r) else {
+                    touched.insert(r);
+                    continue;
+                };
+                let get = |k: rbx_dom_weak::Ustr| {
+                    inst.properties.get(&k).cloned().or_else(|| d.prop_key(r, k))
+                };
+                let old = parts[i];
+                let p = &mut parts[i];
+                if bits & 1 != 0 {
+                    // (Read in place: a stored CFrame is most of these.)
+                    let cf = match inst.properties.get(&k_cf) {
+                        Some(Variant::CFrame(cf)) => Some(rustudio_core::math::Xform::from_cframe(cf)),
+                        Some(_) => None,
+                        None => match d.prop_key(r, k_cf) {
+                            Some(Variant::CFrame(cf)) => Some(rustudio_core::math::Xform::from_cframe(&cf)),
+                            _ => None,
+                        },
+                    };
+                    let Some(xf) = cf else {
                         touched.insert(r);
                         continue;
                     };
-                    let get = |k: rbx_dom_weak::Ustr| {
-                        inst.properties.get(&k).cloned().or_else(|| d.prop_key(r, k))
-                    };
-                    let old = parts[i];
-                    let p = &mut parts[i];
-                    if bits & 1 != 0 {
-                        // (Read in place: a stored CFrame is most of these.)
-                        let cf = match inst.properties.get(&k_cf) {
-                            Some(Variant::CFrame(cf)) => Some(rustudio_core::math::Xform::from_cframe(cf)),
-                            Some(_) => None,
-                            None => match d.prop_key(r, k_cf) {
-                                Some(Variant::CFrame(cf)) => Some(rustudio_core::math::Xform::from_cframe(&cf)),
-                                _ => None,
-                            },
-                        };
-                        let Some(xf) = cf else {
-                            touched.insert(r);
-                            continue;
-                        };
-                        p.xf = xf.orthonormalized();
-                    }
-                    if bits & 2 != 0 {
-                        p.size = rustudio_render::scene::vec3_of(get(k_size)).unwrap_or(Vec3::ONE);
-                    }
-                    if bits & 4 != 0 {
-                        p.collide = !matches!(get(k_collide), Some(Variant::Bool(false)));
-                    }
-                    if bits & 8 != 0 {
-                        p.query = !matches!(get(k_query), Some(Variant::Bool(false)));
-                    }
-                    let p = *p;
+                    p.xf = xf.orthonormalized();
+                }
+                if bits & 2 != 0 {
+                    p.size = rustudio_render::scene::vec3_of(get(k_size)).unwrap_or(Vec3::ONE);
+                }
+                if bits & 4 != 0 {
+                    p.collide = !matches!(get(k_collide), Some(Variant::Bool(false)));
+                }
+                if bits & 8 != 0 {
+                    p.query = !matches!(get(k_query), Some(Variant::Bool(false)));
+                }
+                let p = *p;
+                if (bits & 3 != 0) && (old.xf.pos != p.xf.pos || old.xf.rot != p.xf.rot || old.size != p.size) {
                     grid.moved(&old, &p, i);
                 }
-                rustudio_core::bench::add("rq_parts", 0.0, (queued.len() + touched.len()) as u64);
-                // Out of the grid all at once, then back in (re-read) one by one.
-                if touched.len() > 64 {
-                    grid.remove_many(&touched);
+            }
+            rustudio_core::bench::add("rq_parts", 0.0, (queued.len() + touched.len()) as u64);
+            // Out of the grid all at once, then back in (re-read) one by one.
+            if touched.len() > 64 {
+                grid.remove_many(&touched);
+            }
+            let bulk = touched.len() > 64;
+            for r in touched.drain() {
+                if !bulk {
+                    grid.remove(r);
                 }
-                let bulk = touched.len() > 64;
-                for r in touched.drain() {
-                    if !bulk {
-                        grid.remove(r);
+                match (qpart(d, r), index.get(&r).copied()) {
+                    (Some(p), Some(i)) => {
+                        grid.insert(&p, i);
+                        parts[i] = p;
                     }
-                    match (qpart(d, r), index.get(&r).copied()) {
-                        (Some(p), Some(i)) => {
-                            grid.insert(&p, i);
-                            parts[i] = p;
-                        }
-                        (Some(p), None) => {
-                            grid.insert(&p, parts.len());
-                            index.insert(r, parts.len());
-                            parts.push(p);
-                        }
-                        (None, Some(i)) => {
-                            parts.swap_remove(i);
-                            index.remove(&r);
-                            if let Some(moved) = parts.get(i) {
-                                index.insert(moved.r, i);
-                            }
-                        }
-                        (None, None) => {}
+                    (Some(p), None) => {
+                        grid.insert(&p, parts.len());
+                        index.insert(r, parts.len());
+                        parts.push(p);
                     }
+                    (None, Some(i)) => {
+                        parts.swap_remove(i);
+                        index.remove(&r);
+                        if let Some(moved) = parts.get(i) {
+                            index.insert(moved.r, i);
+                        }
+                    }
+                    (None, None) => {}
                 }
             }
-            c.scratch_touched = touched;
         }
-        _ => {}
+        c.scratch_touched = touched;
     }
+    m.clear();
+    if m.capacity() > 16_384 {
+        m.shrink_to(16_384);
+    }
+    c.scratch_marks = m;
     Ok(c.parts.clone())
 }
 
@@ -4300,18 +4297,26 @@ fn load_asset(lua: &Lua, id: u64) -> mlua::Result<Ref> {
     // Roblox; here it waits for the download), once per id per run.
     static FAILED: std::sync::Mutex<Option<HashMap<u64, String>>> = std::sync::Mutex::new(None);
     let mut fetched = || -> Result<Vec<u8>, String> {
-        if !rustudio_core::assets::wait_for_session(std::time::Duration::from_secs(20)) {
-            return Err("signed out".into());
+        let signed_in = rustudio_core::assets::wait_for_session(std::time::Duration::from_secs(2));
+        {
+            let mut f = FAILED.lock().map_err(|_| "lock poisoned".to_string())?;
+            let map = f.get_or_insert_with(Default::default);
+            if let Some(e) = map.get(&id) {
+                return Err(e.clone());
+            }
         }
-        let mut f = FAILED.lock().map_err(|_| "lock poisoned".to_string())?;
-        let map = f.get_or_insert_with(Default::default);
-        if let Some(e) = map.get(&id) {
-            return Err(e.clone());
-        }
-        match rustudio_core::assets::remote_cached(id) {
+        let res = if signed_in {
+            rustudio_core::assets::remote_cached(id)
+        } else {
+            rustudio_core::assets::public_cached(id)
+                .or_else(|_| rustudio_core::assets::remote_cached(id))
+        };
+        match res {
             Ok(b) => Ok((*b).clone()),
             Err(e) => {
-                map.insert(id, e.clone());
+                if let Ok(mut f) = FAILED.lock() {
+                    f.get_or_insert_with(Default::default).insert(id, e.clone());
+                }
                 Err(e)
             }
         }
@@ -4468,9 +4473,13 @@ fn description_from_user_id(lua: &Lua, uid: f64) -> mlua::Result<Ref> {
             {
                 let uid = uid as u64;
                 crate::runtime::outside_budget(lua, || {
-                    let s = crate::runtime::domains::avatar::web::session()?;
-                    let json = rustudio_account::characters::user_avatar(&s, uid).ok()?;
-                    Some(WornDescription::from_info(&crate::avatar::info_from_json(uid, &json)))
+                    if let Some(s) = crate::runtime::domains::avatar::web::session() {
+                        if let Ok(json) = rustudio_account::characters::user_avatar(&s, uid) {
+                            return Some(WornDescription::from_info(&crate::avatar::info_from_json(uid, &json)));
+                        }
+                    }
+                    let info = rustudio_account::avatar::fetch_avatar(uid).ok()?;
+                    Some(WornDescription::from_info(&info))
                 })
             }
         }
@@ -5020,7 +5029,11 @@ fn scroll_geometry(
     let canvas = if auto == 0 {
         nominal
     } else {
-        crate::gui::grow_axes(d, r, nominal, scale, auto, nominal[0])
+        let grown = crate::gui::grow_axes(d, r, size, scale, auto, size[0]);
+        [
+            if auto & 1 != 0 { nominal[0].max(grown[0]) } else { nominal[0] },
+            if auto & 2 != 0 { nominal[1].max(grown[1]) } else { nominal[1] },
+        ]
     };
     let direction = enum_u32(d.prop(r, "ScrollingDirection")).unwrap_or(4);
     let vbar = direction != 1 && canvas[1] > size[1] + 0.5;
@@ -8809,8 +8822,71 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             let uid = num(&arg(args, 1)).unwrap_or(-1.0);
             one(inst_value(lua, description_from_user_id(lua, uid)?)?)
         }
-        // A blank description (black body), as the offline Studio answers.
-        "GetHumanoidDescriptionFromOutfitId" => one(inst_value(lua, create_any(lua, "HumanoidDescription")?)?),
+        "GetHumanoidDescriptionFromOutfitId" => {
+            let oid = num(&arg(args, 1)).unwrap_or(-1.0);
+            let r = create_any(lua, "HumanoidDescription")?;
+            #[cfg(not(target_arch = "wasm32"))]
+            if oid >= 1.0 {
+                let outfit_id = oid as u64;
+                let worn = crate::runtime::outside_budget(lua, || {
+                    let s = crate::runtime::domains::avatar::web::session()?;
+                    let json = rustudio_account::characters::outfit_details(&s, outfit_id).ok()?;
+                    Some(WornDescription::from_info(&crate::avatar::info_from_json(0, &json)))
+                });
+                if let Some(worn) = worn {
+                    let mut w = world(lua)?;
+                    w.desc_rig.insert(r, worn.r15);
+                    let d = w.dm();
+                    let col = |v: [u8; 3]| Variant::Color3(rbx_types::Color3::new(v[0] as f32 / 255.0, v[1] as f32 / 255.0, v[2] as f32 / 255.0));
+                    if let Some(i) = d.dom.get_by_ref_mut(r) {
+                        for (k, v) in ["HeadColor", "TorsoColor", "LeftArmColor", "RightArmColor", "LeftLegColor", "RightLegColor"].into_iter().zip(worn.colors) {
+                            i.properties.insert(ustr(k), col(v));
+                        }
+                        for (k, v) in worn.scales {
+                            i.properties.insert(ustr(k), Variant::Float32(v));
+                        }
+                        let mut lists: Vec<(&'static str, Vec<String>)> = Vec::new();
+                        let mut acc_blob: Vec<serde_json::Value> = Vec::new();
+                        for (kind, id, meta) in &worn.items {
+                            if let Some(p) = description_prop(kind) {
+                                i.properties.insert(ustr(p), Variant::Int64(*id as i64));
+                            } else {
+                                if let Some(p) = accessory_prop(kind) {
+                                    match lists.iter_mut().find(|(q, _)| *q == p) {
+                                        Some((_, ids)) => ids.push(id.to_string()),
+                                        None => lists.push((p, vec![id.to_string()])),
+                                    }
+                                }
+                                if let Some((ty, layered)) = accessory_type_info(kind) {
+                                    let entry = crate::runtime::domains::avatar::desc::Acc {
+                                        asset_id: *id as i64,
+                                        ty: ty.to_string(),
+                                        layered,
+                                        order: meta.order,
+                                        puffiness: meta.puffiness,
+                                        pos: meta.position,
+                                        rot: meta.rotation,
+                                        scale: meta.scale,
+                                    };
+                                    acc_blob.push(entry.to_json());
+                                }
+                            }
+                        }
+                        for (p, ids) in lists {
+                            i.properties.insert(ustr(p), Variant::String(ids.join(",")));
+                        }
+                        if !acc_blob.is_empty() {
+                            i.properties.insert(
+                                ustr("AccessoryBlob"),
+                                Variant::String(serde_json::Value::Array(acc_blob).to_string()),
+                            );
+                        }
+                    }
+                    d.mark_tree(r);
+                }
+            }
+            one(inst_value(lua, r)?)
+        }
         "CreateHumanoidModelFromDescription" | "CreateHumanoidModelFromUserId" => {
             // FromUserId is the model of the user's description, rigged as
             // their avatar is (Studio: CreateHumanoidModelFromUserId of an R6

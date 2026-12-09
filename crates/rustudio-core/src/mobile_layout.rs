@@ -73,10 +73,20 @@ pub enum MobileAction {
     MultiSelectAdd,
     GridSnap,
     CycleSnapStep,
+    MoveIncrement,
+    RotateIncrement,
+    PartColor,
+    PartMaterial,
+    Collisions,
+    JoinSurfaces,
+    InsertPart,
     LocalSpace,
     Focus,
     ToggleFlyPad,
     // Quick editing actions
+    Copy,
+    Paste,
+    PasteInto,
     Duplicate,
     Delete,
     Anchor,
@@ -102,6 +112,7 @@ pub enum MobileAction {
     DrawerProfiler,
     DrawerController,
     // View / workflow / file
+    AvatarSettings,
     DeviceSimulator,
     ManagePlugins,
     ToggleGrid,
@@ -128,9 +139,19 @@ impl MobileAction {
         Self::MultiSelectAdd,
         Self::GridSnap,
         Self::CycleSnapStep,
+        Self::MoveIncrement,
+        Self::RotateIncrement,
+        Self::PartColor,
+        Self::PartMaterial,
+        Self::Collisions,
+        Self::JoinSurfaces,
+        Self::InsertPart,
         Self::LocalSpace,
         Self::Focus,
         Self::ToggleFlyPad,
+        Self::Copy,
+        Self::Paste,
+        Self::PasteInto,
         Self::Duplicate,
         Self::Delete,
         Self::Anchor,
@@ -154,6 +175,7 @@ impl MobileAction {
         Self::DrawerRigs,
         Self::DrawerProfiler,
         Self::DrawerController,
+        Self::AvatarSettings,
         Self::DeviceSimulator,
         Self::ManagePlugins,
         Self::ToggleGrid,
@@ -178,11 +200,21 @@ impl MobileAction {
             Self::ToolTransform => "Transform",
             Self::BoxSelect => "Box Select",
             Self::MultiSelectAdd => "Multi-Add",
-            Self::GridSnap => "Grid Snap",
+            Self::GridSnap => "Snap to Parts",
             Self::CycleSnapStep => "Snap Size",
+            Self::MoveIncrement => "Move Increment",
+            Self::RotateIncrement => "Rotate Increment",
+            Self::PartColor => "Part Color",
+            Self::PartMaterial => "Part Material",
+            Self::Collisions => "Collisions",
+            Self::JoinSurfaces => "Join Surfaces",
+            Self::InsertPart => "Insert Part",
             Self::LocalSpace => "Local Space",
             Self::Focus => "Focus",
             Self::ToggleFlyPad => "Fly Pad",
+            Self::Copy => "Copy",
+            Self::Paste => "Paste",
+            Self::PasteInto => "Paste Into",
             Self::Duplicate => "Duplicate",
             Self::Delete => "Delete",
             Self::Anchor => "Anchor",
@@ -206,6 +238,7 @@ impl MobileAction {
             Self::DrawerRigs => "Rig Builder",
             Self::DrawerProfiler => "MicroProfiler",
             Self::DrawerController => "Controller Emulator",
+            Self::AvatarSettings => "Avatar Settings",
             Self::DeviceSimulator => "Device Simulator",
             Self::ManagePlugins => "Manage Plugins",
             Self::ToggleGrid => "Floor Grid",
@@ -224,8 +257,16 @@ impl MobileAction {
             Self::MultiSelectAdd => "Multi",
             Self::GridSnap => "Snap",
             Self::CycleSnapStep => "Step",
+            Self::MoveIncrement => "Move Inc",
+            Self::RotateIncrement => "Rot Inc",
+            Self::PartColor => "Color",
+            Self::PartMaterial => "Mat",
+            Self::Collisions => "Collide",
+            Self::JoinSurfaces => "Join",
+            Self::InsertPart => "Part",
             Self::LocalSpace => "Local",
             Self::ToggleFlyPad => "Fly",
+            Self::PasteInto => "Into",
             Self::Duplicate => "Dupe",
             Self::Intersect => "Isect",
             Self::Separate => "Split",
@@ -242,6 +283,7 @@ impl MobileAction {
             Self::DrawerRigs => "Rigs",
             Self::DrawerProfiler => "Perf",
             Self::DrawerController => "Gamepad",
+            Self::AvatarSettings => "Avatar",
             Self::DeviceSimulator => "Device",
             Self::ManagePlugins => "Manage",
             Self::ToggleGrid => "Grid",
@@ -269,9 +311,19 @@ impl MobileAction {
             Self::MultiSelectAdd => "layers-union",
             Self::GridSnap => "magnet",
             Self::CycleSnapStep => "ruler-2",
+            Self::MoveIncrement => "ruler-2",
+            Self::RotateIncrement => "rotate-clockwise-2",
+            Self::PartColor => "palette",
+            Self::PartMaterial => "texture",
+            Self::Collisions => "shield",
+            Self::JoinSurfaces => "link",
+            Self::InsertPart => "cube",
             Self::LocalSpace => "cube",
             Self::Focus => "focus-2",
             Self::ToggleFlyPad => "device-gamepad-2",
+            Self::Copy => "copy",
+            Self::Paste => "clipboard",
+            Self::PasteInto => "clipboard-plus",
             Self::Duplicate => "copy",
             Self::Delete => "trash",
             Self::Anchor => "anchor",
@@ -295,6 +347,7 @@ impl MobileAction {
             Self::DrawerRigs => "user-plus",
             Self::DrawerProfiler => "activity",
             Self::DrawerController => "rs-virtual-controller",
+            Self::AvatarSettings => "user",
             Self::DeviceSimulator => "device-mobile",
             Self::ManagePlugins => "plug",
             Self::ToggleGrid => "grid-dots",
@@ -317,8 +370,18 @@ impl MobileAction {
             | Self::MultiSelectAdd
             | Self::GridSnap
             | Self::CycleSnapStep
+            | Self::MoveIncrement
+            | Self::RotateIncrement
+            | Self::PartColor
+            | Self::PartMaterial
+            | Self::Collisions
+            | Self::JoinSurfaces
+            | Self::InsertPart
             | Self::LocalSpace => "Tools",
-            Self::Duplicate
+            Self::Copy
+            | Self::Paste
+            | Self::PasteInto
+            | Self::Duplicate
             | Self::Delete
             | Self::Anchor
             | Self::Lock
@@ -347,6 +410,7 @@ impl MobileAction {
             Self::Focus | Self::ToggleFlyPad | Self::ToggleGrid => "Camera",
             Self::Menu
             | Self::Account
+            | Self::AvatarSettings
             | Self::DeviceSimulator
             | Self::ManagePlugins
             | Self::CustomizeUi

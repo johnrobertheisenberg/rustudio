@@ -2,7 +2,8 @@ use egui::{Event, Modifiers, MouseWheelUnit, Pos2, TouchId, TouchPhase, Vec2};
 use rustudio_core::time::Instant;
 
 const START_DISTANCE: f32 = 10.0;
-const HOLD_PASS_S: f32 = 0.16;
+const VERTICAL_START_DISTANCE: f32 = 6.5;
+const HOLD_PASS_S: f32 = 0.36;
 const MIN_FLING: f32 = 240.0;
 const STOP_SPEED: f32 = 40.0;
 const FRICTION: f32 = 3.2;
@@ -23,6 +24,7 @@ pub struct TouchScroll {
     mode: Mode,
     id: Option<TouchId>,
     start: Pos2,
+    pending_pos: Pos2,
     last: Pos2,
     hold_elapsed: f32,
     held: Vec<Event>,
@@ -37,6 +39,7 @@ impl Default for TouchScroll {
             mode: Mode::Idle,
             id: None,
             start: Pos2::ZERO,
+            pending_pos: Pos2::ZERO,
             last: Pos2::ZERO,
             hold_elapsed: 0.0,
             held: Vec::new(),
@@ -80,6 +83,7 @@ impl TouchScroll {
         let mut out = Vec::with_capacity(events.len() + 2);
         let mut moved = Vec2::ZERO;
         let mut started_this_frame = false;
+        let mut moved_vertically = false;
         for event in events {
             match &event {
                 Event::Touch { id, phase, pos, .. } => {
@@ -87,6 +91,7 @@ impl TouchScroll {
                         TouchPhase::Start if self.id.is_none() => {
                             self.id = Some(*id);
                             self.start = *pos;
+                            self.pending_pos = *pos;
                             self.last = *pos;
                             self.hold_elapsed = 0.0;
                             started_this_frame = true;
@@ -107,7 +112,14 @@ impl TouchScroll {
                         TouchPhase::Move if self.id == Some(*id) => {
                             if self.mode == Mode::Pending {
                                 let travel = *pos - self.start;
-                                if travel.length() > START_DISTANCE {
+                                let delta = *pos - self.pending_pos;
+                                self.pending_pos = *pos;
+                                let engage_dist = if travel.y.abs() > travel.x.abs() * 1.5 {
+                                    VERTICAL_START_DISTANCE
+                                } else {
+                                    START_DISTANCE
+                                };
+                                if travel.length() > engage_dist {
                                     if travel.y.abs() > travel.x.abs() {
                                         self.mode = Mode::Scrolling;
                                         self.held.clear();
@@ -115,11 +127,14 @@ impl TouchScroll {
                                         self.mode = Mode::Passing;
                                         out.append(&mut self.held);
                                     }
-                                } else if travel.y.abs() > 3.0 && travel.y.abs() > travel.x.abs() {
+                                } else if (delta.y.abs() > 0.25 || travel.y.abs() > 0.75)
+                                    && travel.y.abs() >= travel.x.abs()
+                                {
                                     // A slow continuous vertical drag is not a stationary
-                                    // long-press: keep waiting for START_DISTANCE instead
-                                    // of expiring into Mode::Passing.
+                                    // long-press: reset hold timer on any incremental
+                                    // vertical motion while awaiting engage_dist.
                                     self.hold_elapsed = 0.0;
+                                    moved_vertically = true;
                                 }
                             }
                             if self.mode == Mode::Scrolling {
@@ -169,7 +184,7 @@ impl TouchScroll {
         // A finger held stationary longer than `HOLD_PASS_S` is a long-press
         // (e.g. Explorer context menu / drag hold), not a vertical scroll —
         // release the buffered `PointerButton { pressed: true }` into egui.
-        if self.mode == Mode::Pending && !started_this_frame {
+        if self.mode == Mode::Pending && !started_this_frame && !moved_vertically {
             self.hold_elapsed += dt;
             if self.hold_elapsed >= HOLD_PASS_S {
                 self.mode = Mode::Passing;
@@ -328,13 +343,13 @@ mod tests {
         assert!(ts.pending_hold());
         assert!(!raw.events.iter().any(|e| matches!(e, Event::PointerButton { .. })));
 
-        // Advance time while finger stays stationary until HOLD_PASS_S is reached.
+        // Advance time while finger stays stationary until HOLD_PASS_S (0.36s) is reached.
         let mut raw = egui::RawInput::default();
-        assert!(!ts.process_with_dt(&mut raw, 0.08, |_| true));
+        assert!(!ts.process_with_dt(&mut raw, 0.20, |_| true));
         assert!(ts.pending_hold());
 
         let mut raw = egui::RawInput::default();
-        assert!(ts.process_with_dt(&mut raw, 0.09, |_| true));
+        assert!(ts.process_with_dt(&mut raw, 0.17, |_| true));
         assert!(!ts.pending_hold());
         assert!(raw.events.iter().any(|e| matches!(e, Event::PointerButton { pressed: true, .. })));
     }
@@ -423,5 +438,90 @@ mod tests {
             emitted_wheel,
             "slow continuous vertical drag must enter Scrolling instead of timing out into Passing"
         );
+    }
+
+    #[test]
+    fn very_slow_10dps_vertical_drag_engages_scrolling_not_passing() {
+        let mut ts = TouchScroll::default();
+        let mut y = 400.0_f32;
+        let mut raw = egui::RawInput {
+            events: vec![
+                touch(1, TouchPhase::Start, 60.0, y),
+                Event::PointerMoved(Pos2::new(60.0, y)),
+                ptr_btn(true, 60.0, y),
+            ],
+            ..Default::default()
+        };
+        ts.process_with_dt(&mut raw, 0.016, |_| true);
+
+        // Drag very slowly at ~10 dp/s (0.16 dp per 16 ms frame):
+        // after 0.5 s (~32 frames, 5.12 dp) it must NOT have expired into Passing;
+        // once it crosses 6.5 dp (~0.67 s) it must engage Scrolling and emit MouseWheel.
+        let mut emitted_wheel = false;
+        let mut emitted_press = false;
+        for frame in 0..50 {
+            y -= 0.16;
+            let mut raw = egui::RawInput {
+                events: vec![
+                    touch(1, TouchPhase::Move, 60.0, y),
+                    Event::PointerMoved(Pos2::new(60.0, y)),
+                ],
+                ..Default::default()
+            };
+            ts.process_with_dt(&mut raw, 0.016, |_| true);
+            if raw.events.iter().any(|e| matches!(e, Event::MouseWheel { .. })) {
+                emitted_wheel = true;
+            }
+            if raw.events.iter().any(|e| matches!(e, Event::PointerButton { .. })) {
+                emitted_press = true;
+            }
+            if frame == 31 {
+                // At ~0.51 s (~5.12 dp travel), still Pending — never Passing.
+                assert_eq!(ts.mode == Mode::Passing, false, "10 dp/s drag must not fall into Passing at 0.5s");
+                assert!(!emitted_press, "10 dp/s drag must not leak PointerButton press");
+            }
+        }
+        assert!(emitted_wheel, "10 dp/s vertical drag must engage Mode::Scrolling");
+        assert!(!emitted_press, "10 dp/s vertical drag must never emit PointerButton");
+        assert!(ts.mode == Mode::Scrolling);
+    }
+
+    #[test]
+    fn predominantly_vertical_drag_engages_at_lower_threshold() {
+        let mut ts = TouchScroll::default();
+        let mut raw = egui::RawInput {
+            events: vec![
+                touch(1, TouchPhase::Start, 50.0, 200.0),
+                ptr_btn(true, 50.0, 200.0),
+            ],
+            ..Default::default()
+        };
+        ts.process_with_dt(&mut raw, 0.016, |_| true);
+
+        // 7.0 dp straight vertical (> 6.5 dp) engages Scrolling immediately.
+        let mut raw = egui::RawInput {
+            events: vec![touch(1, TouchPhase::Move, 50.0, 193.0)],
+            ..Default::default()
+        };
+        assert!(ts.process_with_dt(&mut raw, 0.016, |_| true));
+        assert!(ts.mode == Mode::Scrolling);
+        assert!(raw.events.iter().any(|e| matches!(e, Event::MouseWheel { .. })));
+
+        // Diagonal 7.5 dp drag (dx=4.5, dy=6.0 -> |dy| <= 1.5*|dx|) keeps 10.0 dp threshold.
+        let mut ts_diag = TouchScroll::default();
+        let mut raw = egui::RawInput {
+            events: vec![
+                touch(2, TouchPhase::Start, 50.0, 200.0),
+                ptr_btn(true, 50.0, 200.0),
+            ],
+            ..Default::default()
+        };
+        ts_diag.process_with_dt(&mut raw, 0.016, |_| true);
+        let mut raw = egui::RawInput {
+            events: vec![touch(2, TouchPhase::Move, 54.5, 194.0)],
+            ..Default::default()
+        };
+        ts_diag.process_with_dt(&mut raw, 0.016, |_| true);
+        assert!(ts_diag.pending_hold(), "diagonal 7.5 dp drag must wait for 10.0 dp threshold");
     }
 }

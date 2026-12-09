@@ -231,11 +231,18 @@ struct MobileAnims {
     toggle_double_tap: f32,
     toggle_long_press: f32,
     toggle_virtual_cursor: f32,
+    toggle_virtual_cursor_fs: f32,
+    toggle_virtual_keyboard: f32,
     toggle_classic_thumbstick: f32,
 }
 
 impl MobileAnims {
-    fn new(layout: &MobileLayoutConfig, virtual_cursor_enabled: bool) -> Self {
+    fn new(
+        layout: &MobileLayoutConfig,
+        virtual_cursor_enabled: bool,
+        virtual_cursor_fs: bool,
+        virtual_keyboard_enabled: bool,
+    ) -> Self {
         #[cfg(test)]
         let classic_stick = crate::viewport::gizmo_tests::test_classic_thumbstick_override()
             .unwrap_or_else(rustudio_core::rustudio_settings::classic_thumbstick);
@@ -260,6 +267,8 @@ impl MobileAnims {
             toggle_double_tap: if layout.double_tap_focus { 1.0 } else { 0.0 },
             toggle_long_press: if layout.long_press_menu { 1.0 } else { 0.0 },
             toggle_virtual_cursor: if virtual_cursor_enabled { 1.0 } else { 0.0 },
+            toggle_virtual_cursor_fs: if virtual_cursor_fs { 1.0 } else { 0.0 },
+            toggle_virtual_keyboard: if virtual_keyboard_enabled { 1.0 } else { 0.0 },
             toggle_classic_thumbstick: if classic_stick { 1.0 } else { 0.0 },
         }
     }
@@ -1132,6 +1141,20 @@ impl DynamicThumbstickState {
         }
     }
 
+    /// Diameter of the idle pre-first-touch `startImage` outer ring, or `0.0`
+    /// while/after dragging (`touch_moved`) so no black origin bubble ever
+    /// paints over `s_pos` or the 7 trailing white middle dots.
+    pub(crate) fn start_disc_size(&self, metrics: &DynamicThumbstickMetrics) -> f32 {
+        if self.is_first_touch {
+            metrics.outer_ring_size
+        } else if self.touch_moved {
+            0.0
+        } else {
+            let sz = metrics.outer_ring_size * (1.0 - self.first_touch_morph());
+            if sz > 0.5 { sz } else { 0.0 }
+        }
+    }
+
     /// Current activation-zone background flash alpha (`0.0..=0.35`).
     pub(crate) fn bg_flash_alpha(&self) -> f32 {
         let Some(el) = self.bg_flash_elapsed else {
@@ -1363,6 +1386,43 @@ pub(crate) const VIRTUAL_CURSOR_LATCH_HOLD_S: f64 = 0.28;
 #[cfg(target_arch = "wasm32")]
 const VIRTUAL_CURSOR_STORAGE_KEY: &str = "rustudio_mobile_virtual_cursor_v1";
 
+pub const VIRTUAL_CURSOR_DEFAULT_SIZE: Vec2 = Vec2::new(186.0, 84.0);
+pub const VIRTUAL_CURSOR_MIN_SIZE: Vec2 = Vec2::new(148.0, 68.0);
+pub const VIRTUAL_CURSOR_COMPACT_SIZE: Vec2 = Vec2::new(152.0, 48.0);
+/// Maximum duration (seconds) for a 1-finger tap on the Full-Screen Trackpad.
+pub(crate) const VIRTUAL_CURSOR_TAP_MAX_S: f64 = 0.30;
+/// Maximum travel (dp) for a 1-finger tap or stationary long-press on the Full-Screen Trackpad.
+pub(crate) const VIRTUAL_CURSOR_TAP_MAX_DIST: f32 = 10.0;
+/// Stationary hold duration (seconds) for a 1-finger long-press right-click on the Full-Screen Trackpad.
+pub(crate) const VIRTUAL_CURSOR_LONG_PRESS_S: f64 = 0.38;
+/// Window (seconds) after a 1-finger tap where a second touch-down starts a double-tap-and-drag (LMB held).
+pub(crate) const VIRTUAL_CURSOR_DOUBLE_TAP_WINDOW_S: f64 = 0.30;
+/// Maximum duration (seconds) for a 2-finger tap right-click on the Full-Screen Trackpad.
+pub(crate) const VIRTUAL_CURSOR_TWO_FINGER_TAP_MAX_S: f64 = 0.32;
+/// Maximum per-finger travel (dp) for a 2-finger tap right-click on the Full-Screen Trackpad.
+pub(crate) const VIRTUAL_CURSOR_TWO_FINGER_TAP_MAX_DIST: f32 = 14.0;
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct PersistedVirtualCursor {
+    enabled: bool,
+    pill_pos: Option<[f32; 2]>,
+    pill_size: Option<[f32; 2]>,
+    fullscreen_trackpad: bool,
+    compact_pill_pos: Option<[f32; 2]>,
+}
+
+fn parse_persisted_virtual_cursor(raw: &str) -> PersistedVirtualCursor {
+    let trimmed = raw.trim();
+    if trimmed == "1" || trimmed.eq_ignore_ascii_case("true") {
+        return PersistedVirtualCursor { enabled: true, ..Default::default() };
+    }
+    if trimmed == "0" || trimmed.eq_ignore_ascii_case("false") {
+        return PersistedVirtualCursor::default();
+    }
+    serde_json::from_str::<PersistedVirtualCursor>(trimmed).unwrap_or_default()
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn virtual_cursor_config_path() -> std::path::PathBuf {
     rustudio_core::paths::config()
@@ -1371,68 +1431,114 @@ fn virtual_cursor_config_path() -> std::path::PathBuf {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn load_virtual_cursor_from_path(path: &std::path::Path) -> bool {
+fn load_virtual_cursor_config_from_path(path: &std::path::Path) -> PersistedVirtualCursor {
     let Ok(raw) = std::fs::read_to_string(path) else {
-        return false;
+        return PersistedVirtualCursor::default();
     };
-    serde_json::from_str::<serde_json::Value>(&raw)
-        .ok()
-        .and_then(|v| v.get("enabled").and_then(|b| b.as_bool()))
-        .unwrap_or(false)
+    parse_persisted_virtual_cursor(&raw)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn save_virtual_cursor_to_path(path: &std::path::Path, enabled: bool) {
+fn save_virtual_cursor_config_to_path(path: &std::path::Path, cfg: &PersistedVirtualCursor) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let body = serde_json::json!({ "enabled": enabled }).to_string();
-    let _ = std::fs::write(path, body);
+    if let Ok(body) = serde_json::to_string_pretty(cfg) {
+        let _ = std::fs::write(path, body);
+    }
 }
 
-fn load_virtual_cursor_enabled() -> bool {
+#[cfg(all(test, not(target_arch = "wasm32")))]
+fn load_virtual_cursor_from_path(path: &std::path::Path) -> bool {
+    load_virtual_cursor_config_from_path(path).enabled
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+fn save_virtual_cursor_to_path(path: &std::path::Path, enabled: bool) {
+    save_virtual_cursor_config_to_path(
+        path,
+        &PersistedVirtualCursor { enabled, ..Default::default() },
+    );
+}
+
+fn load_virtual_cursor_config() -> PersistedVirtualCursor {
     #[cfg(test)]
     {
-        false
+        PersistedVirtualCursor::default()
     }
     #[cfg(all(not(test), target_arch = "wasm32"))]
     {
         web_sys::window()
             .and_then(|w| w.local_storage().ok().flatten())
             .and_then(|s| s.get_item(VIRTUAL_CURSOR_STORAGE_KEY).ok().flatten())
-            .is_some_and(|v| v == "1" || v == "true")
+            .map(|v| parse_persisted_virtual_cursor(&v))
+            .unwrap_or_default()
     }
     #[cfg(all(not(test), not(target_arch = "wasm32")))]
     {
-        load_virtual_cursor_from_path(&virtual_cursor_config_path())
+        load_virtual_cursor_config_from_path(&virtual_cursor_config_path())
     }
 }
 
-fn save_virtual_cursor_enabled(enabled: bool) {
+fn save_virtual_cursor_config(cfg: &PersistedVirtualCursor) {
     #[cfg(all(not(test), target_arch = "wasm32"))]
     {
         if let Some(s) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
-            let _ = s.set_item(VIRTUAL_CURSOR_STORAGE_KEY, if enabled { "1" } else { "0" });
+            if let Ok(raw) = serde_json::to_string(cfg) {
+                let _ = s.set_item(VIRTUAL_CURSOR_STORAGE_KEY, &raw);
+            }
         }
     }
     #[cfg(all(not(test), not(target_arch = "wasm32")))]
     {
-        save_virtual_cursor_to_path(&virtual_cursor_config_path(), enabled);
+        save_virtual_cursor_config_to_path(&virtual_cursor_config_path(), cfg);
     }
     #[cfg(test)]
-    let _ = enabled;
+    let _ = cfg;
+}
+
+/// Active touch tracked on the bare 3D viewport in Full-Screen Trackpad mode.
+#[derive(Debug, Clone, Copy)]
+pub struct FsTrackpadTouch {
+    pub id: egui::TouchId,
+    pub origin: Pos2,
+    pub last: Pos2,
+    pub started_at: f64,
+    pub max_travel: f32,
 }
 
 /// Optional on-screen Virtual Cursor & floating trackpad state for Mobile Studio.
 #[derive(Debug, Clone)]
 pub struct VirtualCursorState {
     pub enabled: bool,
+    pub fullscreen_trackpad: bool,
     pub initialized: bool,
     pub pill_pos: Option<Pos2>,
+    pub compact_pill_pos: Option<Pos2>,
+    pub pill_size: Vec2,
     pub pill_rect: Rect,
+    pub viewport_rect: Rect,
+    pub viewport_layer_id: Option<egui::LayerId>,
     pub trackpad_touch: Option<(egui::TouchId, Pos2)>,
+    pub move_touch: Option<(egui::TouchId, Pos2)>,
+    pub resize_touch: Option<(egui::TouchId, Pos2)>,
+    pub mode_btn_touch: Option<egui::TouchId>,
     pub lmb_touch: Option<(egui::TouchId, f64, bool)>,
     pub rmb_touch: Option<egui::TouchId>,
+    pub rmb_down: bool,
+    pub rmb_moved: bool,
+    pub rmb_drag_travel: f32,
+    pub rmb_drag_delta: Vec2,
+    pub viewport_scroll_delta: Vec2,
+    pub fs_scroll_delta: Vec2,
+    pub fs_touches: Vec<FsTrackpadTouch>,
+    pub fs_two_finger_active: bool,
+    pub fs_two_finger_moved: bool,
+    pub fs_two_finger_started_at: f64,
+    pub fs_two_finger_last_center: Option<Pos2>,
+    pub fs_long_press_fired: bool,
+    pub fs_last_tap: Option<(f64, Pos2)>,
+    pub fs_double_tap_drag: bool,
     pub lmb_latched: bool,
     pub lmb_held_live: bool,
     pub lmb_pressed: bool,
@@ -1443,18 +1549,57 @@ pub struct VirtualCursorState {
     pub moved: bool,
     pub move_delta: Vec2,
     pub viewport_drag_active: bool,
+    pub ui_lmb_down: bool,
+    pending_ui_events: Vec<egui::Event>,
+    deferred_ui_events: Vec<egui::Event>,
 }
 
 impl Default for VirtualCursorState {
     fn default() -> Self {
+        let cfg = load_virtual_cursor_config();
+        let pill_pos = cfg
+            .pill_pos
+            .filter(|p| p[0].is_finite() && p[1].is_finite())
+            .map(|p| Pos2::new(p[0], p[1]));
+        let compact_pill_pos = cfg
+            .compact_pill_pos
+            .filter(|p| p[0].is_finite() && p[1].is_finite())
+            .map(|p| Pos2::new(p[0], p[1]));
+        let pill_size = cfg
+            .pill_size
+            .filter(|s| s[0].is_finite() && s[1].is_finite())
+            .map(|s| Vec2::new(s[0].max(VIRTUAL_CURSOR_MIN_SIZE.x), s[1].max(VIRTUAL_CURSOR_MIN_SIZE.y)))
+            .unwrap_or(VIRTUAL_CURSOR_DEFAULT_SIZE);
         Self {
-            enabled: load_virtual_cursor_enabled(),
+            enabled: cfg.enabled,
+            fullscreen_trackpad: cfg.fullscreen_trackpad,
             initialized: false,
-            pill_pos: None,
+            pill_pos,
+            compact_pill_pos,
+            pill_size,
             pill_rect: Rect::NOTHING,
+            viewport_rect: Rect::NOTHING,
+            viewport_layer_id: None,
             trackpad_touch: None,
+            move_touch: None,
+            resize_touch: None,
+            mode_btn_touch: None,
             lmb_touch: None,
             rmb_touch: None,
+            rmb_down: false,
+            rmb_moved: false,
+            rmb_drag_travel: 0.0,
+            rmb_drag_delta: Vec2::ZERO,
+            viewport_scroll_delta: Vec2::ZERO,
+            fs_scroll_delta: Vec2::ZERO,
+            fs_touches: Vec::new(),
+            fs_two_finger_active: false,
+            fs_two_finger_moved: false,
+            fs_two_finger_started_at: 0.0,
+            fs_two_finger_last_center: None,
+            fs_long_press_fired: false,
+            fs_last_tap: None,
+            fs_double_tap_drag: false,
             lmb_latched: false,
             lmb_held_live: false,
             lmb_pressed: false,
@@ -1465,15 +1610,45 @@ impl Default for VirtualCursorState {
             moved: false,
             move_delta: Vec2::ZERO,
             viewport_drag_active: false,
+            ui_lmb_down: false,
+            pending_ui_events: Vec::new(),
+            deferred_ui_events: Vec::new(),
         }
     }
 }
 
 impl VirtualCursorState {
+    fn persist(&self) {
+        save_virtual_cursor_config(&PersistedVirtualCursor {
+            enabled: self.enabled,
+            pill_pos: self.pill_pos.map(|p| [p.x, p.y]),
+            pill_size: Some([self.pill_size.x, self.pill_size.y]),
+            fullscreen_trackpad: self.fullscreen_trackpad,
+            compact_pill_pos: self.compact_pill_pos.map(|p| [p.x, p.y]),
+        });
+    }
+
     pub fn reset_interaction(&mut self) {
         self.trackpad_touch = None;
+        self.move_touch = None;
+        self.resize_touch = None;
+        self.mode_btn_touch = None;
         self.lmb_touch = None;
         self.rmb_touch = None;
+        self.rmb_down = false;
+        self.rmb_moved = false;
+        self.rmb_drag_travel = 0.0;
+        self.rmb_drag_delta = Vec2::ZERO;
+        self.viewport_scroll_delta = Vec2::ZERO;
+        self.fs_scroll_delta = Vec2::ZERO;
+        self.fs_touches.clear();
+        self.fs_two_finger_active = false;
+        self.fs_two_finger_moved = false;
+        self.fs_two_finger_started_at = 0.0;
+        self.fs_two_finger_last_center = None;
+        self.fs_long_press_fired = false;
+        self.fs_last_tap = None;
+        self.fs_double_tap_drag = false;
         self.lmb_latched = false;
         self.lmb_held_live = false;
         self.lmb_pressed = false;
@@ -1484,6 +1659,9 @@ impl VirtualCursorState {
         self.moved = false;
         self.move_delta = Vec2::ZERO;
         self.viewport_drag_active = false;
+        self.ui_lmb_down = false;
+        self.pending_ui_events.clear();
+        self.deferred_ui_events.clear();
     }
 
     pub fn clear_frame_edges(&mut self) {
@@ -1493,11 +1671,17 @@ impl VirtualCursorState {
         self.rmb_clicked = false;
         self.moved = false;
         self.move_delta = Vec2::ZERO;
+        self.rmb_drag_delta = Vec2::ZERO;
+        self.viewport_scroll_delta = Vec2::ZERO;
+        self.fs_scroll_delta = Vec2::ZERO;
     }
 
-    pub fn active_touch_ids(&self) -> [Option<egui::TouchId>; 3] {
+    pub fn active_touch_ids(&self) -> [Option<egui::TouchId>; 6] {
         [
             self.trackpad_touch.map(|(id, _)| id),
+            self.move_touch.map(|(id, _)| id),
+            self.resize_touch.map(|(id, _)| id),
+            self.mode_btn_touch,
             self.lmb_touch.map(|(id, _, _)| id),
             self.rmb_touch,
         ]
@@ -1505,6 +1689,7 @@ impl VirtualCursorState {
 
     pub fn is_touch_owned(&self, id: egui::TouchId) -> bool {
         self.active_touch_ids().into_iter().flatten().any(|tid| tid == id)
+            || self.fs_touches.iter().any(|t| t.id == id)
     }
 
     pub fn set_enabled(&mut self, enabled: bool) {
@@ -1513,8 +1698,76 @@ impl VirtualCursorState {
             if !enabled {
                 self.reset_interaction();
             }
-            save_virtual_cursor_enabled(enabled);
+            self.persist();
         }
+    }
+
+    pub fn set_fullscreen_trackpad(&mut self, fullscreen: bool) {
+        if self.fullscreen_trackpad != fullscreen {
+            self.fullscreen_trackpad = fullscreen;
+            self.reset_interaction();
+            self.persist();
+        }
+    }
+
+    /// Injects queued synthetic UI pointer events from the Virtual Cursor into
+    /// egui's `RawInput` so clicking, hovering, right-clicking, scrolling, and
+    /// dragging work on all UI panels (Explorer, Properties, toolbars, modals, plugins).
+    pub fn inject_into_raw_input(&mut self, raw: &mut egui::RawInput) {
+        if !self.enabled || self.pending_ui_events.is_empty() {
+            return;
+        }
+        // If a real mouse/touch button event is hitting the Virtual Cursor pill
+        // on this exact frame, keep the queued UI events for the very next frame
+        // so egui does not interleave the pill tap with the target UI click.
+        let pill_rect = self.pill_rect;
+        let has_pill_button = pill_rect.is_positive()
+            && raw.events.iter().any(|ev| match *ev {
+                egui::Event::PointerButton { pos, .. } => pill_rect.expand(6.0).contains(pos),
+                _ => false,
+            });
+        if has_pill_button {
+            return;
+        }
+        // Drop touch-synthesized PointerMoved / PointerButton events belonging to
+        // the pill or active Full-Screen Trackpad viewport touches so egui's
+        // pointer stays cleanly at the virtual cursor arrow tip while driving UI.
+        let owned_touch_positions: Vec<Pos2> = if self.fullscreen_trackpad {
+            let mut pts: Vec<Pos2> = raw
+                .events
+                .iter()
+                .filter_map(|ev| match *ev {
+                    egui::Event::Touch { id, pos, .. } if self.is_touch_owned(id) => Some(pos),
+                    _ => None,
+                })
+                .collect();
+            for t in &self.fs_touches {
+                pts.push(t.last);
+            }
+            pts
+        } else {
+            Vec::new()
+        };
+        if pill_rect.is_positive() || !owned_touch_positions.is_empty() {
+            raw.events.retain(|ev| match *ev {
+                egui::Event::PointerMoved(pos) => {
+                    !(pill_rect.is_positive() && pill_rect.expand(6.0).contains(pos))
+                        && !owned_touch_positions.iter().any(|&tp| (tp - pos).length() <= 2.5)
+                }
+                egui::Event::PointerButton { pos, .. } if !owned_touch_positions.is_empty() => {
+                    !owned_touch_positions.iter().any(|&tp| (tp - pos).length() <= 2.5)
+                }
+                _ => true,
+            });
+        }
+        raw.events.append(&mut self.pending_ui_events);
+        if !self.deferred_ui_events.is_empty() {
+            std::mem::swap(&mut self.pending_ui_events, &mut self.deferred_ui_events);
+        }
+    }
+
+    pub fn has_pending_ui_events(&self) -> bool {
+        !self.pending_ui_events.is_empty() || !self.deferred_ui_events.is_empty()
     }
 
     /// Moves `pos` by `delta * VIRTUAL_CURSOR_SENSITIVITY`, clamping inside `bounds`.
@@ -1533,6 +1786,260 @@ impl VirtualCursorState {
             self.moved = true;
             self.move_delta += actual;
         }
+    }
+
+    /// Begins an RMB button hold (tap = right-click; hold + slide = camera rotate/orbit).
+    pub fn begin_rmb(&mut self, touch_id: Option<egui::TouchId>) {
+        self.rmb_touch = touch_id;
+        self.rmb_down = true;
+        self.rmb_moved = false;
+        self.rmb_drag_travel = 0.0;
+    }
+
+    /// Routes trackpad/viewport finger movement to camera orbit while RMB is held.
+    pub fn apply_rmb_drag_delta(&mut self, delta: Vec2) {
+        if delta == Vec2::ZERO {
+            return;
+        }
+        self.rmb_drag_delta += delta;
+        self.rmb_drag_travel += delta.length();
+        if self.rmb_drag_travel >= 4.0 {
+            self.rmb_moved = true;
+        }
+    }
+
+    /// Ends an RMB button hold. Fires a right-click if the user tapped rather than dragging.
+    pub fn end_rmb(&mut self, fire_click_if_tap: bool) {
+        let was_moved = self.rmb_moved;
+        self.rmb_touch = None;
+        self.rmb_down = false;
+        self.rmb_moved = false;
+        self.rmb_drag_travel = 0.0;
+        if fire_click_if_tap && !was_moved {
+            self.trigger_rmb_click();
+        }
+    }
+
+    /// Processes a single touch event for Full-Screen Trackpad mode on the bare
+    /// 3D viewport:
+    /// - 1-finger drag: moves the virtual cursor (or rotates camera if `R` is held)
+    /// - 1-finger short tap: Left-click at virtual cursor tip
+    /// - 1-finger double-tap + drag: holds Left-click while dragging, releases on lift
+    /// - 2-finger tap: Right-click at virtual cursor tip
+    /// - 2-finger drag: scrolls UI under cursor tip or zooms 3D viewport camera
+    /// Returns an optional haptic feedback cue to trigger.
+    pub fn process_fs_touch(
+        &mut self,
+        id: egui::TouchId,
+        phase: egui::TouchPhase,
+        pos: Pos2,
+        now: f64,
+        cursor_pos: &mut Pos2,
+        bounds: Rect,
+        can_start_on_viewport: bool,
+    ) -> Option<HapticKind> {
+        let mut haptic: Option<HapticKind> = None;
+        match phase {
+            egui::TouchPhase::Start => {
+                if !can_start_on_viewport || self.fs_touches.iter().any(|t| t.id == id) {
+                    return None;
+                }
+                self.fs_touches.push(FsTrackpadTouch {
+                    id,
+                    origin: pos,
+                    last: pos,
+                    started_at: now,
+                    max_travel: 0.0,
+                });
+                if self.fs_touches.len() == 1 {
+                    self.fs_two_finger_active = false;
+                    self.fs_two_finger_moved = false;
+                    self.fs_two_finger_last_center = None;
+                    self.fs_long_press_fired = false;
+                    // Double-tap-and-drag: 2nd touch down within window holds LMB while moving.
+                    if !self.rmb_down && !self.lmb_down {
+                        if let Some((prev_t, prev_pos)) = self.fs_last_tap {
+                            if (now - prev_t) <= VIRTUAL_CURSOR_DOUBLE_TAP_WINDOW_S
+                                && (pos - prev_pos).length() <= 36.0
+                            {
+                                self.fs_double_tap_drag = true;
+                                self.fs_last_tap = None;
+                                self.begin_lmb(None, now);
+                                haptic = Some(HapticKind::Tick);
+                            }
+                        }
+                    }
+                } else if self.fs_touches.len() == 2 {
+                    if self.fs_double_tap_drag {
+                        self.fs_double_tap_drag = false;
+                        if self.lmb_down && !self.lmb_latched {
+                            self.lmb_down = false;
+                            self.lmb_held_live = false;
+                            self.lmb_released = true;
+                        }
+                    }
+                    self.fs_two_finger_active = true;
+                    self.fs_two_finger_moved = self
+                        .fs_touches
+                        .iter()
+                        .any(|t| t.max_travel >= VIRTUAL_CURSOR_TWO_FINGER_TAP_MAX_DIST);
+                    self.fs_two_finger_started_at = self
+                        .fs_touches
+                        .iter()
+                        .map(|t| t.started_at)
+                        .fold(now, f64::min);
+                    let c = Pos2::new(
+                        (self.fs_touches[0].last.x + self.fs_touches[1].last.x) * 0.5,
+                        (self.fs_touches[0].last.y + self.fs_touches[1].last.y) * 0.5,
+                    );
+                    self.fs_two_finger_last_center = Some(c);
+                    self.fs_last_tap = None;
+                } else {
+                    // 3+ fingers invalidate 2-finger tap
+                    self.fs_two_finger_active = true;
+                    self.fs_two_finger_moved = true;
+                }
+            }
+            egui::TouchPhase::Move => {
+                let Some(idx) = self.fs_touches.iter().position(|t| t.id == id) else {
+                    return None;
+                };
+                let d = pos - self.fs_touches[idx].last;
+                self.fs_touches[idx].last = pos;
+                let travel = (pos - self.fs_touches[idx].origin).length();
+                if travel > self.fs_touches[idx].max_travel {
+                    self.fs_touches[idx].max_travel = travel;
+                }
+                if self.fs_touches.len() >= 2 {
+                    let max_any = self
+                        .fs_touches
+                        .iter()
+                        .map(|t| t.max_travel)
+                        .fold(0.0f32, f32::max);
+                    if max_any >= VIRTUAL_CURSOR_TWO_FINGER_TAP_MAX_DIST {
+                        self.fs_two_finger_moved = true;
+                    }
+                    let c = Pos2::new(
+                        (self.fs_touches[0].last.x + self.fs_touches[1].last.x) * 0.5,
+                        (self.fs_touches[0].last.y + self.fs_touches[1].last.y) * 0.5,
+                    );
+                    if self.fs_two_finger_moved {
+                        if let Some(prev_c) = self.fs_two_finger_last_center {
+                            self.fs_scroll_delta += c - prev_c;
+                        }
+                    }
+                    self.fs_two_finger_last_center = Some(c);
+                } else if !self.fs_two_finger_active && !self.fs_long_press_fired {
+                    if self.rmb_down {
+                        self.apply_rmb_drag_delta(d);
+                    } else {
+                        self.apply_trackpad_delta(cursor_pos, d, bounds);
+                    }
+                }
+            }
+            egui::TouchPhase::End | egui::TouchPhase::Cancel => {
+                let Some(idx) = self.fs_touches.iter().position(|t| t.id == id) else {
+                    return None;
+                };
+                let ended = self.fs_touches.remove(idx);
+                let is_end = phase == egui::TouchPhase::End;
+                if !is_end && self.fs_two_finger_active {
+                    self.fs_two_finger_moved = true;
+                }
+                if self.fs_double_tap_drag && self.fs_touches.is_empty() {
+                    self.fs_double_tap_drag = false;
+                    if self.lmb_down && !self.lmb_latched {
+                        self.lmb_down = false;
+                        self.lmb_held_live = false;
+                        self.lmb_released = true;
+                        if is_end
+                            && ended.max_travel < VIRTUAL_CURSOR_TAP_MAX_DIST
+                            && (now - ended.started_at) < VIRTUAL_CURSOR_TAP_MAX_S
+                        {
+                            self.lmb_clicked = true;
+                        }
+                    }
+                } else if self.fs_two_finger_active {
+                    if self.fs_touches.is_empty() {
+                        if is_end
+                            && !self.fs_two_finger_moved
+                            && !self.fs_long_press_fired
+                            && !self.rmb_down
+                            && (now - self.fs_two_finger_started_at) <= VIRTUAL_CURSOR_TWO_FINGER_TAP_MAX_S
+                        {
+                            self.trigger_rmb_click();
+                            haptic = Some(HapticKind::Click);
+                        }
+                        self.fs_two_finger_active = false;
+                        self.fs_two_finger_moved = false;
+                        self.fs_two_finger_last_center = None;
+                    }
+                } else if is_end
+                    && !self.fs_long_press_fired
+                    && !self.rmb_down
+                    && ended.max_travel < VIRTUAL_CURSOR_TAP_MAX_DIST
+                    && (now - ended.started_at) < VIRTUAL_CURSOR_TAP_MAX_S
+                {
+                    if self.lmb_latched {
+                        // Tapping trackpad while LMB is latched releases the latch cleanly.
+                        self.lmb_latched = false;
+                        self.lmb_held_live = false;
+                        self.lmb_down = false;
+                        self.lmb_released = true;
+                        haptic = Some(HapticKind::Tick);
+                    } else if !self.lmb_down {
+                        self.lmb_pressed = true;
+                        self.lmb_released = true;
+                        self.lmb_clicked = true;
+                        self.fs_last_tap = Some((now, ended.origin));
+                        haptic = Some(HapticKind::Tick);
+                    }
+                }
+                if self.fs_touches.is_empty() {
+                    self.fs_long_press_fired = false;
+                    self.fs_two_finger_active = false;
+                    self.fs_two_finger_moved = false;
+                    self.fs_two_finger_last_center = None;
+                }
+            }
+        }
+        haptic
+    }
+
+    /// Stationary 1-finger long-press on Full-Screen Trackpad triggers Right-click (1-handed fallback).
+    pub fn tick_fs_long_press(&mut self, now: f64) -> bool {
+        if !self.fullscreen_trackpad
+            || self.fs_touches.len() != 1
+            || self.fs_two_finger_active
+            || self.fs_long_press_fired
+            || self.fs_double_tap_drag
+            || self.lmb_down
+            || self.rmb_down
+        {
+            return false;
+        }
+        let t = self.fs_touches[0];
+        if t.max_travel < VIRTUAL_CURSOR_TAP_MAX_DIST
+            && (now - t.started_at) >= VIRTUAL_CURSOR_LONG_PRESS_S
+        {
+            self.fs_long_press_fired = true;
+            self.fs_last_tap = None;
+            self.trigger_rmb_click();
+            return true;
+        }
+        false
+    }
+
+    /// Returns true while a stationary 1-finger long-press timer is ticking on the Full-Screen Trackpad.
+    pub fn fs_long_press_pending(&self) -> bool {
+        self.fullscreen_trackpad
+            && self.fs_touches.len() == 1
+            && !self.fs_two_finger_active
+            && !self.fs_long_press_fired
+            && !self.fs_double_tap_drag
+            && !self.lmb_down
+            && !self.rmb_down
+            && self.fs_touches[0].max_travel < VIRTUAL_CURSOR_TAP_MAX_DIST
     }
 
     /// Begins an LMB press at time `now` (toggling off an existing 1-thumb latch).
@@ -1565,6 +2072,7 @@ impl VirtualCursorState {
             if !unlatch_tap
                 && !self.lmb_latched
                 && self.trackpad_touch.is_none()
+                && self.fs_touches.is_empty()
                 && (now - start_t) >= VIRTUAL_CURSOR_LATCH_HOLD_S
             {
                 self.lmb_latched = true;
@@ -1638,6 +2146,8 @@ pub struct MobileUiState {
     pub virtual_cursor_pos: Pos2,
     /// State for the optional Mobile Virtual Cursor trackpad and buttons.
     pub virtual_cursor: VirtualCursorState,
+    /// State for the optional floating Virtual Keyboard (quick-key bar + compact QWERTY).
+    pub virtual_keyboard: crate::virtual_keyboard::VirtualKeyboardState,
     /// Active touch finger currently holding an Up/Down altitude button (id + +1/-1).
     pub altitude_touch: Option<(egui::TouchId, f32)>,
     /// Secondary touch finger looking around the viewport while the fly pad is held.
@@ -1657,14 +2167,6 @@ pub struct MobileUiState {
     pub two_finger_tap: TwoFingerTapUndo,
     /// Transient top floating toast pill for misc actions (Undo/Redo/Duplicate/etc.).
     pub action_toast: Option<ActionToast>,
-    /// Active page of the top Tools pill (`0` = Tools, `1` = Tool Settings).
-    pub tools_page: u8,
-    /// Transition progress (`0.0 -> 1.0`) when switching between Tools and Tool Settings.
-    pub tools_page_anim: f32,
-    /// Vertical slide direction (`+1.0` swiped up to Tool Settings, `-1.0` swiped down).
-    pub tools_page_dir: f32,
-    /// Active vertical swipe gesture on the top Tools pill: `(touch_id, start_pos, fired)`.
-    pub tools_swipe: Option<(Option<egui::TouchId>, Pos2, bool)>,
     /// Currently open popover from the top Tool Settings bar `(kind, anchor_bottom_left)`.
     pub tool_settings_popover: Option<(ToolSettingsPopover, Pos2)>,
     /// True while customizing Desktop UI Movement Gizmos (fly joystick & altitude pad).
@@ -1766,6 +2268,17 @@ impl MobileUiState {
         ease_out_cubic(self.anims.drawer)
     }
 
+    /// Width of a right-docked drawer in landscape mode. Gives Properties
+    /// slightly wider breathing room so common property names and values sit
+    /// cleanly side-by-side without clipping.
+    pub fn landscape_drawer_width(&self, screen_w: f32) -> f32 {
+        if self.active_or_closing_drawer() == Some(MobileDrawer::Properties) {
+            (screen_w * 0.40).clamp(276.0, 380.0)
+        } else {
+            (screen_w * 0.38).clamp(250.0, 360.0)
+        }
+    }
+
     /// Smoothed `[0, 1]` clean-HUD hide progress (`0` = shown, `1` = hidden off-screen).
     pub fn hud_hide_eased(&self) -> f32 {
         ease_out_cubic(self.anims.hud_hide)
@@ -1777,7 +2290,13 @@ impl Default for MobileUiState {
         let layout = android_bridge::load_mobile_layout();
         android_bridge::set_haptics_enabled(layout.haptics_enabled);
         let virtual_cursor = VirtualCursorState::default();
-        let anims = MobileAnims::new(&layout, virtual_cursor.enabled);
+        let virtual_keyboard = crate::virtual_keyboard::VirtualKeyboardState::default();
+        let anims = MobileAnims::new(
+            &layout,
+            virtual_cursor.enabled,
+            virtual_cursor.fullscreen_trackpad,
+            virtual_keyboard.enabled,
+        );
         Self {
             layout,
             layout_undo: None,
@@ -1799,6 +2318,7 @@ impl Default for MobileUiState {
             joystick_dir_vis: Vec2::ZERO,
             virtual_cursor_pos: Pos2::ZERO,
             virtual_cursor,
+            virtual_keyboard,
             altitude_touch: None,
             look_touch: None,
             look_touch_origin: None,
@@ -1807,10 +2327,6 @@ impl Default for MobileUiState {
             viewport_touches: Vec::new(),
             two_finger_tap: TwoFingerTapUndo::default(),
             action_toast: None,
-            tools_page: 0,
-            tools_page_anim: 1.0,
-            tools_page_dir: 1.0,
-            tools_swipe: None,
             tool_settings_popover: None,
             desktop_fly_customize: false,
             desktop_fly_selected: 0,
@@ -1901,7 +2417,7 @@ fn mobile_is_dark() -> bool {
 
 /// Translucent glass surface derived from the active UI theme's panel surface.
 #[inline]
-fn glass_surface(a: u8) -> Color32 {
+pub(crate) fn glass_surface(a: u8) -> Color32 {
     let p = theme::panel_dark();
     if mobile_is_dark() && p == theme::defaults::PANEL_DARK {
         Color32::from_rgba_unmultiplied(20, 23, 30, a)
@@ -1912,7 +2428,7 @@ fn glass_surface(a: u8) -> Color32 {
 
 /// Subtle translucent surface/border ink (light on dark themes, dark on light themes).
 #[inline]
-fn glass_ink(a: u8) -> Color32 {
+pub(crate) fn glass_ink(a: u8) -> Color32 {
     if mobile_is_dark() {
         Color32::from_rgba_unmultiplied(255, 255, 255, a)
     } else {
@@ -1923,7 +2439,7 @@ fn glass_ink(a: u8) -> Color32 {
 
 /// Primary glass label color with alpha, derived from `theme::text()`.
 #[inline]
-fn glass_text(a: u8) -> Color32 {
+pub(crate) fn glass_text(a: u8) -> Color32 {
     let t = theme::text();
     Color32::from_rgba_unmultiplied(t.r(), t.g(), t.b(), a)
 }
@@ -1943,6 +2459,127 @@ fn glass_frame(margin: Margin, rounding: u8, opacity: f32) -> Frame {
         .stroke(glass_border())
         .corner_radius(CornerRadius::same(rounding))
         .inner_margin(margin)
+}
+
+const TOOL_SETTINGS_ITEM_COUNT: usize = 8;
+
+/// Computes the total scrollable content span (width when `horizontal`, height
+/// when vertical) of the top Tools bar combining its configured `items`, a
+/// separating divider (when `items` is non-empty), and the 8 Tool Settings tiles.
+fn compute_tools_bar_content_span(
+    items: &[MenuItem],
+    horizontal: bool,
+    use_icon_labels: bool,
+    tile_w: f32,
+    tile_h: f32,
+    btn_sz: f32,
+    spacing: f32,
+) -> f32 {
+    let mut sum = 0.0f32;
+    let mut count = 0usize;
+    let default_tile = if horizontal {
+        if use_icon_labels { tile_w } else { btn_sz }
+    } else if use_icon_labels {
+        tile_h
+    } else {
+        btn_sz
+    };
+    for item in items {
+        let span = match item {
+            MenuItem::Separator => 1.0,
+            MenuItem::Action { action: MobileAction::Account } => btn_sz,
+            MenuItem::Action { action: MobileAction::CycleSnapStep } => {
+                if horizontal { btn_sz + 4.0 } else { btn_sz }
+            }
+            MenuItem::Action { .. } => default_tile,
+            MenuItem::Dropdown { .. } => {
+                if use_icon_labels {
+                    default_tile
+                } else if horizontal {
+                    btn_sz + 14.0
+                } else {
+                    btn_sz
+                }
+            }
+        };
+        sum += span;
+        count += 1;
+    }
+    if !items.is_empty() {
+        sum += 1.0;
+        count += 1;
+    }
+    sum += TOOL_SETTINGS_ITEM_COUNT as f32 * default_tile;
+    count += TOOL_SETTINGS_ITEM_COUNT;
+    sum + count.saturating_sub(1) as f32 * spacing
+}
+
+/// Computes the maximum inner scroll viewport width for a horizontal top Tools
+/// bar so it stays within the screen safe bounds and never overlaps right-side
+/// top-row widgets (like `play_pill` or `top_right`).
+fn compute_tools_scroll_max_inner_w(
+    pl: &WidgetPlacement,
+    portrait: bool,
+    full_bounds: [f32; 4],
+    right_neighbor_min_x: Option<f32>,
+    device_sim_active: bool,
+    h_margin: f32,
+) -> f32 {
+    use rustudio_core::mobile_layout::{AnchorH, AnchorV};
+    if !portrait
+        && pl.anchor_h == AnchorH::Left
+        && pl.anchor_v == AnchorV::Top
+        && pl.offset_y < 36.0
+    {
+        let tools_left = full_bounds[0] + pl.offset_x;
+        let right_limit = right_neighbor_min_x
+            .map(|rx| rx - 10.0)
+            .unwrap_or(full_bounds[2] - 8.0)
+            .min(full_bounds[2] - 8.0);
+        let mut avail_outer = (right_limit - tools_left).max(152.0);
+        if device_sim_active && avail_outer > 540.0 {
+            avail_outer -= 165.0;
+        }
+        (avail_outer - h_margin).max(140.0)
+    } else {
+        let avail_outer = (full_bounds[2] - full_bounds[0] - 16.0).max(160.0);
+        (avail_outer - h_margin).max(140.0)
+    }
+}
+
+/// Paints subtle directional chevron indicators at the outer edge of a
+/// scrollable HUD bar when additional items exist beyond either edge.
+fn paint_scroll_edge_fades(
+    painter: &egui::Painter,
+    view_r: Rect,
+    horizontal: bool,
+    can_start: bool,
+    can_end: bool,
+    effective_op: f32,
+) {
+    let painter = painter.with_clip_rect(painter.clip_rect().expand(6.0));
+    let alpha = (145.0 * effective_op.clamp(0.35, 1.0)).round() as u8;
+    let col = glass_text(alpha);
+    let sz = Vec2::splat(7.5);
+    if horizontal {
+        if can_start {
+            let cr = Rect::from_center_size(Pos2::new(view_r.min.x - 3.0, view_r.center().y), sz);
+            rustudio_engine::ti::paint(&painter, cr, "chevron-left", col);
+        }
+        if can_end {
+            let cr = Rect::from_center_size(Pos2::new(view_r.max.x + 3.0, view_r.center().y), sz);
+            rustudio_engine::ti::paint(&painter, cr, "chevron-right", col);
+        }
+    } else {
+        if can_start {
+            let cr = Rect::from_center_size(Pos2::new(view_r.center().x, view_r.min.y - 2.5), sz);
+            rustudio_engine::ti::paint(&painter, cr, "chevron-up", col);
+        }
+        if can_end {
+            let cr = Rect::from_center_size(Pos2::new(view_r.center().x, view_r.max.y + 2.5), sz);
+            rustudio_engine::ti::paint(&painter, cr, "chevron-down", col);
+        }
+    }
 }
 
 fn icon_pill(
@@ -2104,6 +2741,36 @@ fn resolve_widget_top_left(
 
 const SNAP_STEPS: &[f32] = &[0.25, 0.5, 1.0, 2.0, 4.0];
 
+#[derive(Default)]
+struct LivePlayPillActions {
+    stop: bool,
+    switch_side: Option<rustudio_engine::runtime::Side>,
+    focus_server: bool,
+    focus_client: Option<usize>,
+    disconnect_client: Option<usize>,
+    add_client: bool,
+    toggle_server_hq: bool,
+    toggle_client_hq: Option<usize>,
+    toggle_default_hq: Option<bool>,
+    toggle_output: bool,
+    toggle_editor_ui: bool,
+}
+
+fn has_hardware_keyboard() -> bool {
+    #[cfg(target_os = "ios")]
+    {
+        return rustudio_core::ios_ffi::has_hardware_keyboard();
+    }
+    #[cfg(target_os = "android")]
+    {
+        return rustudio_core::android_ffi::has_hardware_keyboard();
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    {
+        false
+    }
+}
+
 impl Editor {
     /// Resets per-frame touch fly state and draws the Edit-mode dynamic fly
     /// joystick + right-thumb Up/Down altitude buttons.
@@ -2129,7 +2796,9 @@ impl Editor {
         let customizing = (mobile_on && self.mobile_ui.customize_mode)
             || (desktop_on && self.mobile_ui.desktop_fly_customize);
         if self.game.play_game_input()
+            || (mobile_on && self.mobile_client_playing())
             || (mobile_on && !self.mobile_ui.show_fly_pad && !customizing)
+            || (mobile_on && has_hardware_keyboard() && !customizing)
             || (desktop_on && self.ui.viewport_hidden)
         {
             self.mobile_ui.joystick_touch = None;
@@ -2195,7 +2864,7 @@ impl Editor {
             0.0
         };
         let drawer_w = if drawer_slide > 0.005 {
-            ((screen.width() * 0.38).clamp(250.0, 360.0) + 8.0) * drawer_slide
+            (self.mobile_ui.landscape_drawer_width(screen.width()) + 8.0) * drawer_slide
         } else {
             0.0
         };
@@ -2671,7 +3340,9 @@ impl Editor {
                         let exclusive_user_plugin = self.plugins.has_exclusive_user_plugin();
                         let plugin_dragging_now = exclusive_user_plugin && self.plugin_ui.view_primary_down();
                         for (id, phase, pos) in touch_events {
-                            if self.mobile_ui.virtual_cursor.is_touch_owned(id) {
+                            if self.mobile_ui.virtual_cursor.is_touch_owned(id)
+                                || self.mobile_ui.virtual_keyboard.is_touch_owned(id)
+                            {
                                 continue;
                             }
                             match phase {
@@ -2962,23 +3633,27 @@ impl Editor {
                                         }
                                     }
 
-                                    // ZIndex 10: `startImage` shrinks to 0 during the 0.5s first-touch morph.
-                                    let start_sz = dyn_metrics.outer_ring_size * (1.0 - morph);
+                                    // Pre-drag first-touch idle ring smoothly fades/shrinks at `rest_center`
+                                    // without ever snapping over `s_pos` or the 7 trailing white dots while
+                                    // dragging (`ds.touch_moved == true` -> `start_disc_size == 0.0`).
+                                    let start_sz = ds.start_disc_size(&dyn_metrics);
                                     if start_sz > 0.5 && fade > 0.004 {
-                                        let a = (255.0 * fade * vis_mul)
+                                        let a = (255.0 * fade * (1.0 - morph) * vis_mul)
                                             .round()
                                             .clamp(0.0, 255.0)
                                             as u8;
-                                        let start_rect = Rect::from_center_size(
-                                            s_pos,
-                                            Vec2::splat(start_sz),
-                                        );
-                                        p.image(
-                                            disc_tex.id(),
-                                            start_rect,
-                                            uv,
-                                            Color32::from_rgba_unmultiplied(0, 0, 0, a),
-                                        );
+                                        if a > 0 {
+                                            let start_rect = Rect::from_center_size(
+                                                rest_center + j_slide,
+                                                Vec2::splat(start_sz),
+                                            );
+                                            p.image(
+                                                disc_tex.id(),
+                                                start_rect,
+                                                uv,
+                                                Color32::from_rgba_unmultiplied(0, 0, 0, a),
+                                            );
+                                        }
                                     }
 
                                     // ZIndex 10: `endImage` tracks exact finger position, morphs
@@ -3769,6 +4444,8 @@ impl Editor {
         }
 
         let playing = self.game.is_playing();
+        let server_editor = self.mobile_server_editor();
+        let client_playing = playing && !server_editor;
         let screen = ctx.content_rect();
         let portrait = screen.height() > screen.width();
         let insets = crate::android_bridge::safe_insets_dp(ctx.pixels_per_point());
@@ -3779,7 +4456,7 @@ impl Editor {
         {
             let dt = ctx.input(|i| i.unstable_dt).clamp(0.001, 0.05);
             let m = &mut self.mobile_ui;
-            let not_custom = !m.customize_mode && !playing;
+            let not_custom = !m.customize_mode && !client_playing;
             if let Some(d) = m.open_drawer {
                 m.anims.last_drawer = Some(d);
             }
@@ -3806,10 +4483,9 @@ impl Editor {
             let mut moving = false;
             moving |= step_anim(&mut m.anims.menu, m.menu_open && not_custom, dt, 0.18, 0.13);
             moving |= step_anim(&mut m.anims.insert, m.insert_open && not_custom, dt, 0.17, 0.13);
-            let allow_drawer_anim = not_custom || (playing && m.play_editor_ui_open);
+            let allow_drawer_anim = not_custom || (client_playing && m.play_editor_ui_open);
             moving |= step_anim(&mut m.anims.drawer, m.open_drawer.is_some() && allow_drawer_anim, dt, 0.21, 0.16);
             moving |= step_anim(&mut m.drawer_page_anim, true, dt, 0.17, 0.17);
-            moving |= step_anim(&mut m.tools_page_anim, true, dt, 0.18, 0.18);
             moving |= step_anim(&mut m.anims.dropdown, m.open_dropdown.is_some() && not_custom, dt, 0.16, 0.12);
             moving |= step_anim(&mut m.anims.context, m.context_popover.is_some() && not_custom, dt, 0.16, 0.12);
             moving |= step_anim(&mut m.anims.box_select, m.box_select_mode && not_custom, dt, 0.16, 0.12);
@@ -3819,13 +4495,17 @@ impl Editor {
             if !playing {
                 m.play_output_open = false;
                 m.play_editor_ui_open = false;
+            } else if server_editor {
+                m.play_output_open = false;
             }
-            moving |= step_anim(&mut m.anims.play_output, playing && m.play_output_open, dt, 0.18, 0.14);
+            moving |= step_anim(&mut m.anims.play_output, client_playing && m.play_output_open, dt, 0.18, 0.14);
             moving |= damp_anim(&mut m.anims.menu_tab_pos, tab_target, dt, 22.0);
             moving |= damp_anim(&mut m.anims.toggle_haptics, if m.layout.haptics_enabled { 1.0 } else { 0.0 }, dt, 22.0);
             moving |= damp_anim(&mut m.anims.toggle_double_tap, if m.layout.double_tap_focus { 1.0 } else { 0.0 }, dt, 22.0);
             moving |= damp_anim(&mut m.anims.toggle_long_press, if m.layout.long_press_menu { 1.0 } else { 0.0 }, dt, 22.0);
             moving |= damp_anim(&mut m.anims.toggle_virtual_cursor, if m.virtual_cursor.enabled { 1.0 } else { 0.0 }, dt, 22.0);
+            moving |= damp_anim(&mut m.anims.toggle_virtual_cursor_fs, if m.virtual_cursor.fullscreen_trackpad { 1.0 } else { 0.0 }, dt, 22.0);
+            moving |= damp_anim(&mut m.anims.toggle_virtual_keyboard, if m.virtual_keyboard.enabled { 1.0 } else { 0.0 }, dt, 22.0);
             moving |= damp_anim(
                 &mut m.anims.toggle_classic_thumbstick,
                 if rustudio_core::rustudio_settings::classic_thumbstick() { 1.0 } else { 0.0 },
@@ -3858,10 +4538,10 @@ impl Editor {
             .note_widget_open(crate::anim_editor::host::PLUGIN_ID, want_anim);
 
         // Clear any active Terrain Editor tool/stroke once the mobile Terrain
-        // drawer is closed (or Play starts) so normal single-finger viewport
+        // drawer is closed (or Client Play starts) so normal single-finger viewport
         // look-around and selection resume immediately instead of staying
         // trapped in terrain brush mode.
-        if (playing || self.mobile_ui.open_drawer != Some(MobileDrawer::Terrain))
+        if (client_playing || self.mobile_ui.open_drawer != Some(MobileDrawer::Terrain))
             && (self.terrain_ed.tool.is_some()
                 || self.terrain_ed.stroke_active()
                 || self.terrain_ed.hover.is_some())
@@ -3872,6 +4552,7 @@ impl Editor {
         self.game.cam.ndc_offset = glam::Vec2::ZERO;
         if self.mobile_anim_split_active() {
             self.mobile_anim_split_ui(ui, ctx, screen, insets, portrait);
+            self.mobile_virtual_keyboard_ui(ctx, screen, insets, portrait);
             self.hud.status_drawn = true;
             return;
         }
@@ -3897,11 +4578,8 @@ impl Editor {
             });
         self.hud.status_drawn = true;
 
-        if playing {
-            self.mobile_play_top_pill(ctx, screen, insets);
-            if !self.game.play_game_input() {
-                self.draw_edit_fly_pad(ctx);
-            }
+        if client_playing {
+            self.mobile_play_top_pill(ctx, screen, insets, true);
             if self.device_sim.shown {
                 let sim_actions = self.mobile_device_sim_bar(ctx, screen, insets, portrait, true);
                 self.device_sim_windows(ctx, self.game.view_panel, sim_actions);
@@ -3920,6 +4598,7 @@ impl Editor {
             if self.mobile_ui.play_output_open || self.mobile_ui.anims.play_output > 0.005 {
                 self.mobile_play_output_sheet(ctx, screen, insets, ime_h, portrait);
             }
+            self.mobile_virtual_keyboard_ui(ctx, screen, insets, portrait);
             return;
         }
 
@@ -3928,8 +4607,9 @@ impl Editor {
         self.mobile_ui.widget_rects.insert("view_cube".into(), vc_rect);
 
         // 2. Render layout-driven HUD widgets unless a fullscreen drawer covers the screen.
+        let mut play_pill_drawn = false;
         if !self.mobile_chrome_hidden() {
-            self.render_customizable_hud(ctx, screen, insets, portrait);
+            play_pill_drawn = self.render_customizable_hud(ctx, screen, insets, portrait);
             self.draw_edit_fly_pad(ctx);
         } else {
             self.mobile_ui.joystick_zone_rect = Rect::NOTHING;
@@ -3940,11 +4620,18 @@ impl Editor {
         // 3. Active Drawer & popovers (rendered while open or animating closed).
         if !self.mobile_ui.customize_mode {
             if !self.mobile_chrome_hidden() {
+                if server_editor && !play_pill_drawn {
+                    // Keep Stop + Server/Client controls reachable when the HUD is hidden via the eye button.
+                    self.mobile_play_top_pill(ctx, screen, insets, false);
+                }
                 if self.device_sim.shown && !self.mobile_ui.hud_hidden {
-                    let sim_actions = self.mobile_device_sim_bar(ctx, screen, insets, portrait, false);
+                    let sim_actions = self.mobile_device_sim_bar(ctx, screen, insets, portrait, playing);
                     self.device_sim_windows(ctx, self.game.view_panel, sim_actions);
                 } else if self.device_sim.calibrating.is_some() || self.device_sim.manage.is_some() {
                     self.device_sim_windows(ctx, self.game.view_panel, Vec::new());
+                }
+                if playing && self.device_sim.controller {
+                    self.mobile_play_controller_sheet(ctx, screen, insets, portrait);
                 }
             }
             if self.mobile_ui.open_drawer.is_some() || self.mobile_ui.anims.drawer > 0.005 {
@@ -4014,10 +4701,12 @@ impl Editor {
             if self.mobile_ui.insert_open || self.mobile_ui.anims.insert > 0.005 {
                 self.mobile_insert_sheet(ctx, screen, insets);
             }
-            // Optional floating Virtual Cursor trackpad pill + pointer arrow.
-            self.mobile_virtual_cursor_ui(ctx, screen, insets, portrait);
             // Floating bottom-right eye icon (no bg/frame) to cleanly toggle all editor UI + joystick visuals.
             self.mobile_hud_eye_toggle(ctx, screen, insets, portrait);
+            // Optional floating Virtual Cursor trackpad pill + pointer arrow.
+            self.mobile_virtual_cursor_ui(ctx, screen, insets, portrait);
+            // Optional floating Virtual Keyboard (quick-key bar + compact QWERTY).
+            self.mobile_virtual_keyboard_ui(ctx, screen, insets, portrait);
         } else {
             // 4. Direct-manipulation visual HUD Customizer overlay & modals!
             self.mobile_customizer_overlay(ctx, screen, insets, portrait);
@@ -4033,6 +4722,38 @@ impl Editor {
         }
     }
 
+    /// True during Mobile Playtest when viewing a Client (single-client
+    /// `Side::Client`, initial client join before switching, or a focused
+    /// Client viewport in Server & Clients mode).
+    pub fn mobile_client_playing(&self) -> bool {
+        self.game.is_playing()
+            && (self.game.play_game_input()
+                || (self.game.is_multi_window() && self.game.focused_play_client().is_some())
+                || self.game.play.as_ref().is_some_and(|p| {
+                    p.mode == rustudio_engine::runtime::RunMode::Play
+                        && !p.multi_window
+                        && p.client_count == 0
+                        && self.game.play_shows_client
+                }))
+    }
+
+    /// True during Mobile Playtest when viewing the Server (Server view in
+    /// Play, Run mode, or the Server viewport in Server & Clients mode), which
+    /// gets the full mobile editor HUD.
+    pub fn mobile_server_editor(&self) -> bool {
+        self.game.is_playing() && !self.mobile_client_playing()
+    }
+
+    fn close_mobile_transient_popups(&mut self) {
+        self.mobile_ui.menu_open = false;
+        self.mobile_ui.insert_open = false;
+        self.mobile_ui.open_dropdown = None;
+        self.mobile_ui.tool_settings_popover = None;
+        self.mobile_ui.context_popover = None;
+        self.mobile_ui.box_select_mode = false;
+        self.mobile_ui.multi_select_add = false;
+    }
+
     /// True when the Animation Editor's distraction-free Split View is active.
     pub fn mobile_anim_split_active(&self) -> bool {
         !self.game.is_playing()
@@ -4044,7 +4765,7 @@ impl Editor {
     /// True when a fullscreen drawer or Split View hides the surrounding mobile
     /// HUD chrome (top bars, tools, Panels Dock, ViewCube, fly joystick).
     pub fn mobile_chrome_hidden(&self) -> bool {
-        if self.mobile_ui.customize_mode || self.game.is_playing() {
+        if self.mobile_ui.customize_mode || self.mobile_client_playing() {
             return false;
         }
         (self.mobile_ui.open_drawer == Some(MobileDrawer::Scripts) && self.mobile_ui.scripts_fullscreen)
@@ -4192,12 +4913,14 @@ impl Editor {
                 };
                 if changed {
                     anim.step_rig(&mut self.game.doc);
+                    self.info(if is_undo { "Undo: Animation" } else { "Redo: Animation" });
                     self.show_mobile_toast(
                         if is_undo { "arrow-back-up" } else { "arrow-forward-up" },
                         if is_undo { "Undo: Keyframe" } else { "Redo: Keyframe" },
                         ActionToastTone::Neutral,
                     );
                 } else {
+                    self.warn(if is_undo { "Nothing to undo" } else { "Nothing to redo" });
                     self.show_mobile_toast(
                         if is_undo { "arrow-back-up" } else { "arrow-forward-up" },
                         if is_undo { "Nothing to undo" } else { "Nothing to redo" },
@@ -4589,7 +5312,7 @@ impl Editor {
     fn mobile_virtual_cursor_ui(&mut self, ctx: &egui::Context, screen: Rect, insets: [f32; 4], portrait: bool) {
         if !self.mobile_ui.virtual_cursor.enabled
             || self.mobile_ui.customize_mode
-            || self.game.is_playing()
+            || self.mobile_client_playing()
         {
             self.mobile_ui.virtual_cursor.pill_rect = Rect::NOTHING;
             self.mobile_ui.virtual_cursor.clear_frame_edges();
@@ -4604,19 +5327,45 @@ impl Editor {
         // Clear one-shot edges from previous frame before reading fresh touch/pointer input.
         self.mobile_ui.virtual_cursor.clear_frame_edges();
 
-        let pill_w = 186.0f32;
-        let pill_h = 84.0f32;
+        let fs_mode = self.mobile_ui.virtual_cursor.fullscreen_trackpad;
+        let max_pill_w = ((screen.width() - insets[0] - insets[2] - 16.0) * 0.92).max(200.0);
+        let max_pill_h = ((screen.height() - insets[1] - insets[3] - 64.0) * 0.65).max(120.0);
+        let (pill_w, pill_h) = if fs_mode {
+            (VIRTUAL_CURSOR_COMPACT_SIZE.x + 4.0, VIRTUAL_CURSOR_COMPACT_SIZE.y)
+        } else {
+            (
+                self.mobile_ui
+                    .virtual_cursor
+                    .pill_size
+                    .x
+                    .clamp(VIRTUAL_CURSOR_MIN_SIZE.x, max_pill_w),
+                self.mobile_ui
+                    .virtual_cursor
+                    .pill_size
+                    .y
+                    .clamp(VIRTUAL_CURSOR_MIN_SIZE.y, max_pill_h),
+            )
+        };
         let drawer_shift = self.mobile_ui.drawer_slide() * 270.0;
+        let mut default_y = screen.max.y - insets[3].max(10.0) - pill_h - if portrait { 94.0 } else { 54.0 };
+        if self.mobile_ui.virtual_keyboard.enabled
+            && self.mobile_ui.virtual_keyboard.expanded
+            && self.mobile_ui.virtual_keyboard.panel_rect.is_positive()
+        {
+            let vk_top = self.mobile_ui.virtual_keyboard.panel_rect.min.y;
+            default_y = default_y.min(vk_top - pill_h - 8.0);
+        }
         let default_pos = Pos2::new(
             (screen.max.x - insets[2].max(10.0) - pill_w - if portrait { 8.0 } else { 64.0 } - drawer_shift)
                 .clamp(screen.min.x + insets[0] + 8.0, (screen.max.x - pill_w - 8.0).max(screen.min.x)),
-            (screen.max.y - insets[3].max(10.0) - pill_h - if portrait { 94.0 } else { 54.0 })
-                .clamp(screen.min.y + insets[1] + 52.0, (screen.max.y - pill_h - 8.0).max(screen.min.y)),
+            default_y.clamp(screen.min.y + insets[1] + 52.0, (screen.max.y - pill_h - 8.0).max(screen.min.y)),
         );
-        let pos = self
-            .mobile_ui
-            .virtual_cursor
-            .pill_pos
+        let saved_pos = if fs_mode {
+            self.mobile_ui.virtual_cursor.compact_pill_pos
+        } else {
+            self.mobile_ui.virtual_cursor.pill_pos
+        };
+        let pos = saved_pos
             .map(|p| {
                 Pos2::new(
                     p.x.clamp(screen.min.x + insets[0] + 4.0, (screen.max.x - insets[2] - pill_w - 4.0).max(screen.min.x)),
@@ -4637,6 +5386,9 @@ impl Editor {
             (i.time, evs, !i.any_touches() && !i.pointer.any_down())
         });
 
+        let mut grip_rect = Rect::NOTHING;
+        let mut resize_rect = Rect::NOTHING;
+        let mut mode_btn_rect = Rect::NOTHING;
         let mut trackpad_rect = Rect::NOTHING;
         let mut lmb_rect = Rect::NOTHING;
         let mut rmb_rect = Rect::NOTHING;
@@ -4645,7 +5397,10 @@ impl Editor {
         let mut mouse_lmb_pressed = false;
         let mut mouse_lmb_released = false;
         let mut mouse_rmb_clicked = false;
+        let mut mouse_mode_clicked = false;
         let mut new_pill_pos: Option<Pos2> = None;
+        let mut new_pill_size: Option<Vec2> = None;
+        let mut persist_layout = false;
 
         let area_resp = egui::Area::new(egui::Id::new("mobile_virtual_cursor_pill"))
             .order(egui::Order::Foreground)
@@ -4658,72 +5413,36 @@ impl Editor {
                     .corner_radius(CornerRadius::same(14))
                     .inner_margin(egui::Margin::same(6));
                 frame.show(ui, |ui| {
-                    ui.set_min_size(Vec2::new(pill_w - 12.0, pill_h - 12.0));
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+                    if fs_mode {
+                        let inner_h = 36.0;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(5.0, 0.0);
 
-                        // Drag grip handle on left edge
-                        let (grip_r, grip_resp) = ui.allocate_exact_size(Vec2::new(12.0, pill_h - 14.0), Sense::drag());
-                        if grip_resp.dragged() {
-                            let next = pos + grip_resp.drag_delta();
-                            new_pill_pos = Some(next);
-                        }
-                        let gp = ui.painter().clone();
-                        for row in -2..=2 {
-                            for col in [-2.2f32, 2.2] {
-                                gp.circle_filled(
-                                    grip_r.center() + Vec2::new(col, row as f32 * 6.0),
-                                    1.25,
-                                    glass_ink(if grip_resp.dragged() { 180 } else { 85 }),
-                                );
+                            // Compact drag grip on left edge
+                            let (grip_r, grip_resp) = ui.allocate_exact_size(Vec2::new(12.0, inner_h), Sense::drag());
+                            grip_rect = grip_r;
+                            if touch_events.is_empty() && grip_resp.dragged() {
+                                new_pill_pos = Some(pos + grip_resp.drag_delta());
                             }
-                        }
-
-                        // Touch trackpad area
-                        let pad_sz = Vec2::new(98.0, pill_h - 14.0);
-                        let (pad_r, pad_resp) = ui.allocate_exact_size(pad_sz, Sense::click_and_drag());
-                        trackpad_rect = pad_r;
-                        let pad_active = self.mobile_ui.virtual_cursor.trackpad_touch.is_some() || pad_resp.dragged();
-                        gp.rect_filled(
-                            pad_r,
-                            CornerRadius::same(10),
-                            Color32::from_rgba_unmultiplied(12, 15, 22, if pad_active { 175 } else { 130 }),
-                        );
-                        gp.rect_stroke(
-                            pad_r,
-                            CornerRadius::same(10),
-                            Stroke::new(
-                                1.0,
-                                if pad_active {
-                                    theme::accent().gamma_multiply(0.85)
-                                } else {
-                                    glass_ink(42)
-                                },
-                            ),
-                            egui::StrokeKind::Inside,
-                        );
-                        // Subtle tactile dot grid inside trackpad
-                        for gx in 1..=5 {
-                            for gy in 1..=3 {
-                                let pt = Pos2::new(
-                                    pad_r.min.x + pad_r.width() * (gx as f32 / 6.0),
-                                    pad_r.min.y + pad_r.height() * (gy as f32 / 4.0),
-                                );
-                                gp.circle_filled(pt, 1.1, glass_ink(if pad_active { 62 } else { 34 }));
+                            if touch_events.is_empty() && grip_resp.drag_stopped() {
+                                persist_layout = true;
                             }
-                        }
-                        if touch_events.is_empty() && pad_resp.dragged() {
-                            mouse_track_delta = pad_resp.drag_delta();
-                        }
+                            let gp = ui.painter().clone();
+                            let grip_active = grip_resp.dragged() || self.mobile_ui.virtual_cursor.move_touch.is_some();
+                            for row in [-9.0f32, -3.0, 3.0, 9.0] {
+                                for col in [-2.2f32, 2.2] {
+                                    gp.circle_filled(
+                                        grip_r.center() + Vec2::new(col, row),
+                                        1.2,
+                                        glass_ink(if grip_active { 180 } else { 85 }),
+                                    );
+                                }
+                            }
 
-                        // Stacked LMB + RMB buttons
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 4.0;
-                            let btn_w = 50.0;
-                            let btn_h = (pill_h - 18.0) * 0.5;
+                            // Compact L button (tap = LMB click, hold + slide = LMB drag, hold 0.28s = latch)
                             let lmb_latched = self.mobile_ui.virtual_cursor.lmb_latched;
                             let lmb_active = self.mobile_ui.virtual_cursor.lmb_down;
-                            let (lr, lresp) = ui.allocate_exact_size(Vec2::new(btn_w, btn_h), Sense::click_and_drag());
+                            let (lr, lresp) = ui.allocate_exact_size(Vec2::new(44.0, inner_h), Sense::click_and_drag());
                             lmb_rect = lr;
                             let lfill = if lmb_latched {
                                 theme::select()
@@ -4732,18 +5451,18 @@ impl Editor {
                             } else {
                                 glass_ink(22)
                             };
-                            gp.rect_filled(lr, CornerRadius::same(8), lfill);
+                            gp.rect_filled(lr, CornerRadius::same(9), lfill);
                             gp.rect_stroke(
                                 lr,
-                                CornerRadius::same(8),
+                                CornerRadius::same(9),
                                 Stroke::new(1.0, if lmb_active { Color32::WHITE } else { glass_ink(48) }),
                                 egui::StrokeKind::Inside,
                             );
                             gp.text(
                                 lr.center(),
                                 egui::Align2::CENTER_CENTER,
-                                if lmb_latched { "HOLD" } else { "LMB" },
-                                egui::FontId::proportional(11.0),
+                                if lmb_latched { "HOLD" } else { "L" },
+                                egui::FontId::proportional(if lmb_latched { 11.0 } else { 13.5 }),
                                 Color32::WHITE,
                             );
                             if touch_events.is_empty() {
@@ -4754,71 +5473,421 @@ impl Editor {
                                     || (self.mobile_ui.virtual_cursor.lmb_held_live && !mouse_lmb_down);
                             }
 
-                            let (rr, rresp) = ui.allocate_exact_size(Vec2::new(btn_w, btn_h), Sense::click());
+                            // Compact R button (tap = RMB click, hold + slide anywhere = camera rotate)
+                            let (rr, rresp) = ui.allocate_exact_size(Vec2::new(44.0, inner_h), Sense::click_and_drag());
                             rmb_rect = rr;
-                            let r_active = self.mobile_ui.virtual_cursor.rmb_touch.is_some() || rresp.is_pointer_button_down_on();
+                            let r_active = self.mobile_ui.virtual_cursor.rmb_down
+                                || self.mobile_ui.virtual_cursor.rmb_touch.is_some()
+                                || rresp.is_pointer_button_down_on();
                             gp.rect_filled(
                                 rr,
-                                CornerRadius::same(8),
+                                CornerRadius::same(9),
                                 if r_active { theme::accent() } else { glass_ink(16) },
                             );
                             gp.rect_stroke(
                                 rr,
-                                CornerRadius::same(8),
+                                CornerRadius::same(9),
                                 Stroke::new(1.0, if r_active { Color32::WHITE } else { glass_ink(42) }),
                                 egui::StrokeKind::Inside,
                             );
                             gp.text(
                                 rr.center(),
                                 egui::Align2::CENTER_CENTER,
-                                "RMB",
-                                egui::FontId::proportional(11.0),
+                                "R",
+                                egui::FontId::proportional(13.5),
                                 Color32::WHITE,
                             );
                             if touch_events.is_empty() && rresp.clicked() {
                                 mouse_rmb_clicked = true;
                             }
+
+                            // Mode toggle button: switch back to Box Trackpad
+                            let (mr, mresp) = ui.allocate_exact_size(Vec2::new(28.0, inner_h), Sense::click());
+                            mode_btn_rect = mr;
+                            let m_active = self.mobile_ui.virtual_cursor.mode_btn_touch.is_some()
+                                || mresp.is_pointer_button_down_on();
+                            gp.rect_filled(
+                                mr,
+                                CornerRadius::same(9),
+                                if m_active { theme::accent().gamma_multiply(0.75) } else { glass_ink(14) },
+                            );
+                            gp.rect_stroke(
+                                mr,
+                                CornerRadius::same(9),
+                                Stroke::new(1.0, if m_active { Color32::WHITE } else { glass_ink(36) }),
+                                egui::StrokeKind::Inside,
+                            );
+                            rustudio_engine::ti::paint(
+                                &gp,
+                                Rect::from_center_size(mr.center(), Vec2::splat(15.0)),
+                                "arrows-minimize",
+                                Color32::WHITE,
+                            );
+                            if touch_events.is_empty() && mresp.clicked() {
+                                mouse_mode_clicked = true;
+                            }
+                            mresp.on_hover_text("Switch to Box Trackpad");
                         });
-                    });
+                    } else {
+                        let inner_h = (pill_h - 14.0).max(52.0);
+                        let btn_w = (pill_w * 0.27).clamp(44.0, 84.0);
+                        let pad_w = (pill_w - 12.0 - 12.0 - btn_w - 10.0).max(60.0);
+                        ui.set_min_size(Vec2::new(pill_w - 12.0, pill_h - 12.0));
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+
+                            // Drag grip handle on left edge
+                            let (grip_r, grip_resp) = ui.allocate_exact_size(Vec2::new(12.0, inner_h), Sense::drag());
+                            grip_rect = grip_r;
+                            if touch_events.is_empty() && grip_resp.dragged() {
+                                new_pill_pos = Some(pos + grip_resp.drag_delta());
+                            }
+                            if touch_events.is_empty() && grip_resp.drag_stopped() {
+                                persist_layout = true;
+                            }
+                            let gp = ui.painter().clone();
+                            let grip_active = grip_resp.dragged() || self.mobile_ui.virtual_cursor.move_touch.is_some();
+                            for row in -2..=2 {
+                                for col in [-2.2f32, 2.2] {
+                                    gp.circle_filled(
+                                        grip_r.center() + Vec2::new(col, row as f32 * 6.0),
+                                        1.25,
+                                        glass_ink(if grip_active { 180 } else { 85 }),
+                                    );
+                                }
+                            }
+
+                            // Touch trackpad area (scales freely with pill_size)
+                            let pad_sz = Vec2::new(pad_w, inner_h);
+                            let (pad_r, pad_resp) = ui.allocate_exact_size(pad_sz, Sense::click_and_drag());
+                            trackpad_rect = pad_r;
+                            let pad_active = self.mobile_ui.virtual_cursor.trackpad_touch.is_some() || pad_resp.dragged();
+                            gp.rect_filled(
+                                pad_r,
+                                CornerRadius::same(10),
+                                Color32::from_rgba_unmultiplied(12, 15, 22, if pad_active { 175 } else { 130 }),
+                            );
+                            gp.rect_stroke(
+                                pad_r,
+                                CornerRadius::same(10),
+                                Stroke::new(
+                                    1.0,
+                                    if pad_active {
+                                        theme::accent().gamma_multiply(0.85)
+                                    } else {
+                                        glass_ink(42)
+                                    },
+                                ),
+                                egui::StrokeKind::Inside,
+                            );
+                            // Subtle tactile dot grid inside trackpad
+                            for gx in 1..=5 {
+                                for gy in 1..=3 {
+                                    let pt = Pos2::new(
+                                        pad_r.min.x + pad_r.width() * (gx as f32 / 6.0),
+                                        pad_r.min.y + pad_r.height() * (gy as f32 / 4.0),
+                                    );
+                                    gp.circle_filled(pt, 1.1, glass_ink(if pad_active { 62 } else { 34 }));
+                                }
+                            }
+                            // Top-right Full-Screen Trackpad expand button inside pad
+                            let mr = Rect::from_min_size(
+                                Pos2::new(pad_r.max.x - 25.0, pad_r.min.y + 3.0),
+                                Vec2::splat(22.0),
+                            );
+                            mode_btn_rect = mr;
+                            let mresp = ui.interact(mr, egui::Id::new("mobile_vc_mode_expand"), Sense::click());
+                            let m_active = self.mobile_ui.virtual_cursor.mode_btn_touch.is_some()
+                                || mresp.is_pointer_button_down_on();
+                            gp.rect_filled(
+                                mr,
+                                CornerRadius::same(6),
+                                if m_active {
+                                    theme::accent().gamma_multiply(0.8)
+                                } else {
+                                    Color32::from_rgba_unmultiplied(24, 28, 38, 175)
+                                },
+                            );
+                            gp.rect_stroke(
+                                mr,
+                                CornerRadius::same(6),
+                                Stroke::new(1.0, if m_active { Color32::WHITE } else { glass_ink(42) }),
+                                egui::StrokeKind::Inside,
+                            );
+                            rustudio_engine::ti::paint(
+                                &gp,
+                                Rect::from_center_size(mr.center(), Vec2::splat(13.0)),
+                                "arrows-maximize",
+                                Color32::WHITE,
+                            );
+                            if touch_events.is_empty() && mresp.clicked() {
+                                mouse_mode_clicked = true;
+                            }
+                            mresp.on_hover_text("Switch to Full-Screen Trackpad");
+
+                            if touch_events.is_empty() && pad_resp.dragged() {
+                                mouse_track_delta = pad_resp.drag_delta();
+                            }
+
+                            // Stacked LMB + RMB buttons
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                                let btn_h = (inner_h - 4.0) * 0.5;
+                                let font_sz = (btn_h * 0.34).clamp(10.0, 14.0);
+                                let lmb_latched = self.mobile_ui.virtual_cursor.lmb_latched;
+                                let lmb_active = self.mobile_ui.virtual_cursor.lmb_down;
+                                let (lr, lresp) = ui.allocate_exact_size(Vec2::new(btn_w, btn_h), Sense::click_and_drag());
+                                lmb_rect = lr;
+                                let lfill = if lmb_latched {
+                                    theme::select()
+                                } else if lmb_active {
+                                    theme::accent()
+                                } else {
+                                    glass_ink(22)
+                                };
+                                gp.rect_filled(lr, CornerRadius::same(8), lfill);
+                                gp.rect_stroke(
+                                    lr,
+                                    CornerRadius::same(8),
+                                    Stroke::new(1.0, if lmb_active { Color32::WHITE } else { glass_ink(48) }),
+                                    egui::StrokeKind::Inside,
+                                );
+                                gp.text(
+                                    lr.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    if lmb_latched { "HOLD" } else { "LMB" },
+                                    egui::FontId::proportional(font_sz),
+                                    Color32::WHITE,
+                                );
+                                if touch_events.is_empty() {
+                                    mouse_lmb_down = lresp.is_pointer_button_down_on();
+                                    mouse_lmb_pressed = lresp.is_pointer_button_down_on()
+                                        && ctx.input(|i| i.pointer.primary_pressed());
+                                    mouse_lmb_released = lresp.clicked()
+                                        || (self.mobile_ui.virtual_cursor.lmb_held_live && !mouse_lmb_down);
+                                }
+
+                                let (rr, rresp) = ui.allocate_exact_size(Vec2::new(btn_w, btn_h), Sense::click());
+                                rmb_rect = rr;
+                                let r_active = self.mobile_ui.virtual_cursor.rmb_down
+                                    || self.mobile_ui.virtual_cursor.rmb_touch.is_some()
+                                    || rresp.is_pointer_button_down_on();
+                                gp.rect_filled(
+                                    rr,
+                                    CornerRadius::same(8),
+                                    if r_active { theme::accent() } else { glass_ink(16) },
+                                );
+                                gp.rect_stroke(
+                                    rr,
+                                    CornerRadius::same(8),
+                                    Stroke::new(1.0, if r_active { Color32::WHITE } else { glass_ink(42) }),
+                                    egui::StrokeKind::Inside,
+                                );
+                                gp.text(
+                                    rr.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    "RMB",
+                                    egui::FontId::proportional(font_sz),
+                                    Color32::WHITE,
+                                );
+                                if touch_events.is_empty() && rresp.clicked() {
+                                    mouse_rmb_clicked = true;
+                                }
+                            });
+                        });
+
+                        // Free-scale corner resize grip at bottom-right of the pill
+                        let outer_r = ui.min_rect().expand(6.0);
+                        let r_rect = Rect::from_min_max(
+                            Pos2::new(outer_r.max.x - 18.0, outer_r.max.y - 18.0),
+                            outer_r.max,
+                        );
+                        resize_rect = r_rect;
+                        let r_resp = ui.interact(r_rect, egui::Id::new("mobile_vc_resize"), Sense::drag());
+                        if r_resp.hovered() || r_resp.dragged() {
+                            ctx.set_cursor_icon(egui::CursorIcon::ResizeNwSe);
+                        }
+                        if touch_events.is_empty() && r_resp.dragged() {
+                            let d = r_resp.drag_delta();
+                            new_pill_size = Some(Vec2::new(
+                                (pill_w + d.x).clamp(VIRTUAL_CURSOR_MIN_SIZE.x, max_pill_w),
+                                (pill_h + d.y).clamp(VIRTUAL_CURSOR_MIN_SIZE.y, max_pill_h),
+                            ));
+                        }
+                        if touch_events.is_empty() && r_resp.drag_stopped() {
+                            persist_layout = true;
+                        }
+                        let rz_active = r_resp.dragged() || self.mobile_ui.virtual_cursor.resize_touch.is_some();
+                        let rz_col = if rz_active { theme::accent() } else { glass_ink(105) };
+                        let p = ui.painter();
+                        for step in [4.5f32, 8.5, 12.5] {
+                            p.line_segment(
+                                [
+                                    Pos2::new(outer_r.max.x - step, outer_r.max.y - 3.0),
+                                    Pos2::new(outer_r.max.x - 3.0, outer_r.max.y - step),
+                                ],
+                                Stroke::new(1.2, rz_col),
+                            );
+                        }
+                    }
                 });
             });
 
         self.mobile_ui.virtual_cursor.pill_rect = area_resp.response.rect;
         if let Some(np) = new_pill_pos {
-            self.mobile_ui.virtual_cursor.pill_pos = Some(np);
+            if fs_mode {
+                self.mobile_ui.virtual_cursor.compact_pill_pos = Some(np);
+            } else {
+                self.mobile_ui.virtual_cursor.pill_pos = Some(np);
+            }
+        }
+        if let Some(ns) = new_pill_size {
+            self.mobile_ui.virtual_cursor.pill_size = ns;
         }
 
-        // Process multi-touch on trackpad + LMB + RMB independently so 2-thumb
-        // hold-LMB + drag-trackpad works seamlessly.
+        // Process multi-touch on pill controls (and Full-Screen Trackpad viewport touches).
         let mut cursor_pos = self.mobile_ui.virtual_cursor_pos;
+        let mut toggle_mode_clicked = false;
+        let pill_rect_now = self.mobile_ui.virtual_cursor.pill_rect;
+        let vp_rect_now = self.mobile_ui.virtual_cursor.viewport_rect;
+        let vp_layer_now = self.mobile_ui.virtual_cursor.viewport_layer_id;
+        let stick_zone = self.mobile_ui.joystick_zone_rect;
+        let alt_zone = self.mobile_ui.altitude_zone_rect;
+        let vk_rect = self.mobile_ui.virtual_keyboard.panel_rect;
         if !touch_events.is_empty() {
             for (id, phase, tpos) in touch_events {
                 match phase {
                     egui::TouchPhase::Start => {
-                        if self.mobile_ui.virtual_cursor.lmb_touch.is_none() && lmb_rect.expand(4.0).contains(tpos) {
+                        if !fs_mode
+                            && self.mobile_ui.virtual_cursor.resize_touch.is_none()
+                            && resize_rect.is_positive()
+                            && resize_rect.expand(6.0).contains(tpos)
+                        {
+                            self.mobile_ui.virtual_cursor.resize_touch = Some((id, tpos));
+                            android_bridge::haptic(HapticKind::Tick);
+                        } else if self.mobile_ui.virtual_cursor.mode_btn_touch.is_none()
+                            && mode_btn_rect.is_positive()
+                            && mode_btn_rect.expand(4.0).contains(tpos)
+                        {
+                            self.mobile_ui.virtual_cursor.mode_btn_touch = Some(id);
+                            android_bridge::haptic(HapticKind::Tick);
+                        } else if self.mobile_ui.virtual_cursor.move_touch.is_none()
+                            && grip_rect.expand(6.0).contains(tpos)
+                        {
+                            self.mobile_ui.virtual_cursor.move_touch = Some((id, tpos));
+                            android_bridge::haptic(HapticKind::Tick);
+                        } else if self.mobile_ui.virtual_cursor.lmb_touch.is_none()
+                            && lmb_rect.expand(4.0).contains(tpos)
+                        {
                             self.mobile_ui.virtual_cursor.begin_lmb(Some(id), now);
                             android_bridge::haptic(HapticKind::Tick);
-                        } else if self.mobile_ui.virtual_cursor.rmb_touch.is_none() && rmb_rect.expand(4.0).contains(tpos) {
-                            self.mobile_ui.virtual_cursor.rmb_touch = Some(id);
+                        } else if self.mobile_ui.virtual_cursor.rmb_touch.is_none()
+                            && rmb_rect.expand(4.0).contains(tpos)
+                        {
+                            self.mobile_ui.virtual_cursor.begin_rmb(Some(id));
                             android_bridge::haptic(HapticKind::Tick);
-                        } else if self.mobile_ui.virtual_cursor.trackpad_touch.is_none()
+                        } else if !fs_mode
+                            && self.mobile_ui.virtual_cursor.trackpad_touch.is_none()
                             && trackpad_rect.expand(4.0).contains(tpos)
                         {
                             self.mobile_ui.virtual_cursor.trackpad_touch = Some((id, tpos));
+                        } else if fs_mode {
+                            let can_start_vp = vp_rect_now.contains(tpos)
+                                && !pill_rect_now.expand(4.0).contains(tpos)
+                                && !stick_zone.contains(tpos)
+                                && !alt_zone.contains(tpos)
+                                && !vk_rect.contains(tpos)
+                                && !self.mobile_ui.joystick_touch.is_some_and(|(jid, _, _)| jid == id)
+                                && !self.mobile_ui.altitude_touch.is_some_and(|(aid, _)| aid == id)
+                                && !self.mobile_ui.virtual_keyboard.is_touch_owned(id)
+                                && match ctx.layer_id_at(tpos) {
+                                    None => true,
+                                    Some(l) => Some(l) == vp_layer_now,
+                                };
+                            if let Some(h) = self.mobile_ui.virtual_cursor.process_fs_touch(
+                                id,
+                                phase,
+                                tpos,
+                                now,
+                                &mut cursor_pos,
+                                bounds,
+                                can_start_vp,
+                            ) {
+                                android_bridge::haptic(h);
+                            }
                         }
                     }
                     egui::TouchPhase::Move => {
+                        if let Some((tid, last)) = &mut self.mobile_ui.virtual_cursor.resize_touch {
+                            if *tid == id {
+                                let d = tpos - *last;
+                                *last = tpos;
+                                self.mobile_ui.virtual_cursor.pill_size = Vec2::new(
+                                    (self.mobile_ui.virtual_cursor.pill_size.x + d.x)
+                                        .clamp(VIRTUAL_CURSOR_MIN_SIZE.x, max_pill_w),
+                                    (self.mobile_ui.virtual_cursor.pill_size.y + d.y)
+                                        .clamp(VIRTUAL_CURSOR_MIN_SIZE.y, max_pill_h),
+                                );
+                                continue;
+                            }
+                        }
+                        if let Some((tid, last)) = &mut self.mobile_ui.virtual_cursor.move_touch {
+                            if *tid == id {
+                                let d = tpos - *last;
+                                *last = tpos;
+                                if fs_mode {
+                                    let cur = self.mobile_ui.virtual_cursor.compact_pill_pos.unwrap_or(pos);
+                                    self.mobile_ui.virtual_cursor.compact_pill_pos = Some(cur + d);
+                                } else {
+                                    let cur = self.mobile_ui.virtual_cursor.pill_pos.unwrap_or(pos);
+                                    self.mobile_ui.virtual_cursor.pill_pos = Some(cur + d);
+                                }
+                                continue;
+                            }
+                        }
                         if let Some((tid, last)) = &mut self.mobile_ui.virtual_cursor.trackpad_touch {
                             if *tid == id {
                                 let d = tpos - *last;
                                 *last = tpos;
-                                self.mobile_ui
-                                    .virtual_cursor
-                                    .apply_trackpad_delta(&mut cursor_pos, d, bounds);
+                                if self.mobile_ui.virtual_cursor.rmb_down {
+                                    self.mobile_ui.virtual_cursor.apply_rmb_drag_delta(d);
+                                } else {
+                                    self.mobile_ui
+                                        .virtual_cursor
+                                        .apply_trackpad_delta(&mut cursor_pos, d, bounds);
+                                }
+                                continue;
+                            }
+                        }
+                        if fs_mode {
+                            if let Some(h) = self.mobile_ui.virtual_cursor.process_fs_touch(
+                                id,
+                                phase,
+                                tpos,
+                                now,
+                                &mut cursor_pos,
+                                bounds,
+                                false,
+                            ) {
+                                android_bridge::haptic(h);
                             }
                         }
                     }
                     egui::TouchPhase::End | egui::TouchPhase::Cancel => {
+                        if self.mobile_ui.virtual_cursor.mode_btn_touch == Some(id) {
+                            self.mobile_ui.virtual_cursor.mode_btn_touch = None;
+                            if phase == egui::TouchPhase::End && mode_btn_rect.expand(10.0).contains(tpos) {
+                                toggle_mode_clicked = true;
+                            }
+                        }
+                        if self.mobile_ui.virtual_cursor.resize_touch.is_some_and(|(tid, _)| tid == id) {
+                            self.mobile_ui.virtual_cursor.resize_touch = None;
+                            persist_layout = true;
+                        }
+                        if self.mobile_ui.virtual_cursor.move_touch.is_some_and(|(tid, _)| tid == id) {
+                            self.mobile_ui.virtual_cursor.move_touch = None;
+                            persist_layout = true;
+                        }
                         if self.mobile_ui.virtual_cursor.trackpad_touch.is_some_and(|(tid, _)| tid == id) {
                             self.mobile_ui.virtual_cursor.trackpad_touch = None;
                         }
@@ -4826,9 +5895,21 @@ impl Editor {
                             self.mobile_ui.virtual_cursor.end_lmb(now);
                         }
                         if self.mobile_ui.virtual_cursor.rmb_touch == Some(id) {
-                            self.mobile_ui.virtual_cursor.rmb_touch = None;
-                            if phase == egui::TouchPhase::End {
-                                self.mobile_ui.virtual_cursor.trigger_rmb_click();
+                            self.mobile_ui
+                                .virtual_cursor
+                                .end_rmb(phase == egui::TouchPhase::End);
+                        }
+                        if fs_mode {
+                            if let Some(h) = self.mobile_ui.virtual_cursor.process_fs_touch(
+                                id,
+                                phase,
+                                tpos,
+                                now,
+                                &mut cursor_pos,
+                                bounds,
+                                false,
+                            ) {
+                                android_bridge::haptic(h);
                             }
                         }
                     }
@@ -4852,39 +5933,186 @@ impl Editor {
                 self.mobile_ui.virtual_cursor.trigger_rmb_click();
                 android_bridge::haptic(HapticKind::Tick);
             }
+            if mouse_mode_clicked {
+                toggle_mode_clicked = true;
+            }
         }
 
+        if toggle_mode_clicked {
+            self.mobile_ui.virtual_cursor.set_fullscreen_trackpad(!fs_mode);
+            android_bridge::haptic(HapticKind::Click);
+            ctx.request_repaint();
+            return;
+        }
+        if persist_layout {
+            self.mobile_ui.virtual_cursor.persist();
+        }
         if self.mobile_ui.virtual_cursor.tick_lmb_hold(now) {
             android_bridge::haptic(HapticKind::Click);
             ctx.request_repaint();
         }
+        if self.mobile_ui.virtual_cursor.tick_fs_long_press(now) {
+            android_bridge::haptic(HapticKind::Heavy);
+            ctx.request_repaint();
+        } else if self.mobile_ui.virtual_cursor.fs_long_press_pending() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(40));
+        }
         if no_touches && !self.mobile_ui.virtual_cursor.lmb_latched {
+            if self.mobile_ui.virtual_cursor.move_touch.take().is_some()
+                || self.mobile_ui.virtual_cursor.resize_touch.take().is_some()
+            {
+                self.mobile_ui.virtual_cursor.persist();
+            }
             self.mobile_ui.virtual_cursor.trackpad_touch = None;
-            self.mobile_ui.virtual_cursor.rmb_touch = None;
+            self.mobile_ui.virtual_cursor.mode_btn_touch = None;
+            if self.mobile_ui.virtual_cursor.rmb_down || self.mobile_ui.virtual_cursor.rmb_touch.is_some() {
+                self.mobile_ui.virtual_cursor.end_rmb(false);
+            }
             if self.mobile_ui.virtual_cursor.lmb_touch.is_some() {
                 self.mobile_ui.virtual_cursor.end_lmb(now);
             }
-        }
-        if self.mobile_ui.virtual_cursor.lmb_touch.is_some() {
-            ctx.request_repaint();
+            if self.mobile_ui.virtual_cursor.fs_double_tap_drag {
+                self.mobile_ui.virtual_cursor.fs_double_tap_drag = false;
+                if self.mobile_ui.virtual_cursor.lmb_down {
+                    self.mobile_ui.virtual_cursor.lmb_down = false;
+                    self.mobile_ui.virtual_cursor.lmb_held_live = false;
+                    self.mobile_ui.virtual_cursor.lmb_released = true;
+                }
+            }
+            self.mobile_ui.virtual_cursor.fs_touches.clear();
+            self.mobile_ui.virtual_cursor.fs_two_finger_active = false;
+            self.mobile_ui.virtual_cursor.fs_two_finger_moved = false;
+            self.mobile_ui.virtual_cursor.fs_two_finger_last_center = None;
+            self.mobile_ui.virtual_cursor.fs_long_press_fired = false;
         }
         self.mobile_ui.virtual_cursor_pos = Pos2::new(
             cursor_pos.x.clamp(bounds.min.x, bounds.max.x),
             cursor_pos.y.clamp(bounds.min.y, bounds.max.y),
         );
 
-        // Paint crisp vector arrow cursor in Order::Debug (never blocks pointer events)
+        // Route virtual cursor hover / clicks / drags / 2-finger scroll onto egui
+        // UI widgets when the arrow tip is over any UI panel/button/menu (not the
+        // pill itself and not the bare 3D viewport), or forward 2-finger scroll to
+        // the 3D viewport camera.
         let tip = self.mobile_ui.virtual_cursor_pos;
+        let on_pill = self.mobile_ui.virtual_cursor.pill_rect.contains(tip);
+        let over_vp = self.mobile_ui.virtual_cursor.viewport_rect.contains(tip)
+            && match ctx.layer_id_at(tip) {
+                None => true,
+                Some(l) => Some(l) == self.mobile_ui.virtual_cursor.viewport_layer_id,
+            };
+        let over_ui = !on_pill && !over_vp;
+        let mods = ctx.input(|i| i.modifiers);
+        {
+            let vc = &mut self.mobile_ui.virtual_cursor;
+            if vc.fs_scroll_delta != Vec2::ZERO {
+                let sd = vc.fs_scroll_delta;
+                vc.fs_scroll_delta = Vec2::ZERO;
+                if over_ui {
+                    vc.pending_ui_events.push(egui::Event::PointerMoved(tip));
+                    vc.pending_ui_events.push(egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: sd,
+                        phase: egui::TouchPhase::Move,
+                        modifiers: mods,
+                    });
+                } else if over_vp {
+                    vc.viewport_scroll_delta += sd;
+                }
+            }
+            if over_ui || vc.ui_lmb_down {
+                if vc.lmb_pressed && vc.lmb_released {
+                    // Single-frame fast tap: split press and release across consecutive
+                    // frames so egui's click recognizer always observes both edges.
+                    vc.pending_ui_events.push(egui::Event::PointerMoved(tip));
+                    vc.pending_ui_events.push(egui::Event::PointerButton {
+                        pos: tip,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: mods,
+                    });
+                    vc.deferred_ui_events.push(egui::Event::PointerMoved(tip));
+                    vc.deferred_ui_events.push(egui::Event::PointerButton {
+                        pos: tip,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: mods,
+                    });
+                    vc.ui_lmb_down = false;
+                } else {
+                    if vc.lmb_pressed && over_ui {
+                        vc.pending_ui_events.push(egui::Event::PointerMoved(tip));
+                        vc.pending_ui_events.push(egui::Event::PointerButton {
+                            pos: tip,
+                            button: egui::PointerButton::Primary,
+                            pressed: true,
+                            modifiers: mods,
+                        });
+                        vc.ui_lmb_down = true;
+                    }
+                    if vc.moved {
+                        vc.pending_ui_events.push(egui::Event::PointerMoved(tip));
+                    }
+                    if vc.lmb_released && vc.ui_lmb_down {
+                        vc.pending_ui_events.push(egui::Event::PointerMoved(tip));
+                        vc.pending_ui_events.push(egui::Event::PointerButton {
+                            pos: tip,
+                            button: egui::PointerButton::Primary,
+                            pressed: false,
+                            modifiers: mods,
+                        });
+                        vc.ui_lmb_down = false;
+                    }
+                }
+                if vc.rmb_clicked && over_ui {
+                    vc.pending_ui_events.push(egui::Event::PointerMoved(tip));
+                    vc.pending_ui_events.push(egui::Event::PointerButton {
+                        pos: tip,
+                        button: egui::PointerButton::Secondary,
+                        pressed: true,
+                        modifiers: mods,
+                    });
+                    vc.deferred_ui_events.push(egui::Event::PointerMoved(tip));
+                    vc.deferred_ui_events.push(egui::Event::PointerButton {
+                        pos: tip,
+                        button: egui::PointerButton::Secondary,
+                        pressed: false,
+                        modifiers: mods,
+                    });
+                }
+            }
+            if vc.lmb_touch.is_some()
+                || vc.lmb_pressed
+                || vc.lmb_released
+                || vc.lmb_clicked
+                || vc.rmb_clicked
+                || vc.rmb_drag_delta != Vec2::ZERO
+                || vc.viewport_scroll_delta != Vec2::ZERO
+                || vc.moved
+                || vc.has_pending_ui_events()
+            {
+                ctx.request_repaint();
+            }
+        }
+
+        // Paint crisp vector arrow cursor in Order::Debug (never blocks pointer events)
         let lmb_down = self.mobile_ui.virtual_cursor.lmb_down;
         let lmb_latched = self.mobile_ui.virtual_cursor.lmb_latched;
+        let rmb_down = self.mobile_ui.virtual_cursor.rmb_down;
         egui::Area::new(egui::Id::new("mobile_virtual_cursor_arrow"))
             .order(egui::Order::Debug)
             .fixed_pos(bounds.min)
             .interactable(false)
             .show(ctx, |ui| {
                 let p = ui.painter();
-                if lmb_down {
-                    let ring_col = if lmb_latched { theme::select() } else { theme::accent() };
+                if lmb_down || rmb_down {
+                    let ring_col = if lmb_latched {
+                        theme::select()
+                    } else if rmb_down {
+                        Color32::from_rgb(255, 178, 72)
+                    } else {
+                        theme::accent()
+                    };
                     p.circle_filled(tip, 7.5, ring_col.gamma_multiply(0.28));
                     p.circle_stroke(tip, 7.5, Stroke::new(1.5, ring_col));
                 }
@@ -4934,6 +6162,43 @@ impl Editor {
                     Stroke::new(1.5, Color32::from_rgb(16, 18, 24)),
                 ));
             });
+    }
+
+    /// Renders the optional floating Virtual Keyboard in Mobile Studio.
+    pub fn mobile_virtual_keyboard_ui(
+        &mut self,
+        ctx: &egui::Context,
+        screen: Rect,
+        insets: [f32; 4],
+        portrait: bool,
+    ) {
+        if !self.mobile_ui.virtual_keyboard.enabled || self.mobile_ui.customize_mode {
+            self.mobile_ui.virtual_keyboard.panel_rect = Rect::NOTHING;
+            return;
+        }
+        let drawer_shift = if portrait { 0.0 } else { self.mobile_ui.drawer_slide() * 270.0 };
+        self.mobile_ui
+            .virtual_keyboard
+            .show_ui(ctx, screen, insets, portrait, drawer_shift, true);
+    }
+
+    /// Renders the optional floating Virtual Keyboard in Desktop/Tablet Studio.
+    pub fn desktop_virtual_keyboard_ui(&mut self, ctx: &egui::Context) {
+        if !self.mobile_ui.virtual_keyboard.enabled {
+            self.mobile_ui.virtual_keyboard.panel_rect = Rect::NOTHING;
+            return;
+        }
+        let screen = ctx.content_rect();
+        let portrait = screen.height() > screen.width();
+        let insets = if rustudio_core::rustudio_settings::touch_device() {
+            let zoom = ctx.zoom_factor().max(0.5);
+            crate::android_bridge::safe_insets_dp(ctx.pixels_per_point()).map(|v| v / zoom)
+        } else {
+            [0.0; 4]
+        };
+        self.mobile_ui
+            .virtual_keyboard
+            .show_ui(ctx, screen, insets, portrait, 0.0, false);
     }
 
     fn mobile_hud_eye_toggle(&mut self, ctx: &egui::Context, screen: Rect, insets: [f32; 4], portrait: bool) {
@@ -5040,22 +6305,381 @@ impl Editor {
             });
     }
 
-    fn mobile_play_top_pill(&mut self, ctx: &egui::Context, screen: Rect, insets: [f32; 4]) {
+    fn draw_live_play_pill_controls(
+        &self,
+        ui: &mut egui::Ui,
+        portrait: bool,
+        scale: f32,
+        show_play_drawers: bool,
+        picker_id: &str,
+    ) -> LivePlayPillActions {
+        let mut actions = LivePlayPillActions::default();
+        let mode = self.game.play.as_ref().map(|p| p.mode);
+        let s = scale.clamp(0.85, 1.25);
+        let stop_w = (if portrait { 54.0 } else { 62.0 }) * s;
+        let btn_h = (if portrait { 26.0 } else { 28.0 }) * s;
+        let icon_btn_w = btn_h + 4.0;
+        let stop_fs = (if portrait { 11.5 } else { 12.5 }) * s;
+        let sub_fs = (if portrait { 10.5 } else { 11.5 }) * s;
+        let stop_btn = egui::Button::new(
+            RichText::new("■ Stop").size(stop_fs).color(theme::text_on(theme::error())).strong(),
+        )
+        .fill(theme::error())
+        .corner_radius(12.0);
+        if ui.add_sized([stop_w, btn_h], stop_btn).clicked() && mode.is_some() {
+            actions.stop = true;
+        }
+        if let Some((side, multi_client, multi_window, client_count, viewed_client, focused_client, client_names, client_open, client_hq, server_hq)) = self
+            .game
+            .play
+            .as_ref()
+            .filter(|p| p.mode == rustudio_engine::runtime::RunMode::Play)
+            .map(|p| {
+                (
+                    p.showing,
+                    p.multi_client,
+                    p.multi_window,
+                    p.client_count,
+                    p.viewed_client,
+                    p.focused_client,
+                    p.client_names.clone(),
+                    p.client_windows.iter().map(|w| w.open).collect::<Vec<_>>(),
+                    p.client_windows.iter().map(|w| w.full_quality).collect::<Vec<_>>(),
+                    p.server_full_quality,
+                )
+            })
+        {
+            use rustudio_engine::runtime::Side;
+            if multi_window || multi_client || client_count > 1 {
+                let label = if multi_window {
+                    match focused_client {
+                        Some(idx) => client_names
+                            .get(idx)
+                            .cloned()
+                            .unwrap_or_else(|| format!("P{}", idx + 1)),
+                        None => format!("Srv ({client_count})"),
+                    }
+                } else if side == Side::Server {
+                    format!("Srv ({client_count})")
+                } else {
+                    client_names
+                        .get(viewed_client)
+                        .cloned()
+                        .unwrap_or_else(|| format!("P{}", viewed_client + 1))
+                };
+                let cur_default_hq = self.ui.play_clients_default_hq;
+                egui::ComboBox::from_id_salt(picker_id)
+                    .width(if portrait { 74.0 } else { 88.0 })
+                    .selected_text(RichText::new(label).size(sub_fs).color(Color32::WHITE))
+                    .show_ui(ui, |ui| {
+                        ui.set_min_width(176.0);
+                        let srv_active = if multi_window {
+                            focused_client.is_none()
+                        } else {
+                            side == Side::Server
+                        };
+                        ui.horizontal(|ui| {
+                            if ui.selectable_label(srv_active, "Server").clicked() {
+                                actions.focus_server = true;
+                            }
+                            if multi_window {
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let hq_btn = egui::Button::new(
+                                        RichText::new("HQ").size(10.0).color(if server_hq {
+                                            Color32::WHITE
+                                        } else {
+                                            theme::text_dim()
+                                        }),
+                                    )
+                                    .fill(if server_hq { theme::accent() } else { theme::panel_alt() })
+                                    .corner_radius(3.0);
+                                    if ui.add(hq_btn).clicked() {
+                                        actions.toggle_server_hq = true;
+                                    }
+                                });
+                            }
+                        });
+                        if client_count > 0 {
+                            ui.separator();
+                        }
+                        for idx in 0..client_count {
+                            let cname = client_names
+                                .get(idx)
+                                .cloned()
+                                .unwrap_or_else(|| format!("Player{}", idx + 1));
+                            let is_open = !multi_window || client_open.get(idx).copied().unwrap_or(false);
+                            let is_hq = client_hq.get(idx).copied().unwrap_or(false);
+                            let is_active = if multi_window {
+                                focused_client == Some(idx)
+                            } else {
+                                side == Side::Client && viewed_client == idx
+                            };
+                            let text = if is_open {
+                                cname.clone()
+                            } else {
+                                format!("{cname} (hidden)")
+                            };
+                            ui.horizontal(|ui| {
+                                if ui.selectable_label(is_active, text).clicked() {
+                                    actions.focus_client = Some(idx);
+                                }
+                                if multi_client || multi_window {
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if multi_client
+                                            && ui
+                                                .small_button(RichText::new("×").color(theme::error()))
+                                                .clicked()
+                                        {
+                                            actions.disconnect_client = Some(idx);
+                                        }
+                                        if multi_window {
+                                            let hq_btn = egui::Button::new(
+                                                RichText::new("HQ").size(10.0).color(if is_hq {
+                                                    Color32::WHITE
+                                                } else {
+                                                    theme::text_dim()
+                                                }),
+                                            )
+                                            .fill(if is_hq { theme::accent() } else { theme::panel_alt() })
+                                            .corner_radius(3.0);
+                                            if ui.add(hq_btn).clicked() {
+                                                actions.toggle_client_hq = Some(idx);
+                                            }
+                                        }
+                                    });
+                                }
+                            });
+                        }
+                        if multi_client {
+                            ui.separator();
+                            if ui
+                                .add_enabled(client_count < 8, egui::Button::new("+ Add Client").frame(false))
+                                .clicked()
+                            {
+                                actions.add_client = true;
+                            }
+                        }
+                        if multi_window {
+                            ui.separator();
+                            let mut hq_def = cur_default_hq;
+                            if ui.checkbox(&mut hq_def, "Default to HQ").changed() {
+                                actions.toggle_default_hq = Some(hq_def);
+                            }
+                        }
+                    });
+            } else {
+                let is_srv = side == Side::Server;
+                let (r, resp) = ui.allocate_exact_size(Vec2::new(icon_btn_w, btn_h), Sense::click());
+                let fill = if is_srv {
+                    theme::success()
+                } else if resp.hovered() {
+                    glass_ink(32)
+                } else {
+                    glass_ink(22)
+                };
+                ui.painter().rect_filled(r, 12.0, fill);
+                let icon_r = Rect::from_center_size(r.center(), Vec2::splat((if portrait { 15.0 } else { 16.0 }) * s));
+                rustudio_engine::ti::paint(
+                    ui.painter(),
+                    icon_r,
+                    if is_srv { "server" } else { "user" },
+                    if is_srv { theme::text_on(fill) } else { Color32::WHITE },
+                );
+                let tip = if is_srv {
+                    "Server view (tap to switch to Client)"
+                } else {
+                    "Client view (tap to switch to Server)"
+                };
+                let resp = if ui.input(|i| i.has_touch_screen()) {
+                    resp
+                } else {
+                    resp.on_hover_text(tip)
+                };
+                if resp.clicked() {
+                    actions.switch_side = Some(if is_srv { Side::Client } else { Side::Server });
+                }
+            }
+        }
+        if show_play_drawers {
+            // Output drawer toggle button right next to Client/Server.
+            {
+                let out_open = self.mobile_ui.play_output_open;
+                let (r, resp) = ui.allocate_exact_size(Vec2::new(icon_btn_w, btn_h), Sense::click());
+                let fill = if out_open {
+                    theme::accent()
+                } else if resp.hovered() {
+                    glass_ink(32)
+                } else {
+                    glass_ink(22)
+                };
+                ui.painter().rect_filled(r, 12.0, fill);
+                let icon_r = Rect::from_center_size(r.center(), Vec2::splat((if portrait { 15.0 } else { 16.0 }) * s));
+                rustudio_engine::ti::paint(
+                    ui.painter(),
+                    icon_r,
+                    "terminal",
+                    if out_open { theme::text_on(fill) } else { theme::text() },
+                );
+                let resp = if ui.input(|i| i.has_touch_screen()) {
+                    resp
+                } else {
+                    resp.on_hover_text(if out_open { "Hide Output" } else { "Show Output" })
+                };
+                if resp.clicked() {
+                    actions.toggle_output = true;
+                }
+            }
+            // Live Editor UI toggle button (Explorer / Properties / Output / Scripts / AI).
+            {
+                let ed_open = self.mobile_ui.play_editor_ui_open;
+                let (r, resp) = ui.allocate_exact_size(Vec2::new(icon_btn_w, btn_h), Sense::click());
+                let fill = if ed_open {
+                    theme::accent()
+                } else if resp.hovered() {
+                    glass_ink(32)
+                } else {
+                    glass_ink(22)
+                };
+                ui.painter().rect_filled(r, 12.0, fill);
+                let icon_r = Rect::from_center_size(r.center(), Vec2::splat((if portrait { 15.0 } else { 16.0 }) * s));
+                rustudio_engine::ti::paint(
+                    ui.painter(),
+                    icon_r,
+                    "layout-sidebar-right",
+                    if ed_open { Color32::WHITE } else { theme::text() },
+                );
+                let resp = if ui.input(|i| i.has_touch_screen()) {
+                    resp
+                } else {
+                    resp.on_hover_text(if ed_open { "Hide Editor UI" } else { "Show Editor UI" })
+                };
+                if resp.clicked() {
+                    actions.toggle_editor_ui = true;
+                }
+            }
+        }
+        actions
+    }
+
+    fn apply_live_play_pill_actions(&mut self, actions: LivePlayPillActions) {
+        use rustudio_engine::runtime::Side;
+        if actions.stop {
+            android_bridge::haptic(HapticKind::Double);
+            self.mobile_ui.play_output_open = false;
+            self.mobile_ui.play_editor_ui_open = false;
+            self.close_mobile_transient_popups();
+            self.stop_play();
+            return;
+        }
+        let multi_window = self.game.is_multi_window();
+        if let Some(target_side) = actions.switch_side {
+            android_bridge::haptic(HapticKind::Tick);
+            if target_side == Side::Client {
+                self.close_mobile_transient_popups();
+            }
+            self.show_play_side(target_side);
+        }
+        if actions.focus_server {
+            android_bridge::haptic(HapticKind::Tick);
+            if multi_window {
+                if let Some(p) = self.game.play.as_mut() {
+                    p.focused_client = None;
+                    p.inspected_client = None;
+                }
+            } else {
+                self.show_play_side(Side::Server);
+            }
+        } else if let Some(idx) = actions.focus_client {
+            android_bridge::haptic(HapticKind::Tick);
+            self.close_mobile_transient_popups();
+            if multi_window {
+                if let Some(p) = self.game.play.as_mut() {
+                    if let Some(w) = p.client_windows.get_mut(idx) {
+                        w.open = true;
+                        w.focus_requested = true;
+                    }
+                    p.focused_client = Some(idx);
+                }
+            } else {
+                self.show_play_client(idx);
+            }
+        }
+        if actions.toggle_server_hq {
+            android_bridge::haptic(HapticKind::Tick);
+            if let Some(p) = self.game.play.as_mut() {
+                p.server_full_quality = !p.server_full_quality;
+            }
+        }
+        if let Some(idx) = actions.toggle_client_hq {
+            android_bridge::haptic(HapticKind::Tick);
+            if let Some(w) = self
+                .game
+                .play
+                .as_mut()
+                .and_then(|p| p.client_windows.get_mut(idx))
+            {
+                w.full_quality = !w.full_quality;
+            }
+        }
+        if let Some(hq_def) = actions.toggle_default_hq {
+            android_bridge::haptic(HapticKind::Tick);
+            self.ui.play_clients_default_hq = hq_def;
+            self.ui.layout_dirty = true;
+            if let Some(p) = self.game.play.as_mut() {
+                p.default_full_quality = hq_def;
+            }
+        }
+        if let Some(idx) = actions.disconnect_client {
+            android_bridge::haptic(HapticKind::Tick);
+            self.remove_play_client(idx);
+        }
+        if actions.add_client {
+            android_bridge::haptic(HapticKind::Tick);
+            if let Some(new_idx) = self.add_play_client() {
+                if let Some(w) = self
+                    .game
+                    .play
+                    .as_mut()
+                    .and_then(|p| p.client_windows.get_mut(new_idx))
+                {
+                    w.open = true;
+                    w.focus_requested = true;
+                }
+            }
+        }
+        if actions.toggle_output {
+            android_bridge::haptic(HapticKind::Tick);
+            self.mobile_ui.play_output_open = !self.mobile_ui.play_output_open;
+            if !self.mobile_ui.play_output_open {
+                android_bridge::hide_keyboard_now();
+            }
+        }
+        if actions.toggle_editor_ui {
+            android_bridge::haptic(HapticKind::Tick);
+            self.mobile_ui.play_editor_ui_open = !self.mobile_ui.play_editor_ui_open;
+            if self.mobile_ui.play_editor_ui_open && self.mobile_ui.open_drawer.is_none() {
+                self.mobile_ui.open_drawer = Some(MobileDrawer::Explorer);
+            } else if !self.mobile_ui.play_editor_ui_open {
+                self.mobile_ui.open_drawer = None;
+                android_bridge::hide_keyboard_now();
+            }
+        }
+    }
+
+    fn mobile_play_top_pill(
+        &mut self,
+        ctx: &egui::Context,
+        screen: Rect,
+        insets: [f32; 4],
+        show_play_drawers: bool,
+    ) {
         let portrait = screen.height() > screen.width();
         // Align on the same row as Roblox's top-left TopBarApp/Unibar (which sits
         // at safe_top + 12px, 44px tall) while staying clear of the top safe area
         // (Dynamic Island / status bar) in both portrait and landscape.
         let top_y = screen.min.y + insets[1] + if portrait { 12.0 } else { 10.0 };
         let right_pad = insets[2].max(if portrait { 8.0 } else { 16.0 });
-        let mode = self.game.play.as_ref().map(|p| p.mode);
-        // Default top-right in the topbar row so it stays completely clear of
-        // Roblox's top-left Chrome Unibar AND never overlaps SettingsHub's tabs.
-        // Users can also drag the FPS side to move the whole pill anywhere inside
-        // the safe screen bounds.
-        let stop_w = if portrait { 54.0 } else { 62.0 };
         let btn_h = if portrait { 26.0 } else { 28.0 };
-        let icon_btn_w = btn_h + 4.0;
-        let stop_fs = if portrait { 11.5 } else { 12.5 };
         let sub_fs = if portrait { 10.5 } else { 11.5 };
         let est = if self.mobile_ui.play_pill_size.x > 1.0 && self.mobile_ui.play_pill_size.y > 1.0 {
             self.mobile_ui.play_pill_size
@@ -5071,6 +6695,8 @@ impl Editor {
             Some(p) => Pos2::new(p.x.clamp(min_x, max_x), p.y.clamp(min_y, max_y)),
             None => default_pos,
         };
+        let mut live_actions = LivePlayPillActions::default();
+        let mut dragged_delta: Option<Vec2> = None;
         let area_resp = egui::Area::new(egui::Id::new("mobile_play_top_pill"))
             .order(egui::Order::Middle)
             .sense(Sense::click_and_drag())
@@ -5080,330 +6706,13 @@ impl Editor {
                 glass_frame(Margin::symmetric(if portrait { 6 } else { 8 }, 4), 18, 0.88).show(ui, |ui| {
                     ui.horizontal_centered(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(if portrait { 5.0 } else { 6.0 }, 0.0);
-                        let stop_btn = egui::Button::new(
-                            RichText::new("■ Stop").size(stop_fs).color(theme::text_on(theme::error())).strong(),
-                        )
-                        .fill(theme::error())
-                        .corner_radius(12.0);
-                        if ui.add_sized([stop_w, btn_h], stop_btn).clicked() && mode.is_some() {
-                            android_bridge::haptic(HapticKind::Double);
-                            self.mobile_ui.play_output_open = false;
-                            self.mobile_ui.play_editor_ui_open = false;
-                            self.stop_play();
-                        }
-                        if let Some((side, multi_client, multi_window, client_count, viewed_client, focused_client, client_names, client_open, client_hq, server_hq)) = self
-                            .game
-                            .play
-                            .as_ref()
-                            .filter(|p| p.mode == rustudio_engine::runtime::RunMode::Play)
-                            .map(|p| {
-                                (
-                                    p.showing,
-                                    p.multi_client,
-                                    p.multi_window,
-                                    p.client_count,
-                                    p.viewed_client,
-                                    p.focused_client,
-                                    p.client_names.clone(),
-                                    p.client_windows.iter().map(|w| w.open).collect::<Vec<_>>(),
-                                    p.client_windows.iter().map(|w| w.full_quality).collect::<Vec<_>>(),
-                                    p.server_full_quality,
-                                )
-                            })
-                        {
-                            use rustudio_engine::runtime::Side;
-                            if multi_window || multi_client || client_count > 1 {
-                                let label = if multi_window {
-                                    match focused_client {
-                                        Some(idx) => client_names
-                                            .get(idx)
-                                            .cloned()
-                                            .unwrap_or_else(|| format!("P{}", idx + 1)),
-                                        None => format!("Srv ({client_count})"),
-                                    }
-                                } else if side == Side::Server {
-                                    format!("Srv ({client_count})")
-                                } else {
-                                    client_names
-                                        .get(viewed_client)
-                                        .cloned()
-                                        .unwrap_or_else(|| format!("P{}", viewed_client + 1))
-                                };
-                                let mut focus_server = false;
-                                let mut focus_client: Option<usize> = None;
-                                let mut disconnect_client: Option<usize> = None;
-                                let mut toggle_server_hq = false;
-                                let mut toggle_client_hq: Option<usize> = None;
-                                let mut toggle_default_hq: Option<bool> = None;
-                                let mut add_client = false;
-                                let cur_default_hq = self.ui.play_clients_default_hq;
-                                egui::ComboBox::from_id_salt("mobile_play_clients_picker")
-                                    .width(if portrait { 74.0 } else { 88.0 })
-                                    .selected_text(RichText::new(label).size(sub_fs).color(Color32::WHITE))
-                                    .show_ui(ui, |ui| {
-                                        ui.set_min_width(176.0);
-                                        let srv_active = if multi_window {
-                                            focused_client.is_none()
-                                        } else {
-                                            side == Side::Server
-                                        };
-                                        ui.horizontal(|ui| {
-                                            if ui.selectable_label(srv_active, "Server").clicked() {
-                                                focus_server = true;
-                                            }
-                                            if multi_window {
-                                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                    let hq_btn = egui::Button::new(
-                                                        RichText::new("HQ").size(10.0).color(if server_hq {
-                                                            Color32::WHITE
-                                                        } else {
-                                                            theme::text_dim()
-                                                        }),
-                                                    )
-                                                    .fill(if server_hq { theme::accent() } else { theme::panel_alt() })
-                                                    .corner_radius(3.0);
-                                                    if ui.add(hq_btn).clicked() {
-                                                        toggle_server_hq = true;
-                                                    }
-                                                });
-                                            }
-                                        });
-                                        if client_count > 0 {
-                                            ui.separator();
-                                        }
-                                        for idx in 0..client_count {
-                                            let cname = client_names
-                                                .get(idx)
-                                                .cloned()
-                                                .unwrap_or_else(|| format!("Player{}", idx + 1));
-                                            let is_open = !multi_window || client_open.get(idx).copied().unwrap_or(false);
-                                            let is_hq = client_hq.get(idx).copied().unwrap_or(false);
-                                            let is_active = if multi_window {
-                                                focused_client == Some(idx)
-                                            } else {
-                                                side == Side::Client && viewed_client == idx
-                                            };
-                                            let text = if is_open {
-                                                cname.clone()
-                                            } else {
-                                                format!("{cname} (hidden)")
-                                            };
-                                            ui.horizontal(|ui| {
-                                                if ui.selectable_label(is_active, text).clicked() {
-                                                    focus_client = Some(idx);
-                                                }
-                                                if multi_client || multi_window {
-                                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                        if multi_client
-                                                            && ui
-                                                                .small_button(RichText::new("×").color(theme::error()))
-                                                                .clicked()
-                                                        {
-                                                            disconnect_client = Some(idx);
-                                                        }
-                                                        if multi_window {
-                                                            let hq_btn = egui::Button::new(
-                                                                RichText::new("HQ").size(10.0).color(if is_hq {
-                                                                    Color32::WHITE
-                                                                } else {
-                                                                    theme::text_dim()
-                                                                }),
-                                                            )
-                                                            .fill(if is_hq { theme::accent() } else { theme::panel_alt() })
-                                                            .corner_radius(3.0);
-                                                            if ui.add(hq_btn).clicked() {
-                                                                toggle_client_hq = Some(idx);
-                                                            }
-                                                        }
-                                                    });
-                                                }
-                                            });
-                                        }
-                                        if multi_client {
-                                            ui.separator();
-                                            if ui
-                                                .add_enabled(client_count < 8, egui::Button::new("+ Add Client").frame(false))
-                                                .clicked()
-                                            {
-                                                add_client = true;
-                                            }
-                                        }
-                                        if multi_window {
-                                            ui.separator();
-                                            let mut hq_def = cur_default_hq;
-                                            if ui.checkbox(&mut hq_def, "Default to HQ").changed() {
-                                                toggle_default_hq = Some(hq_def);
-                                            }
-                                        }
-                                    });
-                                if focus_server {
-                                    android_bridge::haptic(HapticKind::Tick);
-                                    if multi_window {
-                                        if let Some(p) = self.game.play.as_mut() {
-                                            p.focused_client = None;
-                                            p.inspected_client = None;
-                                        }
-                                    } else {
-                                        self.show_play_side(Side::Server);
-                                    }
-                                } else if let Some(idx) = focus_client {
-                                    android_bridge::haptic(HapticKind::Tick);
-                                    if multi_window {
-                                        if let Some(p) = self.game.play.as_mut() {
-                                            if let Some(w) = p.client_windows.get_mut(idx) {
-                                                w.open = true;
-                                                w.focus_requested = true;
-                                            }
-                                            p.focused_client = Some(idx);
-                                        }
-                                    } else {
-                                        self.show_play_client(idx);
-                                    }
-                                }
-                                if toggle_server_hq {
-                                    android_bridge::haptic(HapticKind::Tick);
-                                    if let Some(p) = self.game.play.as_mut() {
-                                        p.server_full_quality = !p.server_full_quality;
-                                    }
-                                }
-                                if let Some(idx) = toggle_client_hq {
-                                    android_bridge::haptic(HapticKind::Tick);
-                                    if let Some(w) = self
-                                        .game
-                                        .play
-                                        .as_mut()
-                                        .and_then(|p| p.client_windows.get_mut(idx))
-                                    {
-                                        w.full_quality = !w.full_quality;
-                                    }
-                                }
-                                if let Some(hq_def) = toggle_default_hq {
-                                    android_bridge::haptic(HapticKind::Tick);
-                                    self.ui.play_clients_default_hq = hq_def;
-                                    self.ui.layout_dirty = true;
-                                    if let Some(p) = self.game.play.as_mut() {
-                                        p.default_full_quality = hq_def;
-                                    }
-                                }
-                                if let Some(idx) = disconnect_client {
-                                    android_bridge::haptic(HapticKind::Tick);
-                                    self.remove_play_client(idx);
-                                }
-                                if add_client {
-                                    android_bridge::haptic(HapticKind::Tick);
-                                    if let Some(new_idx) = self.add_play_client() {
-                                        if let Some(w) = self
-                                            .game
-                                            .play
-                                            .as_mut()
-                                            .and_then(|p| p.client_windows.get_mut(new_idx))
-                                        {
-                                            w.open = true;
-                                            w.focus_requested = true;
-                                        }
-                                    }
-                                }
-                            } else {
-                                let is_srv = side == Side::Server;
-                                let (r, resp) = ui.allocate_exact_size(Vec2::new(icon_btn_w, btn_h), Sense::click());
-                                let fill = if is_srv {
-                                    theme::success()
-                                } else if resp.hovered() {
-                                    glass_ink(32)
-                                } else {
-                                    glass_ink(22)
-                                };
-                                ui.painter().rect_filled(r, 12.0, fill);
-                                let icon_r = Rect::from_center_size(r.center(), Vec2::splat(if portrait { 15.0 } else { 16.0 }));
-                                rustudio_engine::ti::paint(
-                                    ui.painter(),
-                                    icon_r,
-                                    if is_srv { "server" } else { "user" },
-                                    if is_srv { theme::text_on(fill) } else { Color32::WHITE },
-                                );
-                                let tip = if is_srv {
-                                    "Server view (tap to switch to Client)"
-                                } else {
-                                    "Client view (tap to switch to Server)"
-                                };
-                                let resp = if ui.input(|i| i.has_touch_screen()) {
-                                    resp
-                                } else {
-                                    resp.on_hover_text(tip)
-                                };
-                                if resp.clicked() {
-                                    android_bridge::haptic(HapticKind::Tick);
-                                    self.show_play_side(if is_srv { Side::Client } else { Side::Server });
-                                }
-                            }
-                        }
-                        // Output drawer toggle button right next to Client/Server.
-                        {
-                            let out_open = self.mobile_ui.play_output_open;
-                            let (r, resp) = ui.allocate_exact_size(Vec2::new(icon_btn_w, btn_h), Sense::click());
-                            let fill = if out_open {
-                                theme::accent()
-                            } else if resp.hovered() {
-                                glass_ink(32)
-                            } else {
-                                glass_ink(22)
-                            };
-                            ui.painter().rect_filled(r, 12.0, fill);
-                            let icon_r = Rect::from_center_size(r.center(), Vec2::splat(if portrait { 15.0 } else { 16.0 }));
-                            rustudio_engine::ti::paint(
-                                ui.painter(),
-                                icon_r,
-                                "terminal",
-                                if out_open { theme::text_on(fill) } else { theme::text() },
-                            );
-                            let resp = if ui.input(|i| i.has_touch_screen()) {
-                                resp
-                            } else {
-                                resp.on_hover_text(if out_open { "Hide Output" } else { "Show Output" })
-                            };
-                            if resp.clicked() {
-                                android_bridge::haptic(HapticKind::Tick);
-                                self.mobile_ui.play_output_open = !out_open;
-                                if !self.mobile_ui.play_output_open {
-                                    android_bridge::hide_keyboard_now();
-                                }
-                            }
-                        }
-                        // Live Editor UI toggle button (Explorer / Properties / Output / Scripts / AI).
-                        {
-                            let ed_open = self.mobile_ui.play_editor_ui_open;
-                            let (r, resp) = ui.allocate_exact_size(Vec2::new(icon_btn_w, btn_h), Sense::click());
-                            let fill = if ed_open {
-                                theme::accent()
-                            } else if resp.hovered() {
-                                glass_ink(32)
-                            } else {
-                                glass_ink(22)
-                            };
-                            ui.painter().rect_filled(r, 12.0, fill);
-                            let icon_r = Rect::from_center_size(r.center(), Vec2::splat(if portrait { 15.0 } else { 16.0 }));
-                            rustudio_engine::ti::paint(
-                                ui.painter(),
-                                icon_r,
-                                "layout-sidebar-right",
-                                if ed_open { Color32::WHITE } else { theme::text() },
-                            );
-                            let resp = if ui.input(|i| i.has_touch_screen()) {
-                                resp
-                            } else {
-                                resp.on_hover_text(if ed_open { "Hide Editor UI" } else { "Show Editor UI" })
-                            };
-                            if resp.clicked() {
-                                android_bridge::haptic(HapticKind::Tick);
-                                self.mobile_ui.play_editor_ui_open = !ed_open;
-                                if self.mobile_ui.play_editor_ui_open && self.mobile_ui.open_drawer.is_none() {
-                                    self.mobile_ui.open_drawer = Some(MobileDrawer::Explorer);
-                                } else if !self.mobile_ui.play_editor_ui_open {
-                                    self.mobile_ui.open_drawer = None;
-                                    android_bridge::hide_keyboard_now();
-                                }
-                            }
-                        }
+                        live_actions = self.draw_live_play_pill_controls(
+                            ui,
+                            portrait,
+                            1.0,
+                            show_play_drawers,
+                            "mobile_play_clients_picker",
+                        );
                         // Draggable FPS handle: drag here to reposition the Stop/FPS pill anywhere.
                         let fps_w = if portrait { 52.0 } else { 58.0 };
                         let (fr, fps_resp) = ui.allocate_exact_size(Vec2::new(fps_w, btn_h), Sense::drag());
@@ -5430,17 +6739,21 @@ impl Editor {
                             android_bridge::haptic(HapticKind::Tick);
                         }
                         if fps_resp.dragged() {
-                            let next = pill_pos + fps_resp.drag_delta();
-                            self.mobile_ui.play_pill_pos = Some(Pos2::new(
-                                next.x.clamp(min_x, max_x),
-                                next.y.clamp(min_y, max_y),
-                            ));
-                            ctx.request_repaint();
+                            dragged_delta = Some(fps_resp.drag_delta());
                         }
                     });
                 });
             });
         self.mobile_ui.play_pill_size = area_resp.response.rect.size();
+        if let Some(delta) = dragged_delta {
+            let next = pill_pos + delta;
+            self.mobile_ui.play_pill_pos = Some(Pos2::new(
+                next.x.clamp(min_x, max_x),
+                next.y.clamp(min_y, max_y),
+            ));
+            ctx.request_repaint();
+        }
+        self.apply_live_play_pill_actions(live_actions);
     }
 
     /// Compact live Panels Dock strip shown during Mobile Playtest when the user
@@ -5479,7 +6792,7 @@ impl Editor {
             .constrain(true)
             .show(ctx, |ui| {
                 glass_frame(Margin::same(6), 14, 0.88).show(ui, |ui| {
-                    let mut draw_items = |ui: &mut egui::Ui| {
+                    let draw_items = |ui: &mut egui::Ui| {
                         ui.spacing_mut().item_spacing = Vec2::splat(gap);
                         for (drawer, icon, tip) in drawers {
                             let active = self.mobile_ui.open_drawer == Some(drawer);
@@ -5696,12 +7009,12 @@ impl Editor {
         let mut left_max_x = 0.0f32;
         let mut right_min_x = f32::MAX;
         let mut row1_cy: Option<f32> = None;
-        for id in ["play_pill", "top_left", "top_right", "tools", "tools_dots"] {
+        for id in ["play_pill", "top_left", "top_right", "tools"] {
             if let Some(r) = self.mobile_ui.widget_rects.get(id) {
                 if r.is_positive() && r.min.y < top_band_limit && r.max.y < top_band_limit {
                     hud_bottom = hud_bottom.max(r.max.y);
                     if !portrait && r.min.y < row1_limit {
-                        if matches!(id, "top_left" | "tools" | "tools_dots") {
+                        if matches!(id, "top_left" | "tools") {
                             left_max_x = left_max_x.max(r.max.x);
                         } else {
                             right_min_x = right_min_x.min(r.min.x);
@@ -5879,7 +7192,7 @@ impl Editor {
                     right = right.min(sheet.min.x - 4.0);
                 } else {
                     let slide = self.mobile_ui.drawer_slide();
-                    let drawer_w = (full.width() * 0.38).clamp(250.0, 360.0) * slide;
+                    let drawer_w = self.mobile_ui.landscape_drawer_width(full.width()) * slide;
                     right = (full.max.x - insets[2].max(4.0) - drawer_w - 60.0).max(left + 160.0);
                 }
             }
@@ -6307,12 +7620,11 @@ impl Editor {
             }
             MobileAction::GridSnap => {
                 android_bridge::haptic(HapticKind::Tick);
-                self.game.snap_move = !self.game.snap_move;
-                self.game.snap_rotate = self.game.snap_move;
+                self.part_snap = !self.part_snap;
                 self.ui.layout_dirty = true;
                 self.show_mobile_toast(
                     "magnet",
-                    if self.game.snap_move { "Grid Snap On" } else { "Grid Snap Off" },
+                    if self.part_snap { "Snap to Parts On" } else { "Snap to Parts Off" },
                     ActionToastTone::Neutral,
                 );
             }
@@ -6330,6 +7642,92 @@ impl Editor {
                     format!("Snap: {} stud{}", self.game.move_inc, if (self.game.move_inc - 1.0).abs() < 0.01 { "" } else { "s" }),
                     ActionToastTone::Neutral,
                 );
+            }
+            MobileAction::MoveIncrement
+            | MobileAction::RotateIncrement
+            | MobileAction::PartMaterial
+            | MobileAction::InsertPart => {
+                android_bridge::haptic(HapticKind::Tick);
+                let kind = match action {
+                    MobileAction::MoveIncrement => ToolSettingsPopover::MoveInc,
+                    MobileAction::RotateIncrement => ToolSettingsPopover::RotInc,
+                    MobileAction::PartMaterial => ToolSettingsPopover::Material,
+                    _ => ToolSettingsPopover::InsertPart,
+                };
+                self.props.ribbon_brick = None;
+                if self.mobile_ui.tool_settings_popover.is_some_and(|(k, _)| k == kind) {
+                    self.mobile_ui.tool_settings_popover = None;
+                } else if kind == ToolSettingsPopover::Material && !self.has_selected_parts() {
+                    self.show_mobile_toast("texture", "Select a part first", ActionToastTone::Warning);
+                } else {
+                    let screen = ctx.content_rect();
+                    let anchor = ctx
+                        .pointer_interact_pos()
+                        .map(|p| Pos2::new((p.x - 40.0).max(screen.min.x + 8.0), p.y + 18.0))
+                        .unwrap_or_else(|| Pos2::new(screen.center().x - 100.0, screen.min.y + 64.0));
+                    self.mobile_ui.tool_settings_popover = Some((kind, anchor));
+                    self.mobile_ui.menu_open = false;
+                    self.mobile_ui.insert_open = false;
+                    self.mobile_ui.open_dropdown = None;
+                }
+            }
+            MobileAction::PartColor => {
+                android_bridge::haptic(HapticKind::Tick);
+                self.mobile_ui.tool_settings_popover = None;
+                if !self.has_selected_parts() {
+                    self.show_mobile_toast("palette", "Select a part first", ActionToastTone::Warning);
+                } else if self.props.ribbon_brick.is_some() {
+                    self.props.ribbon_brick = None;
+                } else {
+                    let screen = ctx.content_rect();
+                    let anchor = ctx
+                        .pointer_interact_pos()
+                        .map(|p| Pos2::new((p.x - 40.0).max(screen.min.x + 8.0), p.y + 18.0))
+                        .unwrap_or_else(|| Pos2::new(screen.center().x - 100.0, screen.min.y + 64.0));
+                    self.props.ribbon_brick = Some(crate::color_editors::BrickPopup {
+                        prop: "BrickColor".into(),
+                        origin: anchor,
+                        opened_frame: self.game.frame_no,
+                        hovered: None,
+                    });
+                }
+            }
+            MobileAction::Collisions => {
+                android_bridge::haptic(HapticKind::Tick);
+                self.collisions = !self.collisions;
+                self.show_mobile_toast(
+                    "shield",
+                    if self.collisions { "Collisions On" } else { "Collisions Off" },
+                    ActionToastTone::Neutral,
+                );
+            }
+            MobileAction::JoinSurfaces => {
+                android_bridge::haptic(HapticKind::Tick);
+                self.join_surfaces = !self.join_surfaces;
+                self.show_mobile_toast(
+                    "link",
+                    if self.join_surfaces { "Join Surfaces On" } else { "Join Surfaces Off" },
+                    ActionToastTone::Neutral,
+                );
+            }
+            MobileAction::Copy => {
+                android_bridge::haptic(HapticKind::Tick);
+                self.ui_action(ctx, "copy");
+                self.show_mobile_toast("copy", "Copied", ActionToastTone::Neutral);
+            }
+            MobileAction::Paste => {
+                android_bridge::haptic(HapticKind::Tick);
+                self.ui_action(ctx, "paste");
+                self.show_mobile_toast("clipboard", "Pasted", ActionToastTone::Neutral);
+            }
+            MobileAction::PasteInto => {
+                android_bridge::haptic(HapticKind::Tick);
+                self.ui_action(ctx, "paste_into");
+                self.show_mobile_toast("clipboard-plus", "Pasted Into", ActionToastTone::Neutral);
+            }
+            MobileAction::AvatarSettings => {
+                android_bridge::haptic(HapticKind::Tick);
+                self.ui_action(ctx, "avatar_settings");
             }
             MobileAction::LocalSpace => {
                 android_bridge::haptic(HapticKind::Tick);
@@ -6391,7 +7789,11 @@ impl Editor {
             }
             MobileAction::Group => {
                 android_bridge::haptic(HapticKind::Click);
-                self.ui_action(ctx, "group");
+                if self.selection_should_ungroup() {
+                    self.ui_action(ctx, "ungroup");
+                } else {
+                    self.ui_action(ctx, "group");
+                }
             }
             MobileAction::Ungroup => {
                 android_bridge::haptic(HapticKind::Click);
@@ -6546,7 +7948,25 @@ impl Editor {
             MobileAction::ToolTransform => self.tool == Tool::Transform && !self.mobile_ui.box_select_mode,
             MobileAction::BoxSelect => self.mobile_ui.box_select_mode,
             MobileAction::MultiSelectAdd => self.mobile_ui.multi_select_add,
-            MobileAction::GridSnap => self.game.snap_move,
+            MobileAction::GridSnap => self.part_snap,
+            MobileAction::MoveIncrement => {
+                self.game.snap_move
+                    || self.mobile_ui.tool_settings_popover.is_some_and(|(k, _)| k == ToolSettingsPopover::MoveInc)
+            }
+            MobileAction::RotateIncrement => {
+                self.game.snap_rotate
+                    || self.mobile_ui.tool_settings_popover.is_some_and(|(k, _)| k == ToolSettingsPopover::RotInc)
+            }
+            MobileAction::PartColor => self.props.ribbon_brick.is_some(),
+            MobileAction::PartMaterial => {
+                self.mobile_ui.tool_settings_popover.is_some_and(|(k, _)| k == ToolSettingsPopover::Material)
+            }
+            MobileAction::Collisions => self.collisions,
+            MobileAction::JoinSurfaces => self.join_surfaces,
+            MobileAction::InsertPart => {
+                self.mobile_ui.tool_settings_popover.is_some_and(|(k, _)| k == ToolSettingsPopover::InsertPart)
+            }
+            MobileAction::AvatarSettings => self.avatar_settings_open,
             MobileAction::LocalSpace => {
                 if self.mobile_ui.open_drawer == Some(MobileDrawer::Anim) {
                     !self.anim_dragger_state().1
@@ -6571,16 +7991,28 @@ impl Editor {
         }
     }
 
-    fn is_mobile_action_enabled(&self, action: MobileAction) -> bool {
+    pub(crate) fn is_mobile_action_enabled(&self, action: MobileAction) -> bool {
         match action {
             MobileAction::Union => self.action_state("union").0,
             MobileAction::Intersect => self.action_state("intersect").0,
             MobileAction::Negate => self.action_state("negate").0,
             MobileAction::Separate => self.action_state("separate").0,
+            MobileAction::Group => {
+                if self.selection_should_ungroup() {
+                    self.action_state("ungroup").0
+                } else {
+                    self.action_state("group").0
+                }
+            }
             MobileAction::Ungroup => self.action_state("ungroup").0,
             MobileAction::Undo => self.action_state("undo").0,
             MobileAction::Redo => self.action_state("redo").0,
-            MobileAction::DeviceSimulator => !self.game.is_playing(),
+            MobileAction::Copy => self.action_state("copy").0,
+            MobileAction::Paste => self.action_state("paste").0,
+            MobileAction::PasteInto => self.action_state("paste_into").0,
+            MobileAction::DeviceSimulator
+            | MobileAction::CustomizeUi
+            | MobileAction::DrawerAnim => !self.game.is_playing(),
             _ => true,
         }
     }
@@ -6612,6 +8044,7 @@ impl Editor {
 
     fn mobile_action_icon(&self, action: MobileAction) -> &'static str {
         match action {
+            MobileAction::Group if self.selection_should_ungroup() => "folder-minus",
             MobileAction::LocalSpace => {
                 if self.is_mobile_action_active(action) {
                     "cube"
@@ -6625,6 +8058,7 @@ impl Editor {
 
     fn mobile_action_label(&self, action: MobileAction) -> &'static str {
         match action {
+            MobileAction::Group if self.selection_should_ungroup() => "Ungroup",
             MobileAction::LocalSpace => {
                 if self.is_mobile_action_active(action) {
                     "Space: Local"
@@ -6638,6 +8072,7 @@ impl Editor {
 
     fn mobile_action_short_label(&self, action: MobileAction) -> &'static str {
         match action {
+            MobileAction::Group if self.selection_should_ungroup() => "Ungroup",
             MobileAction::LocalSpace => {
                 if self.is_mobile_action_active(action) {
                     "Local"
@@ -6651,6 +8086,13 @@ impl Editor {
 
     fn mobile_action_tooltip(&self, action: MobileAction) -> &'static str {
         match action {
+            MobileAction::Group => {
+                if self.selection_should_ungroup() {
+                    "Ungroup Selection"
+                } else {
+                    "Group Selection"
+                }
+            }
             MobileAction::LocalSpace => {
                 if self.is_mobile_action_active(action) {
                     "Transform Space: Local (tap for World)"
@@ -6663,6 +8105,9 @@ impl Editor {
     }
 
     fn enter_customize_mode(&mut self) {
+        if self.game.is_playing() {
+            return;
+        }
         self.mobile_ui.customize_mode = true;
         self.mobile_ui.hud_hidden = false;
         self.mobile_ui.menu_open = false;
@@ -6675,7 +8120,9 @@ impl Editor {
         self.mobile_ui.layout_undo = Some(self.mobile_ui.layout.clone());
     }
 
-    fn render_customizable_hud(&mut self, ctx: &egui::Context, screen: Rect, insets: [f32; 4], portrait: bool) {
+    /// Renders layout-driven HUD widgets. Returns `true` if `WidgetKind::PlayPill`
+    /// was actively rendered and interactable on this frame.
+    fn render_customizable_hud(&mut self, ctx: &egui::Context, screen: Rect, insets: [f32; 4], portrait: bool) -> bool {
         let customizing = self.mobile_ui.customize_mode;
         let drawer_slide = if !portrait && !customizing {
             self.mobile_ui.drawer_slide()
@@ -6683,7 +8130,7 @@ impl Editor {
             0.0
         };
         let drawer_w = if drawer_slide > 0.005 {
-            ((screen.width() * 0.38).clamp(250.0, 360.0) + 8.0) * drawer_slide
+            (self.mobile_ui.landscape_drawer_width(screen.width()) + 8.0) * drawer_slide
         } else {
             0.0
         };
@@ -6695,13 +8142,19 @@ impl Editor {
         };
         let hud_hidden = !customizing && self.mobile_ui.hud_hidden;
         if hud_hide >= 0.995 {
-            return;
+            return false;
         }
         let hud_alpha = (1.0 - hud_hide * 0.92).clamp(0.0, 1.0);
         let full_bounds = safe_bounds(screen, insets, 0.0);
         let has_sel = !self.game.doc.selection.is_empty();
         let sel_ease = ease_out_cubic(self.mobile_ui.anims.selection_bar);
         let compact_top = portrait && screen.width() < 370.0;
+        let playing = self.game.is_playing();
+        let has_play_side_switcher = self
+            .game
+            .play
+            .as_ref()
+            .is_some_and(|p| p.mode == rustudio_engine::runtime::RunMode::Play);
 
         enum ToolSettingsCmd {
             OpenPopover(ToolSettingsPopover, Pos2),
@@ -6716,11 +8169,11 @@ impl Editor {
         let mut pending_action: Option<MobileAction> = None;
         let mut pending_dropdown: Option<(String, Pos2)> = None;
         let mut pending_play = false;
+        let mut pending_live_play = LivePlayPillActions::default();
+        let mut play_pill_drawn = false;
         let mut pending_play_pill_drag: Option<(String, [f32; 4], [f32; 2], [f32; 2], bool)> = None;
         let mut pending_switch_drawer_page: Option<usize> = None;
-        let mut pending_toggle_tools_page: Option<f32> = None;
         let mut pending_tool_settings_cmd: Option<ToolSettingsCmd> = None;
-        let mut tools_swipe_suppressed_click = false;
 
         for w in &widgets {
             let pl = w.placement(portrait);
@@ -6739,12 +8192,18 @@ impl Editor {
                         .widget_rects
                         .get(&w.id)
                         .map(|r| [r.width(), r.height()])
-                        .unwrap_or([118.0 * pl.scale, 36.0 * pl.scale]);
+                        .unwrap_or([
+                            (if playing && has_play_side_switcher { 164.0 } else { 118.0 }) * pl.scale,
+                            36.0 * pl.scale,
+                        ]);
                     let use_full = w.id == "play_pill" && !portrait;
                     let b = if use_full { full_bounds } else { bounds };
                     let [x, y] = resolve_widget_top_left(pl, screen, b, if use_full { 0.0 } else { drawer_w }, est);
                     let slide = hud_hide_offset(pl, Pos2::new(x, y), est, screen, true, hud_hide);
                     let pill_interact = !customizing && !hud_hidden && hud_hide < 0.05;
+                    if pill_interact {
+                        play_pill_drawn = true;
+                    }
                     let resp = egui::Area::new(egui::Id::new(("mob_w", &w.id)))
                         .order(egui::Order::Middle)
                         .fixed_pos(Pos2::new(x + slide.x, y + slide.y))
@@ -6760,16 +8219,31 @@ impl Editor {
                                 let play_h = (if compact_top { 26.0 } else { 28.0 }) * pl.scale;
                                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                                     ui.set_min_height(play_h);
-                                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
-                                    let play_btn = egui::Button::new(
-                                        RichText::new("▶ Play").size(12.5 * pl.scale.clamp(0.85, 1.25)).color(theme::text_on(theme::accent())).strong(),
-                                    )
-                                    .fill(theme::accent())
-                                    .corner_radius(12.0);
-                                    if ui.add_sized([play_w, play_h], play_btn).clicked() {
-                                        pending_play = true;
+                                    ui.spacing_mut().item_spacing = Vec2::new(if portrait { 5.0 } else { 6.0 }, 0.0);
+                                    if playing {
+                                        pending_live_play = self.draw_live_play_pill_controls(
+                                            ui,
+                                            portrait,
+                                            pl.scale,
+                                            false,
+                                            "mobile_hud_play_clients_picker",
+                                        );
+                                    } else {
+                                        let play_btn = egui::Button::new(
+                                            RichText::new("▶ Play").size(12.5 * pl.scale.clamp(0.85, 1.25)).color(theme::text_on(theme::accent())).strong(),
+                                        )
+                                        .fill(theme::accent())
+                                        .corner_radius(12.0);
+                                        if ui.add_sized([play_w, play_h], play_btn).clicked() {
+                                            pending_play = true;
+                                        }
                                     }
-                                    if !portrait || screen.width() >= 340.0 {
+                                    let show_fps = if playing && has_play_side_switcher {
+                                        !portrait || screen.width() >= 400.0
+                                    } else {
+                                        !portrait || screen.width() >= 340.0
+                                    };
+                                    if show_fps {
                                         let fps_w = 56.0 * pl.scale.clamp(0.85, 1.25);
                                         let (fr, fps_resp) = ui.allocate_exact_size(
                                             Vec2::new(fps_w, play_h),
@@ -6827,6 +8301,7 @@ impl Editor {
                     }
                     let horizontal = if portrait { *horizontal_portrait } else { *horizontal_landscape };
                     let use_scrollable_dock = w.id == "drawers" && !items.is_empty();
+                    let use_scrollable_tools = w.id == "tools";
                     let use_labels = !use_scrollable_dock && portrait && *show_labels_portrait && horizontal;
                     let use_icon_labels = !use_scrollable_dock
                         && !use_labels
@@ -6955,11 +8430,85 @@ impl Editor {
                                     MenuItem::Separator => false,
                                 }
                         });
+                    let tools_content_w = if use_scrollable_tools {
+                        compute_tools_bar_content_span(items, true, use_icon_labels, tile_w, tile_h, btn_sz, item_spacing_px)
+                    } else {
+                        0.0
+                    };
+                    let tools_content_h = if use_scrollable_tools {
+                        compute_tools_bar_content_span(items, false, use_icon_labels, tile_w, tile_h, btn_sz, item_spacing_px)
+                    } else {
+                        0.0
+                    };
+                    let tools_right_neighbor = if use_scrollable_tools
+                        && horizontal
+                        && !portrait
+                        && pl.anchor_h == rustudio_core::mobile_layout::AnchorH::Left
+                        && pl.anchor_v == rustudio_core::mobile_layout::AnchorV::Top
+                        && pl.offset_y < 36.0
+                    {
+                        let tools_left = full_bounds[0] + pl.offset_x;
+                        let row1_limit = full_bounds[1] + 44.0;
+                        let mut min_x: Option<f32> = None;
+                        for other_id in ["play_pill", "top_right"] {
+                            let other_widget = widgets.iter().find(|ow| ow.id == other_id);
+                            let Some(ow) = other_widget else { continue };
+                            let opl = ow.placement(portrait);
+                            if !opl.visible && !customizing {
+                                continue;
+                            }
+                            if let Some(r) = self.mobile_ui.widget_rects.get(other_id) {
+                                if r.is_positive() && r.min.y < row1_limit && r.min.x > tools_left + 100.0 {
+                                    min_x = Some(min_x.map_or(r.min.x, |cur| cur.min(r.min.x)));
+                                }
+                            } else if opl.anchor_v == rustudio_core::mobile_layout::AnchorV::Top
+                                && opl.offset_y < 36.0
+                                && opl.anchor_h == rustudio_core::mobile_layout::AnchorH::Right
+                            {
+                                let est_w = if other_id == "play_pill" { 144.0 * opl.scale } else { 80.0 * opl.scale };
+                                let est_left = full_bounds[2] - opl.offset_x - est_w;
+                                if est_left > tools_left + 100.0 {
+                                    min_x = Some(min_x.map_or(est_left, |cur| cur.min(est_left)));
+                                }
+                            }
+                        }
+                        min_x
+                    } else {
+                        None
+                    };
+                    let tools_max_inner_w = if use_scrollable_tools {
+                        compute_tools_scroll_max_inner_w(
+                            pl,
+                            portrait,
+                            full_bounds,
+                            tools_right_neighbor,
+                            self.device_sim.shown,
+                            12.0,
+                        )
+                    } else {
+                        0.0
+                    };
+                    let tools_inner_w = tools_content_w.min(tools_max_inner_w);
+                    let tools_max_inner_h = (full_bounds[3] - full_bounds[1] - 64.0).clamp(140.0, 560.0);
+                    let tools_inner_h = tools_content_h.min(tools_max_inner_h);
+                    let tools_vert_w = if use_icon_labels {
+                        tile_w
+                    } else if items.iter().any(|i| matches!(i, MenuItem::Action { action: MobileAction::CycleSnapStep })) {
+                        btn_sz + 4.0
+                    } else {
+                        btn_sz
+                    };
                     let est = if use_scrollable_dock {
                         if horizontal {
                             [dock_inner_w + 10.0, dock_tab_h + 6.0]
                         } else {
                             [dock_tab_w + 6.0, dock_inner_h + 10.0]
+                        }
+                    } else if use_scrollable_tools {
+                        if horizontal {
+                            [tools_inner_w + 12.0, tile_h + 8.0]
+                        } else {
+                            [tools_vert_w + 8.0, tools_inner_h + 12.0]
                         }
                     } else {
                         self.mobile_ui
@@ -7094,71 +8643,70 @@ impl Editor {
                                             ui.add_space(2.0);
                                         }
                                     }
-                                    if items.is_empty() {
+                                    if items.is_empty() && !use_scrollable_tools {
                                         ui.label(RichText::new(&w.name).size(11.0).weak());
                                     }
                                     let portrait_tab_w = portrait_tab_w_pre;
                                     let portrait_tab_h = portrait_tab_h_pre;
                                     let drawer_page_anim = self.mobile_ui.drawer_page_anim;
-                                    let is_tools_bar = w.id == "tools" && !customizing;
-                                    let show_tool_settings = is_tools_bar && self.mobile_ui.tools_page == 1;
-                                    let tools_page_anim = self.mobile_ui.tools_page_anim;
 
-                                    if show_tool_settings {
-                                        let t_ease = ease_out_cubic(tools_page_anim);
-                                        if t_ease < 0.999 {
-                                            ui.multiply_opacity(0.25 + 0.75 * t_ease);
-                                        }
-                                        let cur_part_color: Option<Color32> = self
-                                            .selected_parts()
-                                            .first()
-                                            .and_then(|&r| match self.game.doc.prop(r, "Color") {
-                                                Some(rbx_types::Variant::Color3uint8(c)) => {
-                                                    Some(Color32::from_rgb(c.r, c.g, c.b))
-                                                }
-                                                _ => None,
-                                            });
-                                        let move_lbl = if !self.game.snap_move {
-                                            "Off".to_string()
-                                        } else if self.game.move_inc < 1.0 {
-                                            format!("{:.2}", self.game.move_inc)
-                                                .trim_end_matches('0')
-                                                .trim_end_matches('.')
-                                                .to_string()
-                                                + "s"
-                                        } else {
-                                            format!("{}s", self.game.move_inc)
-                                        };
-                                        let rot_lbl = if !self.game.snap_rotate {
-                                            "Off".to_string()
-                                        } else {
-                                            format!("{}°", self.game.rotate_inc.round() as i32)
-                                        };
-                                        let open_pop = self.mobile_ui.tool_settings_popover.map(|(k, _)| k);
-                                        let entries: [(&'static str, String, bool, Option<Color32>, u8); 8] = [
-                                            ("ruler-2", move_lbl, self.game.snap_move || open_pop == Some(ToolSettingsPopover::MoveInc), None, 0),
-                                            ("rotate-clockwise-2", rot_lbl, self.game.snap_rotate || open_pop == Some(ToolSettingsPopover::RotInc), None, 1),
-                                            ("palette", "Color".into(), self.props.ribbon_brick.is_some(), cur_part_color, 2),
-                                            ("texture", "Mat".into(), open_pop == Some(ToolSettingsPopover::Material), None, 3),
-                                            ("shield", "Collide".into(), self.collisions, None, 4),
-                                            ("link", "Join".into(), self.join_surfaces, None, 5),
-                                            ("magnet", "Parts".into(), self.part_snap, None, 6),
-                                            ("cube", "Part".into(), open_pop == Some(ToolSettingsPopover::InsertPart), None, 7),
-                                        ];
-                                        for (ic, lbl, active, swatch, kind_id) in entries {
-                                            let bresp = if use_icon_labels {
-                                                icon_labeled_pill(ui, ic, &lbl, tile_w, tile_h, active, theme::text(), "")
+                                    let tool_settings_entries: Option<[(&'static str, String, &'static str, bool, Option<Color32>, u8); TOOL_SETTINGS_ITEM_COUNT]> =
+                                        use_scrollable_tools.then(|| {
+                                            let cur_part_color: Option<Color32> = self
+                                                .selected_parts()
+                                                .first()
+                                                .and_then(|&r| match self.game.doc.prop(r, "Color") {
+                                                    Some(rbx_types::Variant::Color3uint8(c)) => {
+                                                        Some(Color32::from_rgb(c.r, c.g, c.b))
+                                                    }
+                                                    _ => None,
+                                                });
+                                            let move_lbl = if !self.game.snap_move {
+                                                "Off".to_string()
+                                            } else if self.game.move_inc < 1.0 {
+                                                format!("{:.2}", self.game.move_inc)
+                                                    .trim_end_matches('0')
+                                                    .trim_end_matches('.')
+                                                    .to_string()
+                                                    + "s"
                                             } else {
-                                                icon_pill(ui, ic, btn_sz, active, theme::text(), &lbl)
+                                                format!("{}s", self.game.move_inc)
                                             };
-                                            if let Some(col) = swatch {
+                                            let rot_lbl = if !self.game.snap_rotate {
+                                                "Off".to_string()
+                                            } else {
+                                                format!("{}°", self.game.rotate_inc.round() as i32)
+                                            };
+                                            let open_pop = self.mobile_ui.tool_settings_popover.map(|(k, _)| k);
+                                            [
+                                                ("ruler-2", move_lbl, "Move Increment", self.game.snap_move || open_pop == Some(ToolSettingsPopover::MoveInc), None, 0),
+                                                ("rotate-clockwise-2", rot_lbl, "Rotate Increment", self.game.snap_rotate || open_pop == Some(ToolSettingsPopover::RotInc), None, 1),
+                                                ("palette", "Color".into(), "Part Color", self.props.ribbon_brick.is_some(), cur_part_color, 2),
+                                                ("texture", "Mat".into(), "Part Material", open_pop == Some(ToolSettingsPopover::Material), None, 3),
+                                                ("shield", "Collide".into(), "Collisions", self.collisions, None, 4),
+                                                ("link", "Join".into(), "Join Surfaces", self.join_surfaces, None, 5),
+                                                ("magnet", "Parts".into(), "Snap to Parts", self.part_snap, None, 6),
+                                                ("cube", "Part".into(), "Insert Part", open_pop == Some(ToolSettingsPopover::InsertPart), None, 7),
+                                            ]
+                                        });
+                                    let mut draw_tool_settings = |ui: &mut egui::Ui| {
+                                        let Some(entries) = tool_settings_entries.as_ref() else {
+                                            return;
+                                        };
+                                        for (ic, lbl, tip, active, swatch, kind_id) in entries {
+                                            let bresp = if use_icon_labels {
+                                                icon_labeled_pill(ui, ic, lbl, tile_w, tile_h, *active, theme::text(), tip)
+                                            } else {
+                                                icon_pill(ui, ic, btn_sz, *active, theme::text(), tip)
+                                            };
+                                            if let Some(col) = *swatch {
                                                 let dot_c = Pos2::new(bresp.rect.max.x - 6.0, bresp.rect.min.y + 6.0);
                                                 ui.painter().circle_filled(dot_c, 3.6, col);
                                                 ui.painter().circle_stroke(dot_c, 3.6, Stroke::new(1.0, Color32::WHITE));
                                             }
                                             if bresp.clicked() {
                                                 let anchor = Pos2::new(bresp.rect.left(), bresp.rect.bottom() + 6.0);
-                                                pending_tool_settings_cmd = Some(match kind_id {
+                                                pending_tool_settings_cmd = Some(match *kind_id {
                                                     0 => ToolSettingsCmd::OpenPopover(ToolSettingsPopover::MoveInc, anchor),
                                                     1 => ToolSettingsCmd::OpenPopover(ToolSettingsPopover::RotInc, anchor),
                                                     2 => ToolSettingsCmd::OpenColor(anchor),
@@ -7170,8 +8718,7 @@ impl Editor {
                                                 });
                                             }
                                         }
-                                        return;
-                                    }
+                                    };
 
                                     let mut draw_item_slice = |ui: &mut egui::Ui, slice: &[MenuItem]| {
                                     for item in slice {
@@ -7417,47 +8964,15 @@ impl Editor {
                                                 });
                                             });
                                         if dock_content_w > dock_inner_w + 2.0 {
-                                            let view_r = scroll_out.inner_rect;
                                             let off_x = scroll_out.state.offset.x;
-                                            let can_left = off_x > 3.0;
-                                            let can_right = off_x + dock_inner_w < dock_content_w - 3.0;
-                                            let fade_w = 16.0;
-                                            let p = ui.painter().with_clip_rect(view_r);
-                                            let bg_base = glass_bg_alpha(effective_op);
-                                            if can_left {
-                                                for i in 0..5 {
-                                                    let t = 1.0 - (i as f32 / 5.0);
-                                                    let strip_w = fade_w / 5.0;
-                                                    let sr = Rect::from_min_max(
-                                                        Pos2::new(view_r.min.x + i as f32 * strip_w, view_r.min.y),
-                                                        Pos2::new(view_r.min.x + (i + 1) as f32 * strip_w + 0.5, view_r.max.y),
-                                                    );
-                                                    let a = ((bg_base.a() as f32) * t * t * 0.92).round() as u8;
-                                                    p.rect_filled(sr, 0.0, Color32::from_rgba_unmultiplied(bg_base.r(), bg_base.g(), bg_base.b(), a));
-                                                }
-                                                let cr = Rect::from_center_size(
-                                                    Pos2::new(view_r.min.x + 6.0, view_r.center().y),
-                                                    Vec2::splat(11.0),
-                                                );
-                                                rustudio_engine::ti::paint(&p, cr, "chevron-left", glass_text(145));
-                                            }
-                                            if can_right {
-                                                for i in 0..5 {
-                                                    let t = (i + 1) as f32 / 5.0;
-                                                    let strip_w = fade_w / 5.0;
-                                                    let sr = Rect::from_min_max(
-                                                        Pos2::new(view_r.max.x - fade_w + i as f32 * strip_w - 0.5, view_r.min.y),
-                                                        Pos2::new(view_r.max.x - fade_w + (i + 1) as f32 * strip_w, view_r.max.y),
-                                                    );
-                                                    let a = ((bg_base.a() as f32) * t * t * 0.92).round() as u8;
-                                                    p.rect_filled(sr, 0.0, Color32::from_rgba_unmultiplied(bg_base.r(), bg_base.g(), bg_base.b(), a));
-                                                }
-                                                let cr = Rect::from_center_size(
-                                                    Pos2::new(view_r.max.x - 6.0, view_r.center().y),
-                                                    Vec2::splat(11.0),
-                                                );
-                                                rustudio_engine::ti::paint(&p, cr, "chevron-right", glass_text(145));
-                                            }
+                                            paint_scroll_edge_fades(
+                                                ui.painter(),
+                                                scroll_out.inner_rect,
+                                                true,
+                                                off_x > 3.0,
+                                                off_x + dock_inner_w < dock_content_w - 3.0,
+                                                effective_op,
+                                            );
                                         }
                                     } else if use_scrollable_dock {
                                         let scroll_out = egui::ScrollArea::vertical()
@@ -7476,47 +8991,85 @@ impl Editor {
                                                 });
                                             });
                                         if dock_content_h > dock_inner_h + 2.0 {
-                                            let view_r = scroll_out.inner_rect;
                                             let off_y = scroll_out.state.offset.y;
-                                            let can_up = off_y > 3.0;
-                                            let can_down = off_y + dock_inner_h < dock_content_h - 3.0;
-                                            let fade_h = 16.0;
-                                            let p = ui.painter().with_clip_rect(view_r);
-                                            let bg_base = glass_bg_alpha(effective_op);
-                                            if can_up {
-                                                for i in 0..5 {
-                                                    let t = 1.0 - (i as f32 / 5.0);
-                                                    let strip_h = fade_h / 5.0;
-                                                    let sr = Rect::from_min_max(
-                                                        Pos2::new(view_r.min.x, view_r.min.y + i as f32 * strip_h),
-                                                        Pos2::new(view_r.max.x, view_r.min.y + (i + 1) as f32 * strip_h + 0.5),
-                                                    );
-                                                    let a = ((bg_base.a() as f32) * t * t * 0.92).round() as u8;
-                                                    p.rect_filled(sr, 0.0, Color32::from_rgba_unmultiplied(bg_base.r(), bg_base.g(), bg_base.b(), a));
-                                                }
-                                                let cr = Rect::from_center_size(
-                                                    Pos2::new(view_r.center().x, view_r.min.y + 6.0),
-                                                    Vec2::splat(11.0),
-                                                );
-                                                rustudio_engine::ti::paint(&p, cr, "chevron-up", glass_text(145));
-                                            }
-                                            if can_down {
-                                                for i in 0..5 {
-                                                    let t = (i + 1) as f32 / 5.0;
-                                                    let strip_h = fade_h / 5.0;
-                                                    let sr = Rect::from_min_max(
-                                                        Pos2::new(view_r.min.x, view_r.max.y - fade_h + i as f32 * strip_h - 0.5),
-                                                        Pos2::new(view_r.max.x, view_r.max.y - fade_h + (i + 1) as f32 * strip_h),
-                                                    );
-                                                    let a = ((bg_base.a() as f32) * t * t * 0.92).round() as u8;
-                                                    p.rect_filled(sr, 0.0, Color32::from_rgba_unmultiplied(bg_base.r(), bg_base.g(), bg_base.b(), a));
-                                                }
-                                                let cr = Rect::from_center_size(
-                                                    Pos2::new(view_r.center().x, view_r.max.y - 6.0),
-                                                    Vec2::splat(11.0),
-                                                );
-                                                rustudio_engine::ti::paint(&p, cr, "chevron-down", glass_text(145));
-                                            }
+                                            paint_scroll_edge_fades(
+                                                ui.painter(),
+                                                scroll_out.inner_rect,
+                                                false,
+                                                off_y > 3.0,
+                                                off_y + dock_inner_h < dock_content_h - 3.0,
+                                                effective_op,
+                                            );
+                                        }
+                                    } else if use_scrollable_tools && horizontal {
+                                        let scroll_out = egui::ScrollArea::horizontal()
+                                            .id_salt(("mob_tools_hscroll", &w.id))
+                                            .auto_shrink([false, true])
+                                            .scroll_source(egui::scroll_area::ScrollSource::ALL)
+                                            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                                            .max_width(tools_inner_w)
+                                            .min_scrolled_width(tools_inner_w)
+                                            .max_height(tile_h)
+                                            .show(ui, |ui| {
+                                                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                                    ui.set_min_height(tile_h);
+                                                    ui.spacing_mut().item_spacing = Vec2::new(item_spacing_px, 0.0);
+                                                    draw_item_slice(ui, visible_items);
+                                                    if !visible_items.is_empty() {
+                                                        let sz = Vec2::new(1.0, (btn_sz - 8.0).max(12.0));
+                                                        let sep = ui.allocate_exact_size(sz, Sense::hover()).0;
+                                                        ui.painter().rect_filled(sep, 0.0, glass_ink(34));
+                                                    }
+                                                    draw_tool_settings(ui);
+                                                });
+                                            });
+                                        let actual_w = scroll_out.content_size.x.max(tools_content_w);
+                                        let view_w = scroll_out.inner_rect.width();
+                                        if actual_w > view_w + 2.0 {
+                                            let off_x = scroll_out.state.offset.x;
+                                            paint_scroll_edge_fades(
+                                                ui.painter(),
+                                                scroll_out.inner_rect,
+                                                true,
+                                                off_x > 3.0,
+                                                off_x + view_w < actual_w - 3.0,
+                                                effective_op,
+                                            );
+                                        }
+                                    } else if use_scrollable_tools {
+                                        let scroll_out = egui::ScrollArea::vertical()
+                                            .id_salt(("mob_tools_vscroll", &w.id))
+                                            .auto_shrink([true, false])
+                                            .scroll_source(egui::scroll_area::ScrollSource::ALL)
+                                            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                                            .max_width(tools_vert_w)
+                                            .max_height(tools_inner_h)
+                                            .min_scrolled_height(tools_inner_h)
+                                            .show(ui, |ui| {
+                                                ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
+                                                    ui.set_min_width(tools_vert_w);
+                                                    ui.spacing_mut().item_spacing = Vec2::new(0.0, item_spacing_px);
+                                                    draw_item_slice(ui, visible_items);
+                                                    if !visible_items.is_empty() {
+                                                        let sz = Vec2::new((btn_sz - 8.0).max(12.0), 1.0);
+                                                        let sep = ui.allocate_exact_size(sz, Sense::hover()).0;
+                                                        ui.painter().rect_filled(sep, 0.0, glass_ink(34));
+                                                    }
+                                                    draw_tool_settings(ui);
+                                                });
+                                            });
+                                        let actual_h = scroll_out.content_size.y.max(tools_content_h);
+                                        let view_h = scroll_out.inner_rect.height();
+                                        if actual_h > view_h + 2.0 {
+                                            let off_y = scroll_out.state.offset.y;
+                                            paint_scroll_edge_fades(
+                                                ui.painter(),
+                                                scroll_out.inner_rect,
+                                                false,
+                                                off_y > 3.0,
+                                                off_y + view_h < actual_h - 3.0,
+                                                effective_op,
+                                            );
                                         }
                                     } else if show_switcher {
                                         let vis_count_f = visible_items.len().max(1) as f32;
@@ -7566,12 +9119,6 @@ impl Editor {
                                         };
                                         draw_item_slice(&mut child_ui, visible_items);
                                     } else {
-                                        if is_tools_bar {
-                                            let t_ease = ease_out_cubic(tools_page_anim);
-                                            if t_ease < 0.999 {
-                                                ui.multiply_opacity(0.25 + 0.75 * t_ease);
-                                            }
-                                        }
                                         draw_item_slice(ui, visible_items);
                                     }
                                 };
@@ -7584,7 +9131,13 @@ impl Editor {
                                     });
                                 } else {
                                     ui.vertical(|ui| {
-                                        ui.set_max_width(if use_scrollable_dock { dock_tab_w } else { tile_w + 8.0 });
+                                        ui.set_max_width(if use_scrollable_dock {
+                                            dock_tab_w
+                                        } else if use_scrollable_tools {
+                                            tools_vert_w
+                                        } else {
+                                            tile_w + 8.0
+                                        });
                                         ui.spacing_mut().item_spacing = Vec2::new(0.0, if use_icon_labels { 2.0 } else { 4.0 });
                                         render_items(ui);
                                     });
@@ -7593,138 +9146,6 @@ impl Editor {
                         });
                     let bar_rect = resp.response.rect.translate(-slide);
                     self.mobile_ui.widget_rects.insert(w.id.clone(), bar_rect);
-
-                    // Top Tools pill: swipe up/down vertically to switch between Tools and
-                    // Tool Settings, plus a thin vertical 2-dot switcher pill right beside it.
-                    if w.id == "tools" && !customizing {
-                        // 1. Vertical swipe gesture on the Tools / Tool Settings pill.
-                        if bar_interact {
-                            let swipe_hit = bar_rect.expand(6.0);
-                            let touch_events: Vec<(egui::TouchId, egui::TouchPhase, Pos2)> = ctx.input(|i| {
-                                i.events
-                                    .iter()
-                                    .filter_map(|ev| match *ev {
-                                        egui::Event::Touch { id, phase, pos, .. } => Some((id, phase, pos)),
-                                        _ => None,
-                                    })
-                                    .collect()
-                            });
-                            if !touch_events.is_empty() {
-                                for (tid, phase, pos) in touch_events {
-                                    match phase {
-                                        egui::TouchPhase::Start if swipe_hit.contains(pos) => {
-                                            self.mobile_ui.tools_swipe = Some((Some(tid), pos, false));
-                                        }
-                                        egui::TouchPhase::Move => {
-                                            if let Some((Some(stid), start, ref mut fired)) = self.mobile_ui.tools_swipe {
-                                                if stid == tid && !*fired {
-                                                    let d = pos - start;
-                                                    if d.y.abs() >= 14.0 && d.y.abs() > d.x.abs() * 1.15 {
-                                                        *fired = true;
-                                                        pending_toggle_tools_page = Some(if d.y < 0.0 { 1.0 } else { -1.0 });
-                                                        tools_swipe_suppressed_click = true;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        egui::TouchPhase::End | egui::TouchPhase::Cancel => {
-                                            if let Some((Some(stid), _, fired)) = self.mobile_ui.tools_swipe {
-                                                if stid == tid {
-                                                    if fired {
-                                                        tools_swipe_suppressed_click = true;
-                                                    }
-                                                    self.mobile_ui.tools_swipe = None;
-                                                }
-                                            }
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                            } else {
-                                // Desktop/mouse fallback for vertical swipe on the Tools pill.
-                                let (pressed, down, pos_opt) = ctx.input(|i| {
-                                    (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.interact_pos())
-                                });
-                                if pressed {
-                                    if let Some(pos) = pos_opt.filter(|p| swipe_hit.contains(*p)) {
-                                        self.mobile_ui.tools_swipe = Some((None, pos, false));
-                                    }
-                                } else if down {
-                                    if let (Some((None, start, ref mut fired)), Some(pos)) = (&mut self.mobile_ui.tools_swipe, pos_opt) {
-                                        if !*fired {
-                                            let d = pos - *start;
-                                            if d.y.abs() >= 14.0 && d.y.abs() > d.x.abs() * 1.15 {
-                                                *fired = true;
-                                                pending_toggle_tools_page = Some(if d.y < 0.0 { 1.0 } else { -1.0 });
-                                                tools_swipe_suppressed_click = true;
-                                            }
-                                        }
-                                    }
-                                } else if let Some((None, _, fired)) = self.mobile_ui.tools_swipe.take() {
-                                    if fired {
-                                        tools_swipe_suppressed_click = true;
-                                    }
-                                }
-                            }
-                        } else {
-                            self.mobile_ui.tools_swipe = None;
-                        }
-
-                        // 2. Thin vertical 2-dot switcher pill right beside the Tools pill.
-                        let dot_gap = 5.0;
-                        let dot_pos = if horizontal {
-                            Pos2::new(bar_rect.max.x + dot_gap + slide.x, bar_rect.min.y + anim_dy + slide.y)
-                        } else {
-                            Pos2::new(bar_rect.min.x + slide.x, bar_rect.max.y + dot_gap + anim_dy + slide.y)
-                        };
-                        let dot_inner_h = (bar_rect.height() - 8.0).max(26.0);
-                        let dot_inner_w = 12.0;
-                        let dots_area = egui::Area::new(egui::Id::new(("mob_tools_dot_pill", horizontal)))
-                            .order(egui::Order::Middle)
-                            .fixed_pos(dot_pos)
-                            .constrain(false)
-                            .interactable(bar_interact)
-                            .sense(if bar_interact { Sense::click() } else { Sense::hover() })
-                            .show(ctx, |ui| {
-                                if bar_alpha < 0.999 {
-                                    ui.multiply_opacity(bar_alpha);
-                                }
-                                glass_frame(Margin::symmetric(4, 4), 10, effective_op).show(ui, |ui| {
-                                    let (dr, dresp) = ui.allocate_exact_size(Vec2::new(dot_inner_w, dot_inner_h), Sense::click());
-                                    if dresp.hovered() {
-                                        ui.painter().rect_filled(dr, 6.0, glass_ink(22));
-                                    }
-                                    let cx = dr.center().x;
-                                    let cy = dr.center().y;
-                                    let spread = (dot_inner_h * 0.21).clamp(5.5, 8.5);
-                                    for (idx, dy) in [(0u8, -spread), (1u8, spread)] {
-                                        let active = self.mobile_ui.tools_page == idx;
-                                        let c = Pos2::new(cx, cy + dy);
-                                        if active {
-                                            let pill_r = Rect::from_center_size(c, Vec2::new(5.0, 9.0));
-                                            ui.painter().rect_filled(pill_r, CornerRadius::same(3), theme::accent());
-                                        } else {
-                                            ui.painter().circle_filled(c, 2.4, glass_text(115));
-                                        }
-                                    }
-                                    let tip = if self.mobile_ui.tools_page == 0 {
-                                        "Switch to Tool Settings (or swipe up on Tools)"
-                                    } else {
-                                        "Switch to Tools (or swipe down)"
-                                    };
-                                    let dresp = if ui.input(|i| i.has_touch_screen()) {
-                                        dresp
-                                    } else {
-                                        dresp.on_hover_text(tip)
-                                    };
-                                    if dresp.clicked() {
-                                        let dir = if self.mobile_ui.tools_page == 0 { 1.0 } else { -1.0 };
-                                        pending_toggle_tools_page = Some(dir);
-                                    }
-                                });
-                            });
-                        self.mobile_ui.widget_rects.insert("tools_dots".into(), dots_area.response.rect.translate(-slide));
-                    }
 
                     // Render the Panels Dock row switcher as its own separate matching glass pill
                     // (same rounded corners and translucent glass background, no grey inset box).
@@ -7913,9 +9334,12 @@ impl Editor {
         }
         if pending_play {
             android_bridge::haptic(HapticKind::Double);
+            self.close_mobile_transient_popups();
+            self.mobile_ui.open_drawer = None;
             self.ui_action(ctx, "test");
             ctx.request_repaint();
         }
+        self.apply_live_play_pill_actions(pending_live_play);
         if let Some((dd_id, pos)) = pending_dropdown {
             android_bridge::haptic(HapticKind::Tick);
             if self.mobile_ui.open_dropdown.as_ref().is_some_and(|(oid, _)| *oid == dd_id) {
@@ -7933,19 +9357,6 @@ impl Editor {
             self.mobile_ui.drawer_page = (self.mobile_ui.drawer_page + 1) % pages;
             self.mobile_ui.drawer_page_anim = 0.0;
             ctx.request_repaint();
-        }
-        if let Some(dir) = pending_toggle_tools_page {
-            android_bridge::haptic(HapticKind::Tick);
-            self.mobile_ui.tools_page = 1 - (self.mobile_ui.tools_page.min(1));
-            self.mobile_ui.tools_page_dir = dir;
-            self.mobile_ui.tools_page_anim = 0.0;
-            self.mobile_ui.tool_settings_popover = None;
-            self.props.ribbon_brick = None;
-            ctx.request_repaint();
-        }
-        if tools_swipe_suppressed_click {
-            pending_action = None;
-            pending_tool_settings_cmd = None;
         }
         if let Some(cmd) = pending_tool_settings_cmd {
             match cmd {
@@ -8012,6 +9423,7 @@ impl Editor {
         if let Some(act) = pending_action {
             self.execute_mobile_action(ctx, act);
         }
+        play_pill_drawn
     }
 
     fn mobile_tool_settings_popover(&mut self, ctx: &egui::Context, screen: Rect, insets: [f32; 4]) {
@@ -8507,7 +9919,7 @@ impl Editor {
             return;
         }
         let w = 236.0;
-        let est_h = if pop.hit_part.is_some() { 200.0 } else { 196.0 };
+        let est_h = if pop.hit_part.is_some() { 236.0 } else { 196.0 };
         // Position safely ABOVE the thumb so the user's finger doesn't occlude the menu.
         let x = (pop.screen_pos.x - w * 0.5)
             .clamp(screen.min.x + insets[0].max(8.0), (screen.max.x - insets[2].max(8.0) - w).max(screen.min.x + 8.0));
@@ -8516,6 +9928,7 @@ impl Editor {
 
         let mut close = false;
         let mut run_act: Option<MobileAction> = None;
+        let mut save_sel_to_roblox = false;
         let mut insert_cls: Option<&'static str> = None;
 
         egui::Area::new(egui::Id::new("mobile_touch_context_popover"))
@@ -8559,20 +9972,40 @@ impl Editor {
                             .spacing(Vec2::new(6.0, 6.0))
                             .show(ui, |ui| {
                                 for (i, act) in actions.iter().enumerate() {
-                                    let active = self.is_mobile_action_active(*act);
+                                    let enabled = self.is_mobile_action_enabled(*act)
+                                        && !(*act == MobileAction::Group && self.selection_should_ungroup());
+                                    let active = enabled && self.is_mobile_action_active(*act);
                                     let fill = if active {
                                         theme::accent()
-                                    } else {
+                                    } else if enabled {
                                         glass_ink(16)
+                                    } else {
+                                        glass_ink(8)
+                                    };
+                                    let label = if *act == MobileAction::Group {
+                                        act.label()
+                                    } else {
+                                        self.mobile_action_label(*act)
+                                    };
+                                    let text_col = if active && *act != MobileAction::Delete {
+                                        theme::text_on(fill)
+                                    } else if enabled {
+                                        Color32::WHITE
+                                    } else {
+                                        Color32::WHITE.gamma_multiply(0.38)
                                     };
                                     let btn = egui::Button::new(
-                                        RichText::new(self.mobile_action_label(*act))
+                                        RichText::new(label)
                                             .size(12.0)
-                                            .color(if active && *act != MobileAction::Delete { theme::text_on(fill) } else { Color32::WHITE }),
+                                            .color(text_col),
                                     )
                                     .fill(fill)
                                     .corner_radius(9.0);
-                                    if ui.add_sized([102.0, 30.0], btn).clicked() {
+                                    if ui
+                                        .add_enabled_ui(enabled, |ui| ui.add_sized([102.0, 30.0], btn))
+                                        .inner
+                                        .clicked()
+                                    {
                                         run_act = Some(*act);
                                         close = true;
                                     }
@@ -8592,6 +10025,20 @@ impl Editor {
                         if ui.add_sized([210.0, 30.0], comment_btn).clicked() {
                             self.part_comments.open_composer(part_ref);
                             close = true;
+                        }
+                        if !self.game.doc.selection.is_empty() {
+                            ui.add_space(6.0);
+                            let save_roblox_btn = egui::Button::new(
+                                RichText::new("Save to Roblox…")
+                                    .size(12.0)
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(glass_ink(20))
+                            .corner_radius(9.0);
+                            if ui.add_sized([210.0, 30.0], save_roblox_btn).clicked() {
+                                save_sel_to_roblox = true;
+                                close = true;
+                            }
                         }
                         ui.add_space(6.0);
                         let del_btn = egui::Button::new(
@@ -8708,6 +10155,10 @@ impl Editor {
 
         if let Some(act) = run_act {
             self.execute_mobile_action(ctx, act);
+        }
+        if save_sel_to_roblox {
+            android_bridge::haptic(HapticKind::Click);
+            self.save_selection_to_roblox();
         }
         if let Some(cls) = insert_cls {
             if cls == "__box_select__" {
@@ -9938,7 +11389,7 @@ impl Editor {
             let w = if scripts_expanded {
                 avail_w
             } else {
-                (screen.width() * 0.38).clamp(250.0, 360.0)
+                self.mobile_ui.landscape_drawer_width(screen.width()).min(avail_w)
             };
             let top = screen.min.y
                 + insets[1].max(2.0)
@@ -10271,6 +11722,76 @@ impl Editor {
                                     {
                                         android_bridge::haptic(HapticKind::Tick);
                                         self.explorer.multi_select = !self.explorer.multi_select;
+                                    }
+                                    let has_sel = !self.game.doc.selection.is_empty();
+                                    let has_paste = self.has_paste_data();
+                                    let paste_into_ok = has_paste && has_sel;
+                                    let dim = theme::text().gamma_multiply(0.35);
+                                    if ui
+                                        .add_enabled_ui(paste_into_ok, |ui| {
+                                            icon_pill(
+                                                ui,
+                                                "clipboard-plus",
+                                                26.0,
+                                                false,
+                                                if paste_into_ok { theme::text() } else { dim },
+                                                "Paste Into Selected",
+                                            )
+                                        })
+                                        .inner
+                                        .clicked()
+                                    {
+                                        android_bridge::haptic(HapticKind::Tick);
+                                        self.ui_action(ctx, "paste_into");
+                                        self.show_mobile_toast(
+                                            "clipboard-plus",
+                                            "Pasted Into",
+                                            ActionToastTone::Neutral,
+                                        );
+                                    }
+                                    if ui
+                                        .add_enabled_ui(has_paste, |ui| {
+                                            icon_pill(
+                                                ui,
+                                                "clipboard",
+                                                26.0,
+                                                false,
+                                                if has_paste { theme::text() } else { dim },
+                                                "Paste",
+                                            )
+                                        })
+                                        .inner
+                                        .clicked()
+                                    {
+                                        android_bridge::haptic(HapticKind::Tick);
+                                        self.ui_action(ctx, "paste");
+                                        self.show_mobile_toast(
+                                            "clipboard",
+                                            "Pasted",
+                                            ActionToastTone::Neutral,
+                                        );
+                                    }
+                                    if ui
+                                        .add_enabled_ui(has_sel, |ui| {
+                                            icon_pill(
+                                                ui,
+                                                "copy",
+                                                26.0,
+                                                false,
+                                                if has_sel { theme::text() } else { dim },
+                                                "Copy",
+                                            )
+                                        })
+                                        .inner
+                                        .clicked()
+                                    {
+                                        android_bridge::haptic(HapticKind::Tick);
+                                        self.ui_action(ctx, "copy");
+                                        self.show_mobile_toast(
+                                            "copy",
+                                            "Copied",
+                                            ActionToastTone::Neutral,
+                                        );
                                     }
                                 }
                                 if drawer == MobileDrawer::Plugins {
@@ -11677,6 +13198,8 @@ impl Editor {
         let t_double = self.mobile_ui.anims.toggle_double_tap;
         let t_long = self.mobile_ui.anims.toggle_long_press;
         let t_vcursor = self.mobile_ui.anims.toggle_virtual_cursor;
+        let t_vcursor_fs = self.mobile_ui.anims.toggle_virtual_cursor_fs;
+        let t_vkeyboard = self.mobile_ui.anims.toggle_virtual_keyboard;
         let t_classic = self.mobile_ui.anims.toggle_classic_thumbstick;
 
         let menu_tile = |ui: &mut egui::Ui, w: f32, h: f32, icon: &str, label: &str| -> bool {
@@ -11869,6 +13392,7 @@ impl Editor {
                                 let mut action: Option<&str> = None;
                                 let mut close = false;
                                 let mut enter_custom = false;
+                                let mut save_selection_to_roblox = false;
                                 let gap = 6.0;
                                 let col_w = ((inner_w - gap) / 2.0).floor().max(110.0);
 
@@ -11932,15 +13456,24 @@ impl Editor {
                                                 close = true;
                                             }
                                         });
+                                        let has_sel = !self.game.doc.selection.is_empty();
+                                        ui.add_enabled_ui(has_sel, |ui| {
+                                            if menu_tile(ui, inner_w, th, "cloud-upload", "Save Selection to Roblox…") {
+                                                save_selection_to_roblox = true;
+                                                close = true;
+                                            }
+                                        });
 
                                         ui.add_space(3.0);
                                         section_hdr(ui, "STUDIO");
                                         ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing.x = gap;
-                                            if menu_tile(ui, col_w, th, "movie", "Animation Editor") {
-                                                self.mobile_ui.open_drawer = Some(MobileDrawer::Anim);
-                                                close = true;
-                                            }
+                                            ui.add_enabled_ui(!self.game.is_playing(), |ui| {
+                                                if menu_tile(ui, col_w, th, "movie", "Animation Editor") {
+                                                    self.mobile_ui.open_drawer = Some(MobileDrawer::Anim);
+                                                    close = true;
+                                                }
+                                            });
                                             if menu_tile(ui, col_w, th, "user-plus", "Rig Builder") {
                                                 self.mobile_ui.open_drawer = Some(MobileDrawer::Rigs);
                                                 self.chars.open = false;
@@ -11974,6 +13507,13 @@ impl Editor {
                                             }
                                             if menu_tile(ui, col_w, th, "settings", "Studio Settings") {
                                                 action = Some("studio_settings");
+                                                close = true;
+                                            }
+                                        });
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = gap;
+                                            if menu_tile(ui, inner_w, th, "user", "Avatar Settings") {
+                                                action = Some("avatar_settings");
                                                 close = true;
                                             }
                                         });
@@ -12019,6 +13559,18 @@ impl Editor {
                                         let mut vc_on = self.mobile_ui.virtual_cursor.enabled;
                                         if menu_toggle(ui, inner_w, "Virtual Cursor", &mut vc_on, t_vcursor) {
                                             self.mobile_ui.virtual_cursor.set_enabled(vc_on);
+                                            android_bridge::haptic(HapticKind::Tick);
+                                        }
+                                        if self.mobile_ui.virtual_cursor.enabled {
+                                            let mut vc_fs = self.mobile_ui.virtual_cursor.fullscreen_trackpad;
+                                            if menu_toggle(ui, inner_w, "Full-Screen Trackpad", &mut vc_fs, t_vcursor_fs) {
+                                                self.mobile_ui.virtual_cursor.set_fullscreen_trackpad(vc_fs);
+                                                android_bridge::haptic(HapticKind::Tick);
+                                            }
+                                        }
+                                        let mut vk_on = self.mobile_ui.virtual_keyboard.enabled;
+                                        if menu_toggle(ui, inner_w, "Virtual Keyboard", &mut vk_on, t_vkeyboard) {
+                                            self.mobile_ui.virtual_keyboard.set_enabled(vk_on);
                                             android_bridge::haptic(HapticKind::Tick);
                                         }
                                         let mut classic_on = rustudio_core::rustudio_settings::classic_thumbstick();
@@ -12165,24 +13717,33 @@ impl Editor {
                                         }
                                     }
                                     MobileMenuTab::Display => {
-                                        // Primary CTA: Customize HUD layout
-                                        let (cr, cresp) = ui.allocate_exact_size(Vec2::new(inner_w, 34.0), Sense::click());
-                                        let cfill = if cresp.hovered() {
+                                        // Primary CTA: Customize HUD layout (edit mode only)
+                                        let can_customize = !self.game.is_playing();
+                                        let (cr, cresp) = ui.allocate_exact_size(
+                                            Vec2::new(inner_w, 34.0),
+                                            if can_customize { Sense::click() } else { Sense::hover() },
+                                        );
+                                        let cfill = if can_customize {
                                             theme::accent()
                                         } else {
-                                            theme::accent()
+                                            glass_ink(14)
+                                        };
+                                        let cfg_fg = if can_customize {
+                                            theme::text_on(cfill)
+                                        } else {
+                                            theme::text_dim()
                                         };
                                         ui.painter().rect_filled(cr, CornerRadius::same(9), cfill);
                                         let ic = Rect::from_center_size(Pos2::new(cr.min.x + 18.0, cr.center().y), Vec2::splat(16.0));
-                                        rustudio_engine::ti::paint(ui.painter(), ic, "layout-grid", theme::text_on(cfill));
+                                        rustudio_engine::ti::paint(ui.painter(), ic, "layout-grid", cfg_fg);
                                         ui.painter().text(
                                             Pos2::new(cr.min.x + 34.0, cr.center().y),
                                             Align2::LEFT_CENTER,
                                             "Customize UI & Share Layout",
                                             FontId::proportional(13.5),
-                                            theme::text_on(cfill),
+                                            cfg_fg,
                                         );
-                                        if cresp.clicked() {
+                                        if can_customize && cresp.clicked() {
                                             enter_custom = true;
                                             close = true;
                                         }
@@ -12444,6 +14005,18 @@ impl Editor {
                                             self.mobile_ui.virtual_cursor.set_enabled(vc_disp);
                                             android_bridge::haptic(HapticKind::Tick);
                                         }
+                                        if self.mobile_ui.virtual_cursor.enabled {
+                                            let mut vc_fs = self.mobile_ui.virtual_cursor.fullscreen_trackpad;
+                                            if menu_toggle(ui, inner_w, "Full-Screen Trackpad", &mut vc_fs, t_vcursor_fs) {
+                                                self.mobile_ui.virtual_cursor.set_fullscreen_trackpad(vc_fs);
+                                                android_bridge::haptic(HapticKind::Tick);
+                                            }
+                                        }
+                                        let mut vk_disp = self.mobile_ui.virtual_keyboard.enabled;
+                                        if menu_toggle(ui, inner_w, "Virtual Keyboard", &mut vk_disp, t_vkeyboard) {
+                                            self.mobile_ui.virtual_keyboard.set_enabled(vk_disp);
+                                            android_bridge::haptic(HapticKind::Tick);
+                                        }
                                         let pc_t = if self.part_comments.visible { 1.0 } else { 0.0 };
                                         if menu_toggle(ui, inner_w, "Show Part Comments", &mut self.part_comments.visible, pc_t) {
                                             android_bridge::haptic(HapticKind::Tick);
@@ -12570,6 +14143,10 @@ impl Editor {
                                 if enter_custom {
                                     android_bridge::haptic(HapticKind::Heavy);
                                     self.enter_customize_mode();
+                                }
+                                if save_selection_to_roblox {
+                                    android_bridge::haptic(HapticKind::Click);
+                                    self.save_selection_to_roblox();
                                 }
                                 if let Some(a) = action {
                                     self.ui_action(ctx, a);
@@ -12728,6 +14305,53 @@ mod tests {
         assert!(port_sw);
         assert_eq!(port_per_page, 6);
         assert_eq!(port_pages, 2);
+    }
+
+    #[test]
+    fn top_tools_bar_scroller_span_and_bounds_fit_phones_and_tablets() {
+        use super::{compute_tools_bar_content_span, compute_tools_scroll_max_inner_w, TOOL_SETTINGS_ITEM_COUNT};
+        use rustudio_core::mobile_layout::{MenuItem, MobileAction};
+
+        let items = vec![
+            MenuItem::Action { action: MobileAction::ToolSelect },
+            MenuItem::Action { action: MobileAction::ToolMove },
+            MenuItem::Action { action: MobileAction::ToolScale },
+            MenuItem::Action { action: MobileAction::ToolRotate },
+            MenuItem::Action { action: MobileAction::ToolTransform },
+            MenuItem::Separator,
+            MenuItem::Action { action: MobileAction::BoxSelect },
+            MenuItem::Action { action: MobileAction::GridSnap },
+            MenuItem::Action { action: MobileAction::Focus },
+            MenuItem::Action { action: MobileAction::ToggleFlyPad },
+        ];
+        // 9 actions + 1 separator + 1 divider + 8 tool settings = 19 elements, 18 gaps.
+        let expected_w = (9 + TOOL_SETTINGS_ITEM_COUNT) as f32 * 38.0 + 2.0 * 1.0 + 18.0 * 2.0;
+        let content_w = compute_tools_bar_content_span(&items, true, true, 38.0, 37.0, 30.0, 2.0);
+        assert!((content_w - expected_w).abs() < 0.01);
+
+        // Landscape phone (852x393): tools stays clear of play_pill (left edge at 596).
+        let land_screen = Rect::from_min_max(Pos2::ZERO, Pos2::new(852.0, 393.0));
+        let land_bounds = safe_bounds(land_screen, [0.0; 4], 0.0);
+        let land_pl = WidgetPlacement::new(AnchorH::Left, AnchorV::Top, 128.0, 6.0);
+        let land_max = compute_tools_scroll_max_inner_w(&land_pl, false, land_bounds, Some(596.0), false, 12.0);
+        // tools_left = 4 + 128 = 132, right_limit = 596 - 10 = 586, avail_outer = 454, inner = 442.
+        assert!((land_max - 442.0).abs() < 0.01);
+        assert!(land_max < content_w, "landscape phone should scroll instead of overlapping Play");
+
+        // Portrait phone (393x852): centered row-2 bar stays inside safe bounds aligned with top row.
+        let port_screen = Rect::from_min_max(Pos2::ZERO, Pos2::new(393.0, 852.0));
+        let port_bounds = safe_bounds(port_screen, [0.0; 4], 0.0);
+        let port_pl = WidgetPlacement::new(AnchorH::Center, AnchorV::Top, 0.0, 48.0);
+        let port_max = compute_tools_scroll_max_inner_w(&port_pl, true, port_bounds, None, false, 12.0);
+        // port_bounds span = 385, avail_outer = 369, inner = 357.
+        assert!((port_max - 357.0).abs() < 0.01);
+        assert!(port_max < content_w, "portrait phone should scroll cleanly within screen width");
+
+        // Wide tablet/desktop (1280x720): all tools + tool settings fit without scrolling.
+        let tab_screen = Rect::from_min_max(Pos2::ZERO, Pos2::new(1280.0, 720.0));
+        let tab_bounds = safe_bounds(tab_screen, [0.0; 4], 0.0);
+        let tab_max = compute_tools_scroll_max_inner_w(&land_pl, false, tab_bounds, Some(1024.0), false, 12.0);
+        assert!(tab_max >= content_w, "wide screen should fit all tools + settings directly");
     }
 
     #[test]
@@ -13009,20 +14633,179 @@ mod tests {
         vc.trigger_rmb_click();
         assert!(vc.rmb_clicked);
 
-        // Native config persistence round-trip
+        // Native config persistence round-trip (including free-scale pos & size)
         #[cfg(not(target_arch = "wasm32"))]
         {
-            use super::{load_virtual_cursor_from_path, save_virtual_cursor_to_path};
-            let dir = std::env::temp_dir().join("rustudio_vc_test");
+            use super::{
+                load_virtual_cursor_config_from_path, load_virtual_cursor_from_path,
+                save_virtual_cursor_config_to_path, save_virtual_cursor_to_path,
+                PersistedVirtualCursor,
+            };
+            let dir = std::env::temp_dir().join(format!("rustudio_vc_test_{}", std::process::id()));
             let path = dir.join("mobile_virtual_cursor.json");
             let _ = std::fs::remove_file(&path);
             assert!(!load_virtual_cursor_from_path(&path));
             save_virtual_cursor_to_path(&path, true);
             assert!(load_virtual_cursor_from_path(&path));
+            save_virtual_cursor_config_to_path(
+                &path,
+                &PersistedVirtualCursor {
+                    enabled: true,
+                    pill_pos: Some([64.0, 128.0]),
+                    pill_size: Some([240.0, 110.0]),
+                    fullscreen_trackpad: true,
+                    compact_pill_pos: Some([120.0, 220.0]),
+                },
+            );
+            let loaded = load_virtual_cursor_config_from_path(&path);
+            assert!(loaded.enabled);
+            assert_eq!(loaded.pill_pos, Some([64.0, 128.0]));
+            assert_eq!(loaded.pill_size, Some([240.0, 110.0]));
+            assert!(loaded.fullscreen_trackpad);
+            assert_eq!(loaded.compact_pill_pos, Some([120.0, 220.0]));
             save_virtual_cursor_to_path(&path, false);
             assert!(!load_virtual_cursor_from_path(&path));
             let _ = std::fs::remove_dir_all(&dir);
         }
+
+        // UI click injection delivers PointerMoved + PointerButton into RawInput
+        vc.set_enabled(true);
+        vc.pill_rect = Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(186.0, 84.0));
+        let target = Pos2::new(320.0, 120.0);
+        vc.pending_ui_events.push(egui::Event::PointerMoved(target));
+        vc.pending_ui_events.push(egui::Event::PointerButton {
+            pos: target,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        vc.deferred_ui_events.push(egui::Event::PointerButton {
+            pos: target,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let mut raw = egui::RawInput::default();
+        // Touch-synthesized move on the pill should be filtered out when injecting UI events.
+        raw.events.push(egui::Event::PointerMoved(Pos2::new(40.0, 40.0)));
+        vc.inject_into_raw_input(&mut raw);
+        assert!(raw.events.iter().any(|e| matches!(
+            e,
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. }
+                if *pos == target
+        )));
+        assert!(!raw.events.iter().any(|e| matches!(e, egui::Event::PointerMoved(p) if *p == Pos2::new(40.0, 40.0))));
+        let mut raw2 = egui::RawInput::default();
+        vc.inject_into_raw_input(&mut raw2);
+        assert!(raw2.events.iter().any(|e| matches!(
+            e,
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. }
+                if *pos == target
+        )));
+    }
+
+    #[test]
+    fn virtual_cursor_fullscreen_trackpad_gestures_and_rmb_orbit() {
+        use super::{
+            VirtualCursorState, VIRTUAL_CURSOR_LONG_PRESS_S, VIRTUAL_CURSOR_SENSITIVITY,
+        };
+        use egui::{TouchId, TouchPhase, Vec2};
+
+        let bounds = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 400.0));
+        let mut vc = VirtualCursorState::default();
+        vc.set_enabled(true);
+        vc.set_fullscreen_trackpad(true);
+        let mut cursor = Pos2::new(400.0, 200.0);
+
+        // 1. Touch starting on UI (can_start_on_viewport = false) is ignored completely.
+        vc.clear_frame_edges();
+        vc.process_fs_touch(TouchId(1), TouchPhase::Start, Pos2::new(50.0, 50.0), 1.0, &mut cursor, bounds, false);
+        vc.process_fs_touch(TouchId(1), TouchPhase::Move, Pos2::new(90.0, 50.0), 1.05, &mut cursor, bounds, false);
+        vc.process_fs_touch(TouchId(1), TouchPhase::End, Pos2::new(90.0, 50.0), 1.1, &mut cursor, bounds, false);
+        assert!(!vc.moved && !vc.lmb_clicked && !vc.rmb_clicked);
+        assert_eq!(cursor, Pos2::new(400.0, 200.0));
+
+        // 2. 1-finger drag moves virtual cursor & does not fire click on release.
+        vc.clear_frame_edges();
+        vc.process_fs_touch(TouchId(2), TouchPhase::Start, Pos2::new(200.0, 200.0), 2.0, &mut cursor, bounds, true);
+        assert!(vc.is_touch_owned(TouchId(2)));
+        vc.process_fs_touch(TouchId(2), TouchPhase::Move, Pos2::new(220.0, 190.0), 2.05, &mut cursor, bounds, false);
+        assert!(vc.moved);
+        assert!((cursor.x - (400.0 + 20.0 * VIRTUAL_CURSOR_SENSITIVITY)).abs() < 1e-3);
+        assert!((cursor.y - (200.0 - 10.0 * VIRTUAL_CURSOR_SENSITIVITY)).abs() < 1e-3);
+        vc.clear_frame_edges();
+        vc.process_fs_touch(TouchId(2), TouchPhase::End, Pos2::new(220.0, 190.0), 2.1, &mut cursor, bounds, false);
+        assert!(!vc.lmb_clicked && !vc.rmb_clicked);
+        assert!(!vc.is_touch_owned(TouchId(2)));
+
+        // 3. 1-finger short tap fires LMB click (both pressed & released edges).
+        vc.clear_frame_edges();
+        vc.process_fs_touch(TouchId(3), TouchPhase::Start, Pos2::new(300.0, 200.0), 3.0, &mut cursor, bounds, true);
+        vc.process_fs_touch(TouchId(3), TouchPhase::End, Pos2::new(302.0, 201.0), 3.12, &mut cursor, bounds, false);
+        assert!(vc.lmb_clicked && vc.lmb_pressed && vc.lmb_released && !vc.lmb_down);
+
+        // 4. Double-tap + drag within window holds LMB while moving and releases on lift.
+        vc.clear_frame_edges();
+        vc.process_fs_touch(TouchId(4), TouchPhase::Start, Pos2::new(305.0, 202.0), 3.25, &mut cursor, bounds, true);
+        assert!(vc.fs_double_tap_drag && vc.lmb_pressed && vc.lmb_down);
+        vc.clear_frame_edges();
+        vc.process_fs_touch(TouchId(4), TouchPhase::Move, Pos2::new(340.0, 202.0), 3.35, &mut cursor, bounds, false);
+        assert!(vc.lmb_down && vc.moved);
+        vc.clear_frame_edges();
+        vc.process_fs_touch(TouchId(4), TouchPhase::End, Pos2::new(340.0, 202.0), 3.45, &mut cursor, bounds, false);
+        assert!(!vc.lmb_down && vc.lmb_released && !vc.lmb_clicked && !vc.fs_double_tap_drag);
+
+        // 5. Stationary 1-finger long-press fires RMB click without LMB click on lift.
+        vc.clear_frame_edges();
+        vc.process_fs_touch(TouchId(5), TouchPhase::Start, Pos2::new(300.0, 200.0), 5.0, &mut cursor, bounds, true);
+        assert!(vc.fs_long_press_pending());
+        assert!(!vc.tick_fs_long_press(5.0 + VIRTUAL_CURSOR_LONG_PRESS_S - 0.05));
+        assert!(vc.tick_fs_long_press(5.0 + VIRTUAL_CURSOR_LONG_PRESS_S + 0.02));
+        assert!(vc.rmb_clicked && !vc.lmb_clicked);
+        vc.clear_frame_edges();
+        vc.process_fs_touch(TouchId(5), TouchPhase::End, Pos2::new(300.0, 200.0), 5.5, &mut cursor, bounds, false);
+        assert!(!vc.lmb_clicked && !vc.rmb_clicked);
+
+        // 6. 2-finger short tap fires RMB click without LMB click or cursor jump.
+        let cursor_before_2f = cursor;
+        vc.clear_frame_edges();
+        vc.process_fs_touch(TouchId(6), TouchPhase::Start, Pos2::new(250.0, 200.0), 6.0, &mut cursor, bounds, true);
+        vc.process_fs_touch(TouchId(7), TouchPhase::Start, Pos2::new(310.0, 200.0), 6.03, &mut cursor, bounds, true);
+        vc.process_fs_touch(TouchId(6), TouchPhase::End, Pos2::new(252.0, 201.0), 6.14, &mut cursor, bounds, false);
+        assert!(!vc.rmb_clicked && !vc.lmb_clicked, "RMB waits until both fingers lift");
+        vc.process_fs_touch(TouchId(7), TouchPhase::End, Pos2::new(312.0, 201.0), 6.16, &mut cursor, bounds, false);
+        assert!(vc.rmb_clicked && !vc.lmb_clicked);
+        assert_eq!(cursor, cursor_before_2f);
+
+        // 7. 2-finger drag emits scroll delta and does NOT fire RMB click on lift.
+        vc.clear_frame_edges();
+        vc.process_fs_touch(TouchId(8), TouchPhase::Start, Pos2::new(250.0, 200.0), 7.0, &mut cursor, bounds, true);
+        vc.process_fs_touch(TouchId(9), TouchPhase::Start, Pos2::new(310.0, 200.0), 7.01, &mut cursor, bounds, true);
+        vc.process_fs_touch(TouchId(8), TouchPhase::Move, Pos2::new(250.0, 170.0), 7.05, &mut cursor, bounds, false);
+        vc.process_fs_touch(TouchId(9), TouchPhase::Move, Pos2::new(310.0, 170.0), 7.05, &mut cursor, bounds, false);
+        assert!(vc.fs_scroll_delta.y < -10.0, "expected upward scroll delta, got {:?}", vc.fs_scroll_delta);
+        vc.clear_frame_edges();
+        vc.process_fs_touch(TouchId(8), TouchPhase::End, Pos2::new(250.0, 170.0), 7.12, &mut cursor, bounds, false);
+        vc.process_fs_touch(TouchId(9), TouchPhase::End, Pos2::new(310.0, 170.0), 7.13, &mut cursor, bounds, false);
+        assert!(!vc.rmb_clicked && !vc.lmb_clicked);
+
+        // 8. Holding R button + dragging emits rmb_drag_delta (camera orbit) without firing RMB click on release.
+        let cursor_before_orbit = cursor;
+        vc.clear_frame_edges();
+        vc.begin_rmb(Some(TouchId(10)));
+        vc.process_fs_touch(TouchId(11), TouchPhase::Start, Pos2::new(400.0, 200.0), 8.0, &mut cursor, bounds, true);
+        vc.process_fs_touch(TouchId(11), TouchPhase::Move, Pos2::new(430.0, 185.0), 8.05, &mut cursor, bounds, false);
+        assert_eq!(vc.rmb_drag_delta, Vec2::new(30.0, -15.0));
+        assert_eq!(cursor, cursor_before_orbit, "R-hold drag must rotate camera, not move arrow");
+        vc.process_fs_touch(TouchId(11), TouchPhase::End, Pos2::new(430.0, 185.0), 8.1, &mut cursor, bounds, false);
+        vc.end_rmb(true);
+        assert!(!vc.rmb_clicked, "releasing R after dragging must not pop up context menu");
+
+        // 9. Tapping R button without dragging fires RMB click cleanly.
+        vc.clear_frame_edges();
+        vc.begin_rmb(Some(TouchId(12)));
+        vc.end_rmb(true);
+        assert!(vc.rmb_clicked);
     }
 
     #[test]
@@ -13169,14 +14952,19 @@ mod tests {
         let mut st = DynamicThumbstickState::default();
         assert!(st.is_first_touch);
         assert_eq!(st.first_touch_morph(), 0.0);
+        assert!((st.start_disc_size(&m) - m.outer_ring_size).abs() < 1e-4);
         st.on_touch_began(Pos2::new(100.0, 200.0), false);
         assert!(!st.is_first_touch);
+        // Once the finger drags (`touch_moved`), no origin bubble may paint over the trailing dots.
         st.on_touch_moved(Pos2::new(100.0, 200.0), Pos2::new(140.0, 200.0));
         assert!(st.touch_moved);
+        assert_eq!(st.start_disc_size(&m), 0.0);
         st.step(0.25);
         assert!(st.first_touch_morph() > 0.7);
         assert!(st.fade_alpha > 0.99);
+        assert_eq!(st.start_disc_size(&m), 0.0);
         st.on_touch_ended();
+        assert_eq!(st.start_disc_size(&m), 0.0);
         st.step(0.20);
         assert!(st.fade_alpha < 0.01);
 

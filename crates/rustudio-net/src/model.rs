@@ -124,7 +124,7 @@ pub fn prepare(op: RepOp) -> PreparedOp {
         RepOp::Event { id, name, args } => PreparedOp::Event { id, name, args },
         RepOp::StreamInfo { region, radius } => PreparedOp::StreamInfo { region, radius },
         RepOp::StreamRegions(regions) => PreparedOp::StreamRegions(regions),
-        RepOp::JoinDataBegin | RepOp::Presence { .. } | RepOp::Unhandled { .. } | RepOp::Terrain { .. } => PreparedOp::Other,
+        RepOp::JoinDataBegin | RepOp::Presence { .. } | RepOp::Ping(_) | RepOp::Unhandled { .. } | RepOp::Terrain { .. } => PreparedOp::Other,
     }
 }
 

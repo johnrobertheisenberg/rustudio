@@ -19,7 +19,12 @@ use crate::anim_editor::ui_dialogs::{
     show_active_dialog, show_inactive_cover, show_start_screen, show_toasts, DialogOutcome,
 };
 use crate::anim_editor::ui_menus::{show_settings_menu, MenuCommand};
-use crate::anim_editor::ui_timeline::{TimelineMetrics, TIMELINE_RULER_HEIGHT};
+use crate::anim_editor::ui_timeline::{timeline_ruler_height, TimelineMetrics};
+
+/// Temp-data key (`egui::Rect`) storing the Animation Editor timeline ruler,
+/// scrubber, and horizontal zoom-bar region so mobile `TouchScroll` passes
+/// horizontal drags directly to playhead scrubbing without intercepting them.
+pub const ANIM_TIMELINE_NO_SCROLL_RECT_KEY: &str = "anim_timeline_no_scroll_rect";
 
 /// Per-frame side effects emitted by [`show_animation_editor_panel`] for the host editor.
 #[derive(Debug, Default)]
@@ -43,11 +48,17 @@ pub fn show_animation_editor_panel(
     let panel_rect = ui.available_rect_before_wrap();
 
     if is_playing_game {
+        ui.ctx().data_mut(|d| {
+            d.remove::<Rect>(egui::Id::new(ANIM_TIMELINE_NO_SCROLL_RECT_KEY));
+        });
         show_inactive_cover(ui, "Animation Editor is unavailable while playing.", &theme);
         return result;
     }
 
     if state.rig_cache.root_ref.is_none() || state.animation_data.is_none() {
+        ui.ctx().data_mut(|d| {
+            d.remove::<Rect>(egui::Id::new(ANIM_TIMELINE_NO_SCROLL_RECT_KEY));
+        });
         if let Some(name) = show_start_screen(ui, state, &theme) {
             result.menu_cmd = Some(MenuCommand::CreateNew(name));
         }
@@ -232,8 +243,10 @@ pub fn show_animation_editor_panel(
     // In wide panels, place the mode/tool pills in the top 24px bar right of
     // ControlPanel so the timeline ruler stays a compact 22px strip instead of
     // stretching across 48px. On narrow panels, keep the pills in Column 1.
+    // On touch/mobile devices, expand the ruler to 36dp so scrubbing fingers
+    // don't slip into the dopesheet marquee area.
     let wide_top_bar = center_rect.width() >= 250.0;
-    let ruler_h = TIMELINE_RULER_HEIGHT;
+    let ruler_h = timeline_ruler_height();
 
     let mut apply_tracklist_action =
         |act: crate::anim_editor::ui_tracklist::TrackListAction,
@@ -358,6 +371,13 @@ pub fn show_animation_editor_panel(
         Pos2::new(center_rect.min.x, timeline_rect.max.y),
         Pos2::new(center_rect.max.x, zoom_bar_rect.min.y),
     );
+    let no_scroll_rect = timeline_rect.union(zoom_bar_rect);
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(
+            egui::Id::new(ANIM_TIMELINE_NO_SCROLL_RECT_KEY),
+            no_scroll_rect,
+        );
+    });
 
     let metrics = TimelineMetrics::from_state(timeline_rect, state);
     let header_changed = ui
@@ -564,7 +584,7 @@ fn advance_playback(state: &mut EditorState, dt: f32) -> bool {
 fn handle_shortcuts(ctx: &egui::Context, state: &mut EditorState) -> bool {
     let mut needs_step = false;
 
-    ctx.input(|i| {
+    ctx.input_mut(|i| {
         let ctrl = i.modifiers.ctrl || i.modifiers.command;
         let shift = i.modifiers.shift;
 
@@ -587,17 +607,26 @@ fn handle_shortcuts(ctx: &egui::Context, state: &mut EditorState) -> bool {
             }
         }
 
-        // Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y: Undo / Redo
-        if ctrl && i.key_pressed(Key::Z) {
-            if shift {
-                crate::anim_editor::history::redo(state);
-            } else {
-                crate::anim_editor::history::undo(state);
+        // Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y: Undo / Redo (consume so viewport_dragger
+        // never fires a second undo/redo on the same frame).
+        let redo_shift_z = shift
+            && (i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::Z)
+                || i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, Key::Z));
+        let undo_z = !redo_shift_z
+            && (i.consume_key(egui::Modifiers::COMMAND, Key::Z)
+                || i.consume_key(egui::Modifiers::CTRL, Key::Z));
+        let redo_y = !redo_shift_z
+            && !undo_z
+            && (i.consume_key(egui::Modifiers::COMMAND, Key::Y)
+                || i.consume_key(egui::Modifiers::CTRL, Key::Y));
+        if redo_shift_z || redo_y {
+            if crate::anim_editor::history::redo(state) {
+                needs_step = true;
             }
-            needs_step = true;
-        } else if ctrl && i.key_pressed(Key::Y) {
-            crate::anim_editor::history::redo(state);
-            needs_step = true;
+        } else if undo_z {
+            if crate::anim_editor::history::undo(state) {
+                needs_step = true;
+            }
         }
 
         // Ctrl+C / Ctrl+V / Ctrl+X
@@ -748,10 +777,7 @@ fn draw_scrubber_overlay(
         return;
     }
 
-    let pad = metrics.left_pad;
-    let usable_w = (timeline_rect.width() - metrics.left_pad - metrics.right_pad).max(1.0);
-    let span = (metrics.end_tick - metrics.start_tick).max(1) as f32;
-    let x = timeline_rect.min.x + pad + ((playhead - metrics.start_tick) as f32 / span) * usable_w;
+    let x = metrics.tick_to_x(playhead);
 
     let painter = ui.painter_at(Rect::from_min_max(
         timeline_rect.min,
@@ -797,14 +823,8 @@ fn show_scale_controls_overlay(
     }
 
     let mut modified = false;
-    let pad = metrics.left_pad;
-    let usable_w = (body_rect.width() - metrics.left_pad - metrics.right_pad).max(1.0);
-    let span = (metrics.end_tick - metrics.start_tick).max(1) as f32;
-    let to_x =
-        |t: Tick| body_rect.min.x + pad + ((t - metrics.start_tick) as f32 / span) * usable_w;
-
-    let left_x = to_x(earliest) - SCALE_CONTROLS_PADDING;
-    let right_x = to_x(latest) + SCALE_CONTROLS_PADDING;
+    let left_x = metrics.tick_to_x(earliest) - SCALE_CONTROLS_PADDING;
+    let right_x = metrics.tick_to_x(latest) + SCALE_CONTROLS_PADDING;
 
     let painter = ui.painter_at(body_rect);
     let bar_col = theme.scale_controls_main;
@@ -839,9 +859,7 @@ fn show_scale_controls_overlay(
         }
         if resp.dragged() {
             if let Some(pos) = ui.ctx().pointer_latest_pos() {
-                let raw_t = metrics.start_tick as f32
-                    + ((pos.x - (body_rect.min.x + pad)) / usable_w) * span;
-                let target_t = clamp_tick(raw_t.round() as Tick);
+                let target_t = clamp_tick(metrics.x_to_tick(pos.x));
                 crate::anim_editor::ops::update_keyframe_scale(state, target_t);
                 modified = true;
             }

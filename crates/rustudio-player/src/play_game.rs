@@ -519,11 +519,12 @@ fn scroll_by(rt: &rustudio_engine::runtime::Runtime, r: Ref, d: [f32; 2]) {
         return;
     };
     let delta = glam::Vec2::new(d[0], d[1]) * mech::GUI_SCROLL_PX_PER_POINT;
+    let clamped = cur.clamp(glam::Vec2::ZERO, max);
     let mut m = scrolls_mut(&rt.lua);
-    let fresh = SmoothScroll { pos: cur, vel: glam::Vec2::ZERO, target: cur, written: cur, acc: 0.0 };
+    let fresh = SmoothScroll { pos: clamped, vel: glam::Vec2::ZERO, target: clamped, written: cur, acc: 0.0 };
     let s = m.0.entry(r).or_insert(fresh);
-    if s.written != cur {
-        *s = SmoothScroll { pos: cur, vel: glam::Vec2::ZERO, target: cur, written: cur, acc: 0.0 };
+    if (s.written - cur).abs().max_element() > 1e-3 {
+        *s = SmoothScroll { pos: clamped, vel: glam::Vec2::ZERO, target: clamped, written: cur, acc: 0.0 };
     }
     s.target = (s.target + delta).clamp(glam::Vec2::ZERO, max);
 }
@@ -561,7 +562,7 @@ pub fn step_smooth_scrolls(rt: &rustudio_engine::runtime::Runtime, dt: f32) {
         let next = {
             let mut m = scrolls_mut(lua);
             let Some(s) = m.0.get_mut(&r) else { continue };
-            let Some((_, max)) = range.filter(|(now, _)| *now == s.written) else {
+            let Some((_, max)) = range.filter(|(now, _)| (*now - s.written).abs().max_element() <= 1e-3) else {
                 // Gone, or a script moved the canvas.
                 m.0.remove(&r);
                 continue;
@@ -569,8 +570,10 @@ pub fn step_smooth_scrolls(rt: &rustudio_engine::runtime::Runtime, dt: f32) {
             s.target = s.target.clamp(glam::Vec2::ZERO, max);
             s.acc += dt.max(0.0);
             let frame = 1.0 / 60.0;
+            let mut stepped = false;
             while s.acc >= frame * 0.999 {
                 s.acc -= frame;
+                stepped = true;
                 let want = (s.target - s.pos) * mech::GUI_SCROLL_EASE_PULL;
                 s.vel += (want - s.vel) * mech::GUI_SCROLL_EASE_BLEND;
                 s.pos += s.vel;
@@ -580,17 +583,34 @@ pub fn step_smooth_scrolls(rt: &rustudio_engine::runtime::Runtime, dt: f32) {
                 s.pos = held;
             }
             let done = (s.target - s.pos).abs().max_element() < 0.5 && s.vel.abs().max_element() < 0.5;
-            let out = if done { s.target } else { s.pos.round() };
-            let changed = out != s.written;
-            s.written = out;
-            if done {
-                m.0.remove(&r);
+            if !stepped && !done {
+                // At >60 Hz, don't round and write an unstepped fractional pos (e.g. max=348.5 -> 349.0),
+                // which would clamp back to max and make the next frame think a script cancelled the scroll.
+                None
+            } else {
+                let out = if done {
+                    s.target.clamp(glam::Vec2::ZERO, max)
+                } else {
+                    s.pos.round().clamp(glam::Vec2::ZERO, max)
+                };
+                let changed = (out - s.written).abs().max_element() > 1e-4;
+                s.written = out;
+                if done {
+                    m.0.remove(&r);
+                }
+                changed.then_some(out)
             }
-            changed.then_some(out)
         };
         if let Some(v) = next {
             if let Ok(u) = lua.create_userdata(rustudio_engine::ltypes::LVector2(v)) {
                 rt.set(r, "CanvasPosition", Value::UserData(u));
+            }
+            // Keep `s.written` synced with the clamped DOM CanvasPosition so a subtle
+            // range clamp never falsely cancels the active glide on the next frame.
+            if let Some((actual, _)) = scroll_range(rt, r) {
+                if let Some(s) = scrolls_mut(lua).0.get_mut(&r) {
+                    s.written = actual;
+                }
             }
         }
     }
@@ -737,31 +757,90 @@ impl Game {
                 }
             }
         }
-        if let Some(msg) = pc::take_kick() {
-            if let Some(s) = self.play.as_mut() {
-                if s.game.kicked.is_none() {
-                    s.game.kicked = Some(msg.clone());
-                    // The client left: the server sees the player go, as in
-                    // Studio: the kick logged, CharacterRemoving, then
-                    // PlayerRemoving(player, Enum.PlayerExitReason.CreatorKick).
-                    self.error(format!("Server Kick Message: {msg}; Metadata:"));
-                    let model = self.play.as_ref().and_then(|s| s.character.as_ref()).map(|c| c.model);
-                    if let Some(m) = model {
-                        self.fire_character_removing(m);
+        if let Some((kicked_ref, msg)) = pc::take_kick() {
+            // Match the kicked player's slot (supporting both server and client Refs).
+            let target_slot: Option<usize> = self.play.as_ref().and_then(|s| {
+                let kr = kicked_ref?;
+                if s.player == kr || s.map.c2s.get(&kr).copied() == Some(s.player) {
+                    return Some(s.active_client);
+                }
+                for (idx, slot) in s.client_slots.iter().enumerate() {
+                    if let Some(st) = slot.as_ref() {
+                        if st.player == kr || st.map.c2s.get(&kr).copied() == Some(st.player) {
+                            return Some(idx);
+                        }
                     }
-                    let players = self.doc.find_child(self.doc.dom.root_ref(), "Players");
-                    if let Some(ps) = players {
-                        self.with_side(Side::Server, |rt, _, _| {
+                }
+                None
+            });
+            let prev_slot = self.play.as_ref().map(|s| s.active_client).unwrap_or(0);
+            if let Some(slot_idx) = target_slot {
+                self.swap_client(slot_idx);
+            }
+            let already_kicked = self.play.as_ref().is_some_and(|s| s.game.kicked.is_some());
+            if !already_kicked {
+                self.release_server_tool();
+                self.release_client_tool();
+                self.end_client_tool_mouse();
+                if let Some(s) = self.play.as_mut() {
+                    s.game.kicked = Some(msg.clone());
+                    s.game.world_mouse = Default::default();
+                    let active = s.active_client;
+                    if let Some(win) = s.client_windows.get_mut(active) {
+                        win.kicked = Some(msg.clone());
+                        win.mouse_behavior = 0;
+                        win.game_grab = None;
+                    }
+                }
+                self.game_grab = None;
+                let kicked_player = self.play.as_ref().map(|s| s.player).unwrap_or(player);
+                self.error(format!("Server Kick Message: {msg}; Metadata:"));
+                // Update client GuiService error state and fire ErrorMessageChanged.
+                let msg_for_lua = msg.clone();
+                self.with_side(Side::Client, |rt, _, _| {
+                    if let Ok(f) = rt.lua.globals().get::<mlua::Function>("__rs_set_gui_error") {
+                        let code = rt
+                            .lua
+                            .load("return Enum.ConnectionError.DisconnectLuaKick")
+                            .eval::<Value>()
+                            .unwrap_or(Value::Nil);
+                        let _ = f.call::<()>((code, msg_for_lua));
+                        rt.dispatch();
+                    }
+                });
+                let model = self.play.as_ref().and_then(|s| s.character.as_ref()).map(|c| c.model);
+                if let Some(m) = model {
+                    self.fire_character_removing(m);
+                }
+                let players = self.doc.find_child(self.doc.dom.root_ref(), "Players");
+                if let Some(ps) = players {
+                    self.with_side(Side::Server, |rt, _, _| {
+                        let reason = rt
+                            .lua
+                            .load("return Enum.PlayerExitReason.CreatorKick")
+                            .eval::<Value>()
+                            .unwrap_or(Value::Nil);
+                        rt.fire(ps, "PlayerRemoving", vec![rt.inst(kicked_player), reason]);
+                        rt.dispatch();
+                    });
+                    let client_pair = self.play.as_ref().and_then(|s| {
+                        Some((s.map.s2c.get(&ps).copied()?, s.map.s2c.get(&kicked_player).copied()?))
+                    });
+                    if let Some((cps, cp)) = client_pair {
+                        self.with_side(Side::Client, |rt, _, _| {
                             let reason = rt
                                 .lua
                                 .load("return Enum.PlayerExitReason.CreatorKick")
                                 .eval::<Value>()
                                 .unwrap_or(Value::Nil);
-                            rt.fire(ps, "PlayerRemoving", vec![rt.inst(player), reason]);
+                            rt.fire(cps, "PlayerRemoving", vec![rt.inst(cp), reason]);
                             rt.dispatch();
                         });
                     }
                 }
+            }
+            if target_slot.is_some() {
+                self.swap_client(prev_slot);
             }
         }
     }
@@ -1633,10 +1712,23 @@ impl Game {
         let Some(s) = self.play.as_ref() else { return };
         let Some(e) = s.game.equipped.as_ref() else { return };
         let model = s.character.as_ref().filter(|c| !c.dead).map(|c| c.model);
-        let held = model.is_some_and(|m| {
+        let held_server = model.is_some_and(|m| {
             self.doc.dom.get_by_ref(e.tool).map(|i| i.parent()) == Some(m)
         });
-        if held {
+        // Also detect client-side unequip of a server-backed tool so its scoped
+        // PlayerMouse disconnects immediately instead of firing while unequipped.
+        let held_client = s
+            .other_doc
+            .as_ref()
+            .zip(model.and_then(|m| s.map.s2c.get(&m).copied()))
+            .zip(s.map.s2c.get(&e.tool).copied())
+            .is_none_or(|((cd, cm), ct)| cd.dom.get_by_ref(ct).map(|i| i.parent()) == Some(cm));
+        if held_server && held_client {
+            return;
+        }
+        if held_server && !held_client {
+            self.release_server_tool();
+            self.end_client_tool_mouse();
             return;
         }
         self.release_server_tool();
@@ -1860,10 +1952,17 @@ impl Game {
     pub(super) fn client_tool_pose(&self, pose: &[(Ref, Xform)]) -> Vec<(Ref, Xform)> {
         let Some(s) = self.play.as_ref() else { return Vec::new() };
         let (Some(e), Some(cd)) = (s.game.client_tool.as_ref(), s.other_doc.as_ref()) else { return Vec::new() };
-        let grip = match cd.prop(e.tool, "Grip") {
-            Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
-            _ => Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
-        };
+        let rg = rustudio_engine::tool_grip::right_grip_of(cd, e.tool);
+        let grip = rg
+            .and_then(|w| match cd.prop(w, "C1") {
+                Some(Variant::CFrame(cf)) => Some(Xform::from_cframe(&cf)),
+                _ => None,
+            })
+            .or_else(|| match cd.prop(e.tool, "Grip") {
+                Some(Variant::CFrame(cf)) => Some(Xform::from_cframe(&cf)),
+                _ => None,
+            })
+            .unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
         let Some(hand) = self.grip_frame(pose) else { return Vec::new() };
         use rustudio_engine::ltypes::{cf_inv, cf_mul};
         let handle_xf = cf_mul(&hand, &cf_inv(&grip));
@@ -2059,7 +2158,24 @@ impl Game {
                 }
                 c0
             });
-        let grip = rg
+        // Prefer client-side RightGrip.C1 / Tool.Grip mutations when a LocalScript
+        // animates tool grips (e.g. classic Pizza eating animation) without replicating.
+        let client_grip = s
+            .other_doc
+            .as_ref()
+            .zip(s.map.s2c.get(&e.tool).copied())
+            .and_then(|(cd, ct)| {
+                let crg = rustudio_engine::tool_grip::right_grip_of(cd, ct);
+                crg.and_then(|w| match cd.prop(w, "C1") {
+                    Some(Variant::CFrame(cf)) => Some(Xform::from_cframe(&cf)),
+                    _ => None,
+                })
+                .or_else(|| match cd.prop(ct, "Grip") {
+                    Some(Variant::CFrame(cf)) => Some(Xform::from_cframe(&cf)),
+                    _ => None,
+                })
+            });
+        let server_grip = rg
             .and_then(|w| match d.prop(w, "C1") {
                 Some(Variant::CFrame(cf)) => Some(Xform::from_cframe(&cf)),
                 _ => None,
@@ -2067,11 +2183,16 @@ impl Game {
             .or_else(|| match d.prop(e.tool, "Grip") {
                 Some(Variant::CFrame(cf)) => Some(Xform::from_cframe(&cf)),
                 _ => None,
-            })
-            .unwrap_or(Xform {
+            });
+        let grip = match (client_grip, server_grip) {
+            (Some(cg), Some(sg)) if !cg.pos.abs_diff_eq(sg.pos, 1e-4) || !cg.rot.abs_diff_eq(sg.rot, 1e-4) => cg,
+            (_, Some(sg)) => sg,
+            (Some(cg), None) => cg,
+            (None, None) => Xform {
                 pos: Vec3::ZERO,
                 rot: Mat3::IDENTITY,
-            });
+            },
+        };
         use rustudio_engine::ltypes::{cf_inv, cf_mul};
         let handle_xf = cf_mul(&cf_mul(&hand_xf, &c0), &cf_inv(&grip));
         e.offsets
@@ -3282,7 +3403,11 @@ impl Game {
         let Some(side) = self
             .play
             .as_ref()
-            .filter(|p| p.mode == RunMode::Play && p.showing == Side::Client)
+            .filter(|p| {
+                p.mode == RunMode::Play
+                    && p.showing == Side::Client
+                    && !rustudio_core::profiler::pixel_inspect::armed()
+            })
             .map(|p| p.showing)
         else {
             if let Some(s) = self.play.as_mut() {
@@ -3540,7 +3665,11 @@ impl Game {
         // LegacyChat) is drawn on the engine GUI path via CoreGui (either real
         // Roblox CoreScripts or the native players_chat_ui.luau fallback).
         if let Some(s) = self.play.as_ref().and_then(|s| s.game.kicked.clone()) {
-            draw_kicked(&painter, rect, &s);
+            if draw_kicked_interactive(ui, &painter, rect, &s) {
+                if let Some(st) = self.play.as_mut() {
+                    st.game.leave_request = true;
+                }
+            }
         }
         // Handle fallback TopBar Pause Menu / Emotes requests from players_chat_ui.luau
         let (want_pause_menu, want_emotes) = {
@@ -3624,6 +3753,9 @@ impl Game {
                     }
                 }
                 if !menu {
+                    let tool_latched = self.play.as_ref().is_some_and(|s| {
+                        s.game.active_server_tool.is_some() || s.game.active_client_tool.is_some()
+                    });
                     let mut make_touch_ptr = |gpos: egui::Pos2, click: bool| -> Pointer {
                         let win_pos = self.gui_pos_to_window(gpos);
                         let ray = self.cam.ray(rect, win_pos);
@@ -3650,6 +3782,17 @@ impl Game {
                     };
                     for (ev, gpe) in &touch_events {
                         if *gpe {
+                            // Even if an End arrives over GUI, release a latched touch tool hold
+                            // (without injecting spurious Button1Up on ordinary GUI/hotbar taps).
+                            if (tool_latched || buttons.iter().any(|(b, down)| *b == 1 && *down))
+                                && matches!(
+                                    ev,
+                                    crate::touch::TouchEvent::LongPress { state: crate::touch::GestureState::End, .. }
+                                        | crate::touch::TouchEvent::Ended { .. }
+                                )
+                            {
+                                buttons.push((1, false));
+                            }
                             continue;
                         }
                         match ev {
@@ -3677,6 +3820,16 @@ impl Game {
                             _ => {}
                         }
                     }
+                }
+                // Safety valve: if no fingers are active (or menu opened), release any latched
+                // tool activation so a dropped touchcancel never locks swords/tools after 1 click.
+                if (menu || !self.multi_touch.has_active())
+                    && self.play.as_ref().is_some_and(|s| {
+                        s.game.active_server_tool.is_some() || s.game.active_client_tool.is_some()
+                    })
+                    && !buttons.iter().any(|(b, down)| *b == 1 && !*down)
+                {
+                    buttons.push((1, false));
                 }
             } else if let Some((centre, screen)) = self.touch_frame() {
                 let (alt, shift, down, t) = ctx.input(|i| (i.modifiers.alt, i.modifiers.shift, i.pointer.primary_down(), i.time));
@@ -3955,7 +4108,7 @@ impl Game {
     }
 }
 
-/// Studio's "Disconnected" dialog after Player:Kick.
+/// Studio's "Disconnected" dialog after Player:Kick (paint-only fallback).
 pub(crate) fn draw_kicked(painter: &egui::Painter, rect: Rect, msg: &str) {
     painter.rect_filled(rect, 0.0, Color32::from_black_alpha(110));
     let body = if msg.is_empty() {
@@ -3969,6 +4122,36 @@ pub(crate) fn draw_kicked(painter: &egui::Painter, rect: Rect, msg: &str) {
     painter.rect_filled(r, 8.0, Color32::from_rgb(35, 37, 39));
     painter.text(r.min + egui::vec2(20.0, 18.0), egui::Align2::LEFT_TOP, "Disconnected", egui::FontId::proportional(18.0), Color32::WHITE);
     painter.galley(r.min + egui::vec2(20.0, 50.0), g, Color32::WHITE);
+}
+
+/// Interactive "Disconnected" dialog after Player:Kick; returns true when the
+/// user clicks Leave to exit Play cleanly.
+pub(crate) fn draw_kicked_interactive(ui: &mut egui::Ui, painter: &egui::Painter, rect: Rect, msg: &str) -> bool {
+    painter.rect_filled(rect, 0.0, Color32::from_black_alpha(130));
+    let body = if msg.is_empty() {
+        "You have been kicked by this experience or its moderators.".to_string()
+    } else {
+        format!("You have been kicked by this experience or its moderators. Moderation message:\n\n{msg}")
+    };
+    let g = painter.layout(body, egui::FontId::proportional(15.0), Color32::from_gray(220), 310.0);
+    let size = egui::vec2(350.0, g.size().y + 124.0);
+    let r = Rect::from_center_size(rect.center(), size);
+    painter.rect_filled(r, 8.0, Color32::from_rgb(35, 37, 39));
+    painter.text(r.min + egui::vec2(20.0, 18.0), egui::Align2::LEFT_TOP, "Disconnected", egui::FontId::proportional(18.0), Color32::WHITE);
+    painter.galley(r.min + egui::vec2(20.0, 50.0), g, Color32::WHITE);
+    let btn = Rect::from_min_size(
+        egui::pos2(r.center().x - 64.0, r.max.y - 46.0),
+        egui::vec2(128.0, 32.0),
+    );
+    let resp = ui.interact(btn, ui.id().with("kicked_leave_btn"), egui::Sense::click());
+    let bg = if resp.hovered() {
+        Color32::from_rgb(80, 84, 90)
+    } else {
+        Color32::from_rgb(57, 59, 61)
+    };
+    painter.rect_filled(btn, 6.0, bg);
+    painter.text(btn.center(), egui::Align2::CENTER_CENTER, "Leave", egui::FontId::proportional(15.0), Color32::WHITE);
+    resp.clicked()
 }
 
 impl GameState {
@@ -4847,6 +5030,52 @@ mod world_mouse_tests {
             Some(Variant::BrickColor(BrickColor::BrightRed))
         );
         assert_eq!(game.doc.prop(player, "Team"), Some(Variant::Ref(stage2_team)));
+        game.stop_play(&mut ());
+    }
+
+    #[test]
+    fn smooth_scroll_up_from_fractional_bottom_at_high_hz() {
+        use rbx_dom_weak::types::{UDim, UDim2, Vector2};
+
+        let mut game = Game::new(None);
+        game.start_play_joined();
+        let cp = game.with_side(rustudio_engine::runtime::Side::Client, |client_rt, _, _| {
+            let sf_ref = {
+                let mut w = rustudio_engine::runtime::world(&client_rt.lua).unwrap();
+                let root = w.d().dom.root_ref();
+                let sg = w.d().find_child(root, "StarterGui").unwrap();
+                let screen = w.doc.as_mut().unwrap().dom.insert(sg, InstanceBuilder::new("ScreenGui").with_name("ScrollTest"));
+                let r = w.doc.as_mut().unwrap().dom.insert(
+                    screen,
+                    InstanceBuilder::new("ScrollingFrame")
+                        .with_name("SF")
+                        .with_property("Size", Variant::UDim2(UDim2::new(UDim::new(0.0, 409), UDim::new(0.0, 258))))
+                        .with_property("CanvasSize", Variant::UDim2(UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, 607))))
+                        .with_property("CanvasPosition", Variant::Vector2(Vector2::new(0.0, 348.5))),
+                );
+                w.input.gui_layout.insert(
+                    r,
+                    rustudio_engine::gui::GuiBox {
+                        size: [409.0, 258.3],
+                        canvas: Some([409.0, 606.8]),
+                        window: Some([409.0, 258.3]),
+                        ..Default::default()
+                    },
+                );
+                r
+            };
+            // Scroll up 200 px from fractional bottom (348.5) at 144 Hz (dt < 1/60): must NOT get stuck!
+            scroll_by(client_rt, sf_ref, [0.0, -200.0]);
+            for _ in 0..180 {
+                step_smooth_scrolls(client_rt, 1.0 / 144.0);
+            }
+            let w = rustudio_engine::runtime::world(&client_rt.lua).unwrap();
+            match w.d().prop(sf_ref, "CanvasPosition") {
+                Some(Variant::Vector2(v)) => v.y,
+                other => panic!("unexpected CanvasPosition: {other:?}"),
+            }
+        }).unwrap();
+        assert!((cp - 148.5).abs() < 0.5, "ScrollingFrame did not reach target 148.5 from 348.5 (got cp.y={cp})");
         game.stop_play(&mut ());
     }
 }
