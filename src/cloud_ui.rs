@@ -148,7 +148,7 @@ enum Msg {
     /// Team Create is on: Studio would join, not download.
     TeamCreateOn(Box<CloudOrigin>),
     Status(u64, TeamCreateStatus),
-    SaveFinished(SaveJob, Result<SaveOutcome, String>),
+    SaveFinished(SaveJob, Result<Option<SaveOutcome>, String>),
     AnnotationUserNames(Vec<(u64, String)>),
     Done,
 }
@@ -173,6 +173,11 @@ struct SaveJob {
     source_place_name: String,
     origin: Option<CloudOrigin>,
     asset_approval: bool,
+    permissions_only: bool,
+    permission_candidates: Vec<u64>,
+    permission_selected: std::collections::BTreeSet<u64>,
+    permission_confirmed: Vec<u64>,
+    approved_account: Option<u64>,
     asset_remap: rustudio_core::local_assets::Remap,
     asset_cancel: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -347,6 +352,7 @@ pub struct CloudUi {
     save_pending: bool,
     pending_asset_save: Option<(SaveJob, bool, Vec<String>)>,
     active_asset_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    active_asset_context: Option<(u64, Option<u64>)>,
     upload_mode: Option<(u64, VersionType)>,
     upload_result: Option<Result<Option<u64>, String>>,
     pub save_error: Option<String>,
@@ -537,6 +543,7 @@ impl CloudUi {
             save_pending: false,
             pending_asset_save: None,
             active_asset_cancel: None,
+            active_asset_context: None,
             upload_mode: None,
             upload_result: None,
             save_error: None,
@@ -808,7 +815,8 @@ impl CloudUi {
         self.save_error = None;
         self.conflict = None;
         self.save_pending = true;
-        self.active_asset_cancel = job.asset_approval.then(|| job.asset_cancel.clone());
+        self.active_asset_cancel = (job.asset_approval || !job.permission_selected.is_empty()).then(|| job.asset_cancel.clone());
+        self.active_asset_context = self.active_asset_cancel.as_ref().map(|_| (job.document, job.approved_account));
         let (mut dom, roots) = doc.save_snapshot();
         let avatar_type = (job.vt == VersionType::Published)
             .then(|| doc.explicit_avatar_type())
@@ -827,18 +835,41 @@ impl CloudUi {
                 if origin.universe_id != job.universe || origin.place_id != job.place {
                     return Err("The selected place belongs to a different universe".into());
                 }
-                if job.asset_approval && existing {
+                if (job.asset_approval || !job.permission_selected.is_empty()) && existing {
                     // Recheck destination ownership and conflicts before creating assets.
                     let verified = api.resolve(job.place).map_err(|err| err.0)?;
                     if verified.universe_id != origin.universe_id || verified.creator_id != origin.creator_id
                         || verified.creator_type != origin.creator_type {
                         return Err("The destination owner changed; reopen the place before uploading assets".into());
                     }
-                    let server = api.latest_version(origin.place_id).map_err(|err| err.0)?;
-                    if !overwrite && server != origin.version {
-                        return Ok(SaveOutcome::Conflict { opened: origin.version, server });
+                    if !job.permissions_only {
+                        let server = api.latest_version(origin.place_id).map_err(|err| err.0)?;
+                        if !overwrite && server != origin.version {
+                            return Ok(Some(SaveOutcome::Conflict { opened: origin.version, server }));
+                        }
                     }
                 }
+                if job.asset_approval || !job.permission_selected.is_empty() {
+                    if job.approved_account != Some(api.session.profile.id) || api.session.profile.id == 0 {
+                        return Err("Account changed after asset authorization; submit again".into());
+                    }
+                }
+                if !job.permission_selected.is_empty() {
+                    let ids: Vec<_> = job.permission_selected.iter().copied().collect();
+                    if !ids.iter().all(|id| job.permission_candidates.contains(id)) {
+                        return Err("Permission plan changed after authorization".into());
+                    }
+                    let report = api.grant_universe_asset_permissions_report(origin.universe_id, &ids, Some(&job.asset_cancel)).map_err(|e| e.0)?;
+                    job.permission_confirmed = report.usable_ids();
+                    for (id, status) in &report.results {
+                        let _ = tx.send(Msg::Log(Level::Info, format!("Asset {id} permission: {status:?}")));
+                    }
+                    report.require_all().map_err(|e| e.0)?;
+                }
+                if job.asset_cancel.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err("Asset operation cancelled; confirmed grants are permanent".into());
+                }
+                if job.permissions_only { return Ok(None); }
                 let (outcome, bytes, remap) = rustudio_core::local_assets::publish_place(&api, &origin, &mut dom, &roots,
                     existing, job.vt, overwrite, job.asset_approval, &job.asset_cancel,
                     |text| { let _ = tx.send(Msg::Log(Level::Info, text)); })?;
@@ -857,7 +888,7 @@ impl CloudUi {
                     let _ = cache.remember(&origin);
                     job.origin = Some(origin);
                 }
-                Ok(outcome)
+                Ok(Some(outcome))
             })();
             let _ = tx.send(Msg::SaveFinished(job, result));
         });
@@ -871,6 +902,11 @@ impl CloudUi {
 impl Editor {
     /// The editor's side of the cloud jobs, once a frame.
     pub fn cloud_poll(&mut self, ctx: &egui::Context) {
+        if let (Some(cancel), Some((document, account))) = (&self.cloud.active_asset_cancel, self.cloud.active_asset_context) {
+            if document != self.game.doc.id || account != self.game.account.profile().map(|p| p.id) || !self.game.account.signed_in() {
+                cancel.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
         let checked = !matches!(self.game.account.state, crate::account_ui::SessionState::Checking(_));
         if checked {
             if let Some((p, v, copy)) = self.cloud.open_when_ready.take() {
@@ -4235,6 +4271,11 @@ impl Editor {
             source_place_name,
             origin,
             asset_approval: false,
+            permissions_only: false,
+            permission_candidates: self.game.assets.permission_review_ids(&self.game.doc),
+            permission_selected: Default::default(),
+            permission_confirmed: Vec::new(),
+            approved_account: self.game.account.profile().map(|p| p.id),
             asset_remap: Default::default(),
             asset_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
@@ -4243,60 +4284,121 @@ impl Editor {
         }
         // MESSAGE_SYSTEM purple status line.
         let pending = rustudio_core::local_assets::pending_uris(&self.game.doc);
-        if !pending.is_empty() {
+        if !pending.is_empty() || !job.permission_candidates.is_empty() {
             self.cloud.pending_asset_save = Some((job, overwrite, pending));
             return;
         }
         self.launch_cloud_save(job, overwrite);
     }
 
+    pub(crate) fn review_asset_permissions(&mut self) {
+        if let Err(error) = self.check_cloud_submission() { self.warn(error); return; }
+        let Some(origin) = self.game.doc.cloud.clone().filter(|o| o.universe_id != 0 && o.place_id != 0) else {
+            self.warn("Open a linked Roblox place to review asset permissions"); return;
+        };
+        let Some(account) = self.game.account.profile().map(|p| p.id).filter(|id| *id != 0) else {
+            self.warn("Sign in to review asset permissions"); return;
+        };
+        let candidates = self.game.assets.permission_review_ids(&self.game.doc);
+        if candidates.is_empty() { self.info("No permission-related asset failures found in the saved place references"); return; }
+        let job = SaveJob {
+            document: self.game.doc.id, revision: self.game.doc.revision,
+            universe: origin.universe_id, place: origin.place_id,
+            vt: VersionType::Saved, from_dialog: false, is_save_as: false, relink: false,
+            source_place_name: origin.name.clone(), origin: Some(origin),
+            asset_approval: false, permissions_only: true,
+            permission_candidates: candidates, permission_selected: Default::default(),
+            permission_confirmed: Vec::new(), approved_account: Some(account),
+            asset_remap: Default::default(), asset_cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        self.cloud.pending_asset_save = Some((job, false, Vec::new()));
+    }
+
     fn launch_cloud_save(&mut self, job: SaveJob, overwrite: bool) {
-        self.system("Saving to Roblox...");
-        self.game.sync_camera_to_doc();
+        if job.permissions_only { self.info("Reviewing asset permissions..."); }
+        else { self.system("Saving to Roblox..."); self.game.sync_camera_to_doc(); }
         self.cloud.start_save(self.game.account.shared_client(), &self.game.doc, job, overwrite);
     }
 
     fn local_asset_upload_modal(&mut self, ctx: &egui::Context) {
-        if let Some((job, _, pending)) = self.cloud.pending_asset_save.as_ref() {
+        if let Some((job, _, pending)) = self.cloud.pending_asset_save.as_mut() {
             let mut decision = None;
             egui::Modal::new(egui::Id::new("confirm_place_asset_upload")).show(ctx, |ui| {
-                ui.set_max_width(460.0);
-                ui.label("Publish local assets with this place?");
-                ui.label(format!("{} local reference(s) for universe {} / place {}. Assets will be created under the verified destination owner ({}).", pending.len(), job.universe, job.place,
-                    job.origin.as_ref().map(|o| o.creator_label()).unwrap_or_else(|| "owner resolved from Roblox".into())));
-                ui.label("Only zero-cost asset creation is authorized. Roblox permissions, quotas and moderation still apply. Confirmed uploads may remain even if the place save fails.");
-                egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
-                    for source in pending { ui.label(source); }
-                });
-                ui.horizontal(|ui| {
-                    if ui.button("Authorize uploads and save").clicked() { decision = Some(true); }
-                    if ui.button("Cancel").clicked() { decision = Some(false); }
-                });
+                ui.set_max_width(520.0);
+                ui.heading("Review asset permissions");
+                ui.label(format!("Universe {} / place {} · account {}", job.universe, job.place, job.approved_account.unwrap_or(0)));
+                ui.label(format!("Destination: {}", job.origin.as_ref().map(|o| o.creator_label()).unwrap_or_else(|| "owner resolved from Roblox".into())));
+                if !pending.is_empty() {
+                    ui.label(format!("{} local reference(s) require zero-cost upload and permanent Use permission grants to this universe.", pending.len()));
+                    egui::ScrollArea::vertical().id_salt("local_asset_refs").max_height(100.0).show(ui, |ui| {
+                        for source in pending.iter() { ui.label(source); }
+                    });
+                }
+                if !job.permission_candidates.is_empty() {
+                    ui.label("These references had permission-related delivery failures. Eligibility is unknown. Select only assets you are authorized to manage. Grants are permanent, and do not bypass moderation or archived assets.");
+                    egui::ScrollArea::vertical().id_salt("remote_asset_refs").max_height(160.0).show(ui, |ui| {
+                        for id in &job.permission_candidates {
+                            let mut selected = job.permission_selected.contains(id);
+                            if ui.checkbox(&mut selected, format!("Asset {id}")).changed() {
+                                if selected { job.permission_selected.insert(*id); } else { job.permission_selected.remove(id); }
+                            }
+                        }
+                    });
+                    ui.label("Unselected assets may still fail to load.");
+                }
+                ui.label("Confirmed uploads and grants may remain even if the place save fails.");
+                if !job.permission_candidates.is_empty() {
+                    if ui.add_enabled(!job.permission_selected.is_empty() && job.approved_account.is_some(), egui::Button::new(if job.permissions_only { "Grant selected permissions" } else { "Grant Permissions and Publish" })).clicked() { decision = Some((true, true)); }
+                    let label = if pending.is_empty() { "Publish Without Granting" } else { "Authorize local uploads/grants; skip remote grants" };
+                    if !job.permissions_only && ui.button(label).clicked() { decision = Some((true, false)); }
+                } else if ui.button("Authorize uploads and save").clicked() { decision = Some((true, false)); }
+                if ui.button("Cancel").clicked() { decision = Some((false, false)); }
             });
-            if let Some(go) = decision {
-                let (mut job, overwrite, _) = self.cloud.pending_asset_save.take().unwrap();
-                if go && job.document == self.game.doc.id && job.revision == self.game.doc.revision && self.game.play.is_none() {
-                    job.asset_approval = true;
+            if let Some((go, grant)) = decision {
+                let (mut job, overwrite, pending) = self.cloud.pending_asset_save.take().unwrap();
+                if go && job.document == self.game.doc.id && job.revision == self.game.doc.revision && self.game.play.is_none()
+                    && job.approved_account == self.game.account.profile().map(|p| p.id)
+                    && (!job.permissions_only || self.game.doc.cloud.as_ref().is_some_and(|o| o.universe_id == job.universe && o.place_id == job.place)) {
+                    job.asset_approval = !pending.is_empty();
+                    if !grant { job.permission_selected.clear(); }
                     self.launch_cloud_save(job, overwrite);
                 } else if go {
-                    self.warn("Document changed while awaiting asset authorization; submit the save again".to_owned());
+                    self.warn("Document or account changed while awaiting asset authorization; submit the save again".to_owned());
                 }
             }
         }
         if let Some(cancel) = self.cloud.active_asset_cancel.as_ref() {
-            egui::Window::new("Publishing local assets").collapsible(false).show(ctx, |ui| {
-                ui.label("See Output for upload progress. Cancellation stops after the current request; confirmed assets are retained.");
-                if ui.button("Cancel remaining uploads").clicked() {
+            egui::Window::new("Publishing assets / permissions").collapsible(false).show(ctx, |ui| {
+                ui.label("See Output for progress. Cancellation stops after the current request; confirmed assets and grants are retained.");
+                if ui.button("Cancel remaining operations").clicked() {
                     cancel.store(true, std::sync::atomic::Ordering::Release);
                 }
             });
         }
     }
 
-    fn finish_cloud_save(&mut self, job: SaveJob, result: Result<SaveOutcome, String>) {
+    fn finish_cloud_save(&mut self, job: SaveJob, result: Result<Option<SaveOutcome>, String>) {
         self.cloud.save_pending = false;
         self.cloud.active_asset_cancel = None;
+        self.cloud.active_asset_context = None;
         let current = self.game.doc.id == job.document;
+        if current && !job.permission_confirmed.is_empty()
+            && job.approved_account == self.game.account.profile().map(|p| p.id)
+            && self.game.doc.cloud.as_ref().is_some_and(|o| o.universe_id == job.universe && o.place_id == job.place) {
+            let ids = &job.permission_confirmed;
+            let changed = self.game.assets.retry_ids(ids) | self.game.textures.retry_ids(ids);
+            if changed { self.game.asset_gen += 1; }
+            self.schedule_inserted_asset_retries(ids.clone(), Vec::new());
+        }
+        if job.permissions_only {
+            match result {
+                Ok(None) => self.info("Selected asset grants or public access confirmed. Downloads may now be retried."),
+                Err(error) => self.warn(error),
+                Ok(Some(_)) => self.warn("Unexpected place save result during permission review"),
+            }
+            return;
+        }
+        let result = result.and_then(|outcome| outcome.ok_or_else(|| "Place was not saved".to_owned()));
         let place_name = job.origin.as_ref()
             .map(|o| o.name.as_str())
             .filter(|s| !s.is_empty())

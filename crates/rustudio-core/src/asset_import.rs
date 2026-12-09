@@ -1923,10 +1923,9 @@ mod tests {
                  ("ColorMap", legacy), ("ColorMapContent", content.clone())],
         ];
 
-        // Inspect the serialized names without applying reflection migrations
-        // on read. A normal round trip can hide a wrong property in the RBXL.
-        let mut raw_db = doc::db().clone();
-        raw_db.classes.clear();
+        // Inspect Decal/Texture wire names without their reflection migrations,
+        // while retaining descriptors for unrelated properties (e.g. Part.Color).
+        let raw_db = doc::decal_wire_read_db();
         for class in ["Decal", "Texture"] {
             for properties in &cases {
                 let mut d = doc::Document::new_place();
@@ -1942,15 +1941,18 @@ mod tests {
                 let model = d.encode(&[decal], false).expect("encode model");
                 let (snapshot, roots) = d.save_snapshot();
                 let mut place = Vec::new();
-                doc::binary_serializer()
-                    .compression_type(rbx_binary::CompressionType::Zstd)
-                    .serialize(&mut place, &snapshot, &roots)
-                    .expect("encode place");
+                doc::binary_to_writer_with_serializer(
+                    &mut place,
+                    &snapshot,
+                    &roots,
+                    doc::binary_serializer().compression_type(rbx_binary::CompressionType::Zstd),
+                )
+                .expect("encode place");
                 for bytes in [&model, &place] {
                     let raw = rbx_binary::Deserializer::new()
-                        .reflection_database(&raw_db)
+                        .reflection_database(raw_db)
                         .deserialize(bytes.as_slice())
-                        .expect("decode without migrations");
+                        .expect("decode without Decal/Texture texture migrations");
                     let instance = raw.descendants().find(|i| i.class == class).expect("Decal or Texture");
                     assert_eq!(instance.properties.get(&"TextureContent".into()), Some(&content),
                         "{class}: {properties:?}");

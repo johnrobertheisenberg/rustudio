@@ -215,7 +215,14 @@ fn prepare(dom: &WeakDom, roots: &[Ref]) -> Result<Vec<Dependency>, String> {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Record { asset_id: u64, image_id: Option<u64> }
+struct Record {
+    asset_id: u64,
+    image_id: Option<u64>,
+    #[serde(default)]
+    usable_ids: Vec<u64>,
+    #[serde(default)]
+    grant_pending: bool,
+}
 
 fn ledger_key(origin: &CloudOrigin, dep: &Dependency) -> String {
     // Key includes owner, destination and type; imported URI hash is verified
@@ -247,7 +254,7 @@ fn claim(key: &str) -> Result<(), String> {
 #[cfg(target_arch = "wasm32")]
 fn claim(key: &str) -> Result<(), String> {
     if read(key)?.is_some() { return Err("Upload already reserved; reconcile before retry".into()); }
-    record(key, &Record { asset_id: 0, image_id: None })
+    record(key, &Record { asset_id: 0, image_id: None, usable_ids: Vec::new(), grant_pending: false })
 }
 
 fn group(api: &CloudApi, origin: &CloudOrigin) -> Result<Option<u64>, String> {
@@ -354,7 +361,7 @@ pub fn publish(api: &CloudApi, origin: &CloudOrigin, dom: &mut WeakDom, roots: &
             None => {
                 claim(&key)?;
                 let uploaded = api.upload_asset_ex_once(&request(dep, group_id)).map_err(|e| format!("{e}; upload journal {key} retained"))?;
-                let r = Record { asset_id: uploaded.asset_id, image_id: None };
+                let r = Record { asset_id: uploaded.asset_id, image_id: None, usable_ids: Vec::new(), grant_pending: false };
                 record(&key, &r).map_err(|e| format!("Roblox created asset {}, but journal update failed: {e}; reconcile {key} before retrying", r.asset_id))?;
                 r
             }
@@ -368,7 +375,20 @@ pub fn publish(api: &CloudApi, origin: &CloudOrigin, dom: &mut WeakDom, roots: &
             record(&key, &result)?;
         }
         let id = image_id(dep, &result).ok_or_else(|| format!("Image ID for Decal {} is pending or unavailable", result.asset_id))?;
-        api.grant_universe_asset_permissions(origin.universe_id, &[result.asset_id, id]).map_err(|e| e.0)?;
+        if result.grant_pending { return Err(format!("Previous grant outcome unknown: {key}; reconcile with Roblox before retrying")); }
+        let ids: Vec<_> = [result.asset_id, id].into_iter().filter(|id| !result.usable_ids.contains(id)).collect();
+        if !ids.is_empty() {
+            if cancel.load(std::sync::atomic::Ordering::Acquire) { return Err("Asset permission grant cancelled".into()); }
+            result.grant_pending = true;
+            record(&key, &result)?;
+            let report = api.grant_universe_asset_permissions_report(origin.universe_id, &ids, Some(cancel)).map_err(|e| e.0)?;
+            result.usable_ids.extend(report.usable_ids());
+            result.usable_ids.sort_unstable();
+            result.usable_ids.dedup();
+            result.grant_pending = report.results.values().any(|s| matches!(s, rustudio_account::permissions::GrantStatus::Unknown(_)));
+            record(&key, &result)?;
+            report.require_all().map_err(|e| e.0)?;
+        }
         finish_dependency(dep, &result, &mut map)?;
     }
     if cancel.load(std::sync::atomic::Ordering::Acquire) { return Err("Asset upload cancelled; confirmed results retained".into()); }
@@ -393,7 +413,7 @@ pub async fn publish(api: &CloudApi, origin: &CloudOrigin, dom: &mut WeakDom, ro
             None => {
                 claim(&key)?;
                 let uploaded = api.upload_asset_ex_once_async(&request(dep, group_id)).await.map_err(|e| format!("{e}; upload journal {key} retained"))?;
-                let r = Record { asset_id: uploaded.asset_id, image_id: None };
+                let r = Record { asset_id: uploaded.asset_id, image_id: None, usable_ids: Vec::new(), grant_pending: false };
                 record(&key, &r).map_err(|e| format!("Roblox created asset {}, but journal update failed: {e}; reconcile {key} before retrying", r.asset_id))?;
                 r
             }
@@ -407,7 +427,20 @@ pub async fn publish(api: &CloudApi, origin: &CloudOrigin, dom: &mut WeakDom, ro
             record(&key, &result)?;
         }
         let id = image_id(dep, &result).ok_or_else(|| format!("Image ID for Decal {} is pending or unavailable", result.asset_id))?;
-        api.grant_universe_asset_permissions_async(origin.universe_id, &[result.asset_id, id]).await.map_err(|e| e.0)?;
+        if result.grant_pending { return Err(format!("Previous grant outcome unknown: {key}; reconcile with Roblox before retrying")); }
+        let ids: Vec<_> = [result.asset_id, id].into_iter().filter(|id| !result.usable_ids.contains(id)).collect();
+        if !ids.is_empty() {
+            if cancel.load(std::sync::atomic::Ordering::Acquire) { return Err("Asset permission grant cancelled".into()); }
+            result.grant_pending = true;
+            record(&key, &result)?;
+            let report = api.grant_universe_asset_permissions_async_report(origin.universe_id, &ids, Some(cancel)).await.map_err(|e| e.0)?;
+            result.usable_ids.extend(report.usable_ids());
+            result.usable_ids.sort_unstable();
+            result.usable_ids.dedup();
+            result.grant_pending = report.results.values().any(|s| matches!(s, rustudio_account::permissions::GrantStatus::Unknown(_)));
+            record(&key, &result)?;
+            report.require_all().map_err(|e| e.0)?;
+        }
         finish_dependency(dep, &result, &mut map)?;
     }
     if cancel.load(std::sync::atomic::Ordering::Acquire) { return Err("Asset upload cancelled; confirmed results retained".into()); }
@@ -511,9 +544,17 @@ mod tests {
         assert_eq!(count, 2);
     }
     fn raw(bytes: &[u8]) -> WeakDom {
-        let mut db = crate::doc::db().clone();
-        db.classes.clear();
-        rbx_binary::Deserializer::new().reflection_database(&db).deserialize(bytes).unwrap()
+        let dom = rbx_binary::Deserializer::new()
+            .reflection_database(crate::doc::decal_wire_read_db())
+            .deserialize(bytes)
+            .expect("decode without Decal/Texture texture migrations");
+        for inst in dom.descendants().filter(|i| matches!(i.class.as_str(), "Decal" | "Texture")) {
+            assert!(inst.properties.contains_key(&ustr("TextureContent")));
+            for alias in ["Texture", "ColorMap", "ColorMapContent"] {
+                assert!(!inst.properties.contains_key(&ustr(alias)), "unexpected serialized alias {alias}");
+            }
+        }
+        dom
     }
     #[test]
     fn local_decal_persistence_after_registry_eviction() {
@@ -567,7 +608,7 @@ mod tests {
                 }
                 ("GET", "/cdn/wrapper") => MockReply { status: 200, headers: vec![], body: b"<roblox version=\"4\"><Item class=\"Decal\"><Properties><Content name=\"Texture\"><url>rbxassetid://555000</url></Content></Properties></Item></roblox>".to_vec() },
                 ("GET", "/cdn/image") => MockReply { status: 200, headers: vec![], body: image.clone() },
-                ("PATCH", "/apis/asset-permissions-api/v1/assets/permissions") => MockReply::json(200, "{}"),
+                ("PATCH", "/apis/asset-permissions-api/v1/assets/permissions") => MockReply::json(200, r#"{"successAssetIds":[555000,555001],"errors":[]}"#),
                 ("GET", "/assetdelivery/v2/assetId/101") => MockReply::json(200, r#"{"locations":[{"location":"http://127.0.0.1:9/unused"}]}"#).with_header("roblox-assetversionnumber", "1"),
                 ("PATCH", "/apis/assets/user-auth/v1/assets/101") => MockReply::json(202, r#"{"path":"operations/place"}"#),
                 ("GET", "/apis/assets/user-auth/v1/operations/place") => MockReply::json(200, r#"{"done":true,"response":{"revisionId":"2","isPublished":true}}"#),
@@ -594,6 +635,7 @@ mod tests {
             check_refs(&raw(payload), "rbxassetid://555000");
             assert!(payload.windows(4).any(|w| w == [0x28, 0xb5, 0x2f, 0xfd]));
             assert_eq!(requests.iter().filter(|r| r.method == "POST" && r.path == "/apis/assets/user-auth/v1/assets").count(), 1);
+            assert_eq!(requests.iter().filter(|r| r.method == "PATCH" && r.path == "/apis/asset-permissions-api/v1/assets/permissions").count(), 1);
             check_refs(&d.dom, &source);
             final_map = map;
         }

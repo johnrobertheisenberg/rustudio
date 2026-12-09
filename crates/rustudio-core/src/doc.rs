@@ -742,6 +742,25 @@ pub fn serialize_db() -> &'static rbx_reflection::ReflectionDatabase<'static> {
 
 pub(crate) const DECAL_TEXTURE_NAMES: [&str; 4] = ["TextureContent", "ColorMapContent", "Texture", "ColorMap"];
 
+/// Test-only reflection for inspecting the exact Decal/Texture wire property
+/// names. Keep unrelated descriptors: an entirely empty database cannot read
+/// ordinary Part.Color3uint8 chunks with rbx_binary 3.0.1.
+#[cfg(test)]
+pub(crate) fn decal_wire_read_db() -> &'static rbx_reflection::ReflectionDatabase<'static> {
+    static DB: std::sync::OnceLock<rbx_reflection::ReflectionDatabase<'static>> =
+        std::sync::OnceLock::new();
+    DB.get_or_init(|| {
+        let mut raw = db().clone();
+        for name in ["Decal", "Texture"] {
+            let class = raw.classes.get_mut(name).expect("Decal/Texture reflection");
+            for property in DECAL_TEXTURE_NAMES {
+                class.properties.remove(property);
+            }
+        }
+        raw
+    })
+}
+
 pub(crate) fn decal_texture_content(inst: &rbx_dom_weak::Instance) -> Option<rbx_dom_weak::types::Content> {
     use rbx_dom_weak::types::Content;
     if !matches!(inst.class.as_str(), "Decal" | "Texture") {
